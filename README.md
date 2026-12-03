@@ -8,6 +8,8 @@ calibration mistakes, and says **"I don't know"** when it should. It uses the pu
 
 **Status: personal learning project, published under the MIT licence.** Results below are honest, including what did not work.
 
+**Live static demo (no API key, no live model):** [calibrated-assistant.github.io/calibrated-assistant](https://calibrated-assistant.github.io/calibrated-assistant/)
+
 ## Architecture (brain-*inspired*, not a brain simulation)
 
 The module names borrow from neuroscience as *design metaphors*. This is ordinary Python plus one language model organised into

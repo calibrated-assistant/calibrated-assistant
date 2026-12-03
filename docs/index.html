@@ -1,0 +1,796 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>calibrated-assistant</title>
+  <meta name="description" content="A small open-source LangGraph assistant that answers yes, no, or I don't know — with a confidence — and publishes every run, including its failures.">
+  <meta property="og:title" content="calibrated-assistant">
+  <meta property="og:description" content="A small open-source assistant that answers yes, no, or I don't know — with a confidence.">
+  <meta property="og:image" content="https://calibrated-assistant.github.io/calibrated-assistant/assets/avatar.jpg">
+  <meta property="og:type" content="website">
+  <meta name="theme-color" content="#071226">
+  <link rel="icon" href="assets/avatar.jpg" type="image/jpeg">
+  <link rel="apple-touch-icon" href="assets/avatar.jpg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Amiri:wght@400;700&family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,500&family=IBM+Plex+Sans+Arabic:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #071226;
+      --bg-2: #0b1a33;
+      --bg-3: #10203d;
+      --teal: #2ec9c0;
+      --teal-dim: #1a8f88;
+      --gold: #d4b056;
+      --gold-bright: #f0d78c;
+      --ink: #e8eef6;
+      --muted: #9aa8bd;
+      --line: rgba(46, 201, 192, 0.2);
+      --gold-line: rgba(212, 176, 86, 0.35);
+      --card: rgba(12, 26, 51, 0.72);
+      --shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+      --radius: 20px;
+      --max: 1080px;
+    }
+    * { box-sizing: border-box; }
+    img, video, svg { max-width: 100%; height: auto; }
+    html { scroll-behavior: smooth; }
+    html, body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      overflow-x: hidden;
+      width: 100%;
+      max-width: 100%;
+    }
+    body {
+      font-family: "IBM Plex Sans", "IBM Plex Sans Arabic", system-ui, sans-serif;
+      font-size: 17px;
+      line-height: 1.65;
+      min-height: 100vh;
+      background:
+        radial-gradient(900px 500px at 80% -10%, rgba(46, 201, 192, 0.14), transparent 55%),
+        radial-gradient(800px 480px at -10% 20%, rgba(212, 176, 86, 0.08), transparent 50%),
+        radial-gradient(circle at 50% 100%, rgba(46, 201, 192, 0.06), transparent 40%),
+        var(--bg);
+    }
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background-image: linear-gradient(rgba(232, 238, 246, 0.035) 1px, transparent 1px),
+                        linear-gradient(90deg, rgba(232, 238, 246, 0.035) 1px, transparent 1px);
+      background-size: 48px 48px;
+      mask-image: radial-gradient(ellipse at 50% 20%, #000 20%, transparent 75%);
+      opacity: 0.5;
+      z-index: 0;
+    }
+    [dir="rtl"] body { font-family: "IBM Plex Sans Arabic", "IBM Plex Sans", system-ui, sans-serif; }
+    h1, h2, h3, .display {
+      font-family: "Cormorant Garamond", "Amiri", Georgia, serif;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+    }
+    [dir="rtl"] h1, [dir="rtl"] h2, [dir="rtl"] h3, [dir="rtl"] .display {
+      font-family: "Amiri", "Cormorant Garamond", Georgia, serif;
+      letter-spacing: 0;
+    }
+    a { color: var(--teal); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+    a:hover { color: var(--gold-bright); }
+    .skip {
+      position: absolute; left: -999px; top: 0;
+    }
+    .skip:focus { left: 16px; top: 16px; background: var(--bg-2); color: var(--ink); padding: 8px 12px; z-index: 20; }
+    header {
+      position: sticky; top: 0; z-index: 10;
+      backdrop-filter: blur(16px);
+      background: rgba(7, 18, 38, 0.82);
+      border-bottom: 1px solid var(--line);
+    }
+    .bar {
+      max-width: var(--max);
+      margin: 0 auto;
+      padding: 10px 20px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .brand {
+      display: flex; align-items: center; gap: 10px;
+      color: inherit; text-decoration: none; font-weight: 600;
+      letter-spacing: -0.03em;
+    }
+    .brand img {
+      width: 40px; height: 40px; border-radius: 50%;
+      border: 1px solid var(--gold-line);
+      background: #071226;
+    }
+    .brand span { font-family: "IBM Plex Sans", "IBM Plex Sans Arabic", sans-serif; font-size: 0.95rem; }
+    nav { margin-inline-start: auto; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+    nav a {
+      color: var(--muted); text-decoration: none; font-size: 0.82rem;
+      padding: 8px 10px; border-radius: 999px;
+    }
+    nav a:hover { color: var(--ink); background: rgba(255,255,255,0.05); }
+    .lang {
+      border: 1px solid var(--gold-line);
+      background: transparent;
+      color: var(--gold-bright);
+      border-radius: 999px;
+      padding: 7px 12px;
+      font: inherit;
+      font-size: 0.82rem;
+      cursor: pointer;
+      min-height: 40px;
+    }
+    .lang:hover { background: rgba(212, 176, 86, 0.12); }
+    main, footer { position: relative; z-index: 1; }
+    main { max-width: var(--max); margin: 0 auto; padding: 28px 20px 80px; }
+    section { margin: 72px 0; }
+    .kicker {
+      color: var(--teal);
+      text-transform: uppercase;
+      letter-spacing: 0.14em;
+      font-size: 0.72rem;
+      font-weight: 600;
+      margin: 0 0 10px;
+    }
+    [dir="rtl"] .kicker { letter-spacing: 0.06em; }
+    h1 { font-size: clamp(2.2rem, 7vw, 4.2rem); margin: 0 0 16px; }
+    h2 { font-size: clamp(1.7rem, 4vw, 2.5rem); margin: 0 0 16px; color: var(--gold-bright); }
+    h3 { font-size: 1.2rem; margin: 0 0 8px; }
+    .lede { color: var(--muted); font-size: 1.15rem; max-width: 38rem; }
+    .hero {
+      display: grid;
+      grid-template-columns: 160px 1fr;
+      gap: 28px;
+      align-items: center;
+      padding: 28px 0 12px;
+    }
+    .hero img.avatar {
+      width: 160px; height: 160px; border-radius: 50%;
+      border: 1px solid var(--teal);
+      box-shadow: 0 0 0 8px rgba(46, 201, 192, 0.08), var(--shadow);
+      background: #071226;
+    }
+    .pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 22px; }
+    .pill {
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      padding: 6px 14px;
+      font-size: 0.88rem;
+      color: var(--ink);
+      background: rgba(46, 201, 192, 0.08);
+    }
+    .pill.gold { border-color: var(--gold-line); background: rgba(212, 176, 86, 0.08); color: var(--gold-bright); }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-height: 44px; padding: 10px 18px; border-radius: 999px;
+      text-decoration: none; font-weight: 500; font-size: 0.95rem;
+      border: 1px solid transparent;
+    }
+    .btn-gold { background: var(--gold); color: #071226; }
+    .btn-gold:hover { background: var(--gold-bright); color: #071226; }
+    .btn-ghost { border-color: var(--line); color: var(--ink); }
+    .btn-ghost:hover { border-color: var(--teal); color: var(--teal); }
+    .grid-3, .grid-2, .mods { display: grid; gap: 14px; }
+    .grid-3 { grid-template-columns: repeat(3, 1fr); }
+    .grid-2 { grid-template-columns: repeat(2, 1fr); }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 22px;
+      box-shadow: var(--shadow);
+    }
+    .card p { margin: 0; color: var(--muted); }
+    .card strong { color: var(--ink); }
+    .kpi {
+      font-family: "Cormorant Garamond", "Amiri", serif;
+      font-size: clamp(2.4rem, 6vw, 3.4rem);
+      color: var(--gold-bright);
+      margin: 4px 0 6px;
+      line-height: 1;
+    }
+    .callout {
+      border-color: var(--gold-line);
+      background: linear-gradient(180deg, rgba(212, 176, 86, 0.1), rgba(12, 26, 51, 0.6));
+      margin-top: 16px;
+    }
+    .callout p { color: var(--ink); }
+    .mods { grid-template-columns: 1fr; }
+    .mod {
+      display: grid;
+      grid-template-columns: 52px 1fr;
+      gap: 14px;
+      align-items: start;
+    }
+    .n {
+      width: 52px; height: 52px; border-radius: 50%;
+      display: grid; place-items: center;
+      font-family: "IBM Plex Sans", "IBM Plex Sans Arabic", sans-serif;
+      font-size: 1.2rem;
+      font-weight: 600;
+      color: var(--bg);
+      background: linear-gradient(145deg, var(--teal), #157a75);
+      box-shadow: 0 0 0 4px rgba(46, 201, 192, 0.12);
+    }
+    .mod:nth-child(even) .n { background: linear-gradient(145deg, var(--gold), #8a6a1e); box-shadow: 0 0 0 4px rgba(212, 176, 86, 0.12); }
+    .mod .file { color: var(--teal); font-size: 0.82rem; }
+    .note { color: var(--muted); font-size: 0.95rem; max-width: 40rem; }
+    .shots {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 12px;
+    }
+    .shots a {
+      display: block; border-radius: 16px; overflow: hidden;
+      border: 1px solid var(--line);
+      background: #0a1628;
+    }
+    .shots img { width: 100%; height: auto; display: block; vertical-align: middle; }
+    .shots figcaption { color: var(--muted); font-size: 0.8rem; padding: 8px 10px 12px; }
+    pre, code, .cmd {
+      font-family: "IBM Plex Sans", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .codeblock {
+      position: relative;
+      background: #050b18;
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 16px 16px 16px 16px;
+      overflow-x: auto;
+    }
+    .codeblock pre {
+      margin: 0;
+      color: #d7e3f0;
+      font-size: 0.82rem;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+      overflow-wrap: anywhere;
+    }
+    .copy {
+      position: absolute; top: 10px; inset-inline-end: 10px;
+      border: 1px solid var(--line); background: var(--bg-2); color: var(--muted);
+      border-radius: 999px; padding: 4px 10px; font: inherit; font-size: 0.75rem; cursor: pointer;
+    }
+    .copy:hover { color: var(--ink); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 16px; }
+    th, td { text-align: start; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--muted); font-weight: 500; font-size: 0.8rem; }
+    tr:last-child td { border-bottom: 0; }
+    .tag {
+      display: inline-block; font-size: 0.72rem; padding: 2px 8px; border-radius: 999px;
+      border: 1px solid var(--line); color: var(--teal);
+    }
+    .tag.model { color: var(--gold-bright); border-color: var(--gold-line); }
+    .replay-nav { display: flex; flex-wrap: wrap; gap: 6px; margin: 14px 0; }
+    .dot {
+      min-width: 40px; min-height: 40px; border-radius: 999px;
+      border: 1px solid var(--line); background: transparent; color: var(--muted);
+      font: inherit; cursor: pointer;
+    }
+    .dot[aria-current="true"] { background: var(--teal); color: #071226; border-color: var(--teal); font-weight: 600; }
+    .verdict {
+      display: inline-block; font-family: "Cormorant Garamond", "Amiri", serif;
+      font-size: 2rem; margin: 8px 0 0;
+    }
+    .verdict.yes { color: var(--teal); }
+    .verdict.no { color: #ef8b73; }
+    .meter {
+      --p: 50;
+      width: 120px; height: 120px; border-radius: 50%;
+      background: conic-gradient(var(--gold) calc(var(--p) * 1%), rgba(255,255,255,0.08) 0);
+      display: grid; place-items: center; margin-inline-end: 16px;
+    }
+    .meter b {
+      width: 88px; height: 88px; border-radius: 50%; background: var(--bg-2);
+      display: grid; place-items: center; font-size: 1.2rem; color: var(--gold-bright);
+    }
+    .replay-top { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; }
+    .replay-actions { display: flex; gap: 8px; margin-top: 16px; }
+    footer {
+      border-top: 1px solid var(--line);
+      padding: 28px 20px 48px;
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+    .foot { max-width: var(--max); margin: 0 auto; }
+    .disclosure {
+      color: var(--ink);
+      border-inline-start: 3px solid var(--gold);
+      padding-inline-start: 14px;
+      margin: 8px 0 18px;
+      font-style: italic;
+    }
+    .links { display: flex; flex-wrap: wrap; gap: 14px; }
+    #lightbox {
+      display: none; position: fixed; inset: 0; z-index: 40;
+      background: rgba(3, 8, 18, 0.92); padding: 16px;
+      align-items: center; justify-content: center;
+    }
+    #lightbox.open { display: flex; }
+    #lightbox img { max-width: min(1100px, 100%); max-height: 88vh; border-radius: 12px; }
+    #lightbox button {
+      position: absolute; top: 14px; inset-inline-end: 14px;
+      background: transparent; color: var(--ink); border: 1px solid var(--line);
+      border-radius: 999px; padding: 8px 14px; font: inherit; cursor: pointer;
+    }
+    @media (max-width: 800px) {
+      nav .wide { display: none; }
+      .hero { grid-template-columns: 1fr; text-align: center; }
+      .hero img.avatar { margin: 0 auto; }
+      .lede { margin-inline: auto; }
+      .pills, .actions { justify-content: center; }
+      .grid-3, .grid-2, .shots { grid-template-columns: 1fr; }
+      .shots.pair { grid-template-columns: 1fr 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip" href="#main" data-i18n="skip">Skip to content</a>
+  <header>
+    <div class="bar">
+      <a class="brand" href="#top">
+        <img src="assets/avatar.jpg" width="40" height="40" alt="">
+        <span>calibrated-assistant</span>
+      </a>
+      <nav>
+        <a class="wide" href="#about" data-i18n="nav_about">About</a>
+        <a class="wide" href="#architecture" data-i18n="nav_arch">Architecture</a>
+        <a class="wide" href="#results" data-i18n="nav_results">Results</a>
+        <a class="wide" href="#replay" data-i18n="nav_replay">Replay</a>
+        <a class="wide" href="#interface" data-i18n="nav_ui">Interface</a>
+        <a href="#run" data-i18n="nav_run">Run it</a>
+        <button type="button" class="lang" id="langBtn" aria-label="Switch language">ع</button>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section id="top" class="hero">
+      <img class="avatar" src="assets/avatar.jpg" width="160" height="160" alt="calibrated-assistant: a geometric brain with a calibration gauge at its centre">
+      <div>
+        <p class="kicker" data-i18n="kicker">Open source · MIT · LangGraph</p>
+        <h1>calibrated-assistant</h1>
+        <p class="lede" data-i18n="lede">A small teaching project: an assistant that answers true/false statements with a confidence, learns from its calibration mistakes, and says “I don’t know” when it should.</p>
+        <div class="pills">
+          <span class="pill" data-i18n="pill_yes">yes</span>
+          <span class="pill" data-i18n="pill_no">no</span>
+          <span class="pill gold" data-i18n="pill_idk">I don’t know</span>
+        </div>
+        <div class="actions">
+          <a class="btn btn-gold" href="https://github.com/calibrated-assistant/calibrated-assistant" data-i18n="btn_repo">View the code</a>
+          <a class="btn btn-ghost" href="https://x.com/CalibratedAsst" dir="ltr">@CalibratedAsst</a>
+        </div>
+      </div>
+    </section>
+
+    <section id="about">
+      <p class="kicker" data-i18n="about_kicker">What it is</p>
+      <h2 data-i18n="about_title">Honest answers, with a number attached</h2>
+      <p class="lede" data-i18n="about_body">Give it a true/false statement. It returns yes, no, or “I don’t know”, plus a confidence between 0 and 1. It uses the public Mizan practice test the same way any outside user would. This page is a static demo: there is no live model here, and no API key is used.</p>
+    </section>
+
+    <section id="architecture">
+      <p class="kicker" data-i18n="arch_kicker">Seven modules</p>
+      <h2 data-i18n="arch_title">A brain-inspired path, not a brain simulation</h2>
+      <p class="note" data-i18n="arch_note">The module names borrow from neuroscience as design metaphors. This is ordinary Python plus one language model, organised into specialised steps. It does not simulate a brain, and it makes no claim about intelligence.</p>
+      <div class="mods" style="margin-top:22px">
+        <article class="card mod"><div class="n">1</div><div><h3 data-i18n="m1t">Perception</h3><p data-i18n="m1d">Classify the statement and flag risky wording.</p><div class="file">percept.py</div></div></article>
+        <article class="card mod"><div class="n">2</div><div><h3 data-i18n="m2t">Working memory</h3><p data-i18n="m2d">The graph state: the statement, its percept, and the plan sit here for the rest of the pass.</p><div class="file">Thought / State in brain.py, graph.py</div></div></article>
+        <article class="card mod"><div class="n">3</div><div><h3 data-i18n="m3t">Long-term memory</h3><p data-i18n="m3d">Past answers and outcomes, and a per-category calibration shrink.</p><div class="file">memory.py</div></div></article>
+        <article class="card mod"><div class="n">4</div><div><h3 data-i18n="m4t">Executive planner</h3><p data-i18n="m4d">Choose lookup, reason, or abstain — and call a tool when one can decide the statement.</p><div class="file">planner.py, tools.py</div></div></article>
+        <article class="card mod"><div class="n">5</div><div><h3 data-i18n="m5t">Reasoning</h3><p data-i18n="m5d">One language-model call, behind a pluggable Model interface.</p><div class="file">models.py, brain.py</div></div></article>
+        <article class="card mod"><div class="n">6</div><div><h3 data-i18n="m6t">Metacognition</h3><p data-i18n="m6d">Self-critique, a risk cap, memory shrink, and a rule that disagreement becomes “I don’t know”.</p><div class="file">metacog.py</div></div></article>
+        <article class="card mod"><div class="n">7</div><div><h3 data-i18n="m7t">Reflection</h3><p data-i18n="m7d">After the outcome is known, update long-term memory.</p><div class="file">reflect.py</div></div></article>
+      </div>
+    </section>
+
+    <section id="results">
+      <p class="kicker" data-i18n="res_kicker">Practice results · 3 Dec 2026</p>
+      <h2 data-i18n="res_title">A near-perfect score, read honestly</h2>
+      <p class="note" data-i18n="res_model">Model: openai/gpt-oss-120b via Groq, temperature 0. Ten public practice items. Version 0.2.0.</p>
+      <div class="grid-3" style="margin-top:20px">
+        <article class="card"><div class="kicker">Brier</div><div class="kpi">0.0007</div><p data-i18n="kpi_brier">Lower is better. Practice only — not a rating.</p></article>
+        <article class="card"><div class="kicker" data-i18n="kpi_acc_l">Accuracy</div><div class="kpi">100%</div><p data-i18n="kpi_acc">10 of 10 correct. 5 solved by the calculator tool, 5 by the model.</p></article>
+        <article class="card"><div class="kicker" data-i18n="kpi_conf_l">Mean confidence</div><div class="kpi">0.975</div><p data-i18n="kpi_conf">Average confidence on the ten answers.</p></article>
+      </div>
+      <article class="card callout">
+        <h3 data-i18n="ceil_t">This is a ceiling effect, not skill</h3>
+        <p data-i18n="ceil_d">The ten questions are public, evergreen and easy. Five are proved by a built-in calculator; the other five a strong model likely already knows. A near-perfect Brier here says nothing about calibration on hard or future questions. Only the daily pool (5 questions a day; a rating needs 50 resolved answers in a category) can rate it. Practice results are not a Mizan rating.</p>
+      </article>
+      <p style="margin-top:16px">
+        <a href="https://qants.fyi/try/r/r9c24728baf6978" data-i18n="res_link">Open the saved practice result</a>
+        ·
+        <a href="https://github.com/calibrated-assistant/calibrated-assistant/blob/main/docs/PRACTICE_REPORT.md" data-i18n="res_report">Full written report</a>
+      </p>
+
+      <h3 style="margin-top:36px" data-i18n="bugs_t">Bugs the offline evaluation found — and that we kept</h3>
+      <div class="grid-2" style="margin-top:14px">
+        <article class="card">
+          <h3 data-i18n="bug1_t">Self-critique flipped correct answers</h3>
+          <p data-i18n="bug1_d">The reviewer confused “is the forecaster right?” with “is the statement true?”, and flipped 3 correct answers to wrong ones at 97–99% confidence. The prompt was fixed, and disagreement between the two passes now means “I don’t know”. The superseded run is kept in the report.</p>
+        </article>
+        <article class="card">
+          <h3 data-i18n="bug2_t">Memory counted tool-proved answers</h3>
+          <p data-i18n="bug2_d">Long-term memory treated calculator-proved answers as if the model had produced them, making the model look better calibrated than it was. Memory now learns only from model-produced answers.</p>
+        </article>
+      </div>
+      <article class="card" style="margin-top:14px">
+        <h3 data-i18n="mem_t">Memory slightly hurt on this easy set</h3>
+        <p data-i18n="mem_d">On 24 offline probes, Brier was 0.0063 with memory against 0.0018 without it. The model was already right, so shrinking confidence only cost points. This was left untuned on purpose. After the fixes, every item (10 practice + 49 probes) was answered correctly, so calibration under real mistakes is still untested.</p>
+      </article>
+    </section>
+
+    <section id="replay">
+      <p class="kicker" data-i18n="rep_kicker">Saved run · no live model</p>
+      <h2 data-i18n="rep_title">Replay the ten practice questions</h2>
+      <p class="note" data-i18n="rep_note">These are the stored answers from the v0.2.0 practice run. Nothing is computed on this page.</p>
+      <div class="card" style="margin-top:18px">
+        <div class="replay-nav" id="replayDots" role="tablist"></div>
+        <div id="replayCard">
+          <p class="note" data-i18n="rep_loading">Loading the saved run…</p>
+        </div>
+        <div class="replay-actions">
+          <button type="button" class="btn btn-ghost" id="prevBtn" data-i18n="prev">Previous</button>
+          <button type="button" class="btn btn-gold" id="nextBtn" data-i18n="next">Next</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="interface">
+      <p class="kicker" data-i18n="ui_kicker">Local interface</p>
+      <h2 data-i18n="ui_title">A bilingual UI, on your machine only</h2>
+      <p class="note" data-i18n="ui_note">The live assistant runs on localhost. It never shows API keys, and it has no button to submit answers to the Mizan ledger. These are screenshots of that local UI, not of this static page.</p>
+      <div class="shots pair" style="margin-top:20px">
+        <figure>
+          <a href="screenshots/01-ask-ar.png" class="shot" data-caption-key="s1">
+            <img src="screenshots/01-ask-ar.png" alt="" loading="lazy">
+          </a>
+          <figcaption data-i18n="s1">Ask — Arabic</figcaption>
+        </figure>
+        <figure>
+          <a href="screenshots/02-ask-answer-ar.png" class="shot" data-caption-key="s2">
+            <img src="screenshots/02-ask-answer-ar.png" alt="" loading="lazy">
+          </a>
+          <figcaption data-i18n="s2">Answer and the seven-step trace — Arabic</figcaption>
+        </figure>
+      </div>
+      <div class="shots" style="margin-top:12px">
+        <figure>
+          <a href="screenshots/03-memory-ar.png" class="shot" data-caption-key="s3">
+            <img src="screenshots/03-memory-ar.png" alt="" loading="lazy">
+          </a>
+          <figcaption data-i18n="s3">Long-term memory — Arabic</figcaption>
+        </figure>
+        <figure>
+          <a href="screenshots/04-results-ar.png" class="shot" data-caption-key="s4">
+            <img src="screenshots/04-results-ar.png" alt="" loading="lazy">
+          </a>
+          <figcaption data-i18n="s4">Practice results — Arabic</figcaption>
+        </figure>
+        <figure>
+          <a href="screenshots/05-passport-ar.png" class="shot" data-caption-key="s5">
+            <img src="screenshots/05-passport-ar.png" alt="" loading="lazy">
+          </a>
+          <figcaption data-i18n="s5">Public passport, read-only — Arabic</figcaption>
+        </figure>
+        <figure>
+          <a href="screenshots/06-ask-answer-en.png" class="shot" data-caption-key="s6">
+            <img src="screenshots/06-ask-answer-en.png" alt="" loading="lazy">
+          </a>
+          <figcaption data-i18n="s6">Answer and trace — English</figcaption>
+        </figure>
+        <figure>
+          <a href="screenshots/07-results-en.png" class="shot" data-caption-key="s7">
+            <img src="screenshots/07-results-en.png" alt="" loading="lazy">
+          </a>
+          <figcaption data-i18n="s7">Practice results — English</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="run">
+      <p class="kicker" data-i18n="run_kicker">On your machine</p>
+      <h2 data-i18n="run_title">Run it yourself</h2>
+      <p class="note" data-i18n="run_note">You will need Python 3.10+ and, for a real model, your own Groq or Gemini key. The stub path needs no key and submits nothing.</p>
+      <div class="codeblock" style="margin-top:18px">
+        <button type="button" class="copy" data-copy="#installCmd" data-i18n="copy">Copy</button>
+        <pre id="installCmd">python3 -m venv .venv &amp;&amp; .venv/bin/pip install -e '.[dev]'
+.venv/bin/python -m pytest -q                                              # offline tests
+.venv/bin/python -m calibrated_assistant.cli --model stub run --dry-run     # no API key, submits nothing
+export GROQ_API_KEY=...                                                    # your own key (or GEMINI_API_KEY)
+.venv/bin/python -m calibrated_assistant.cli run --dry-run                 # real model, submits nothing
+.venv/bin/python -m calibrated_assistant.cli run                           # ONE practice submission (stored by the service)
+.venv/bin/python -m calibrated_assistant.cli eval --experiment             # offline A/B test of long-term memory
+.venv/bin/python -m calibrated_assistant.cli memory                        # what memory has learned
+.venv/bin/python -m calibrated_assistant.cli ui                            # local web UI at http://127.0.0.1:8765</pre>
+      </div>
+      <div class="actions">
+        <a class="btn btn-gold" href="https://github.com/calibrated-assistant/calibrated-assistant" data-i18n="btn_repo">View the code</a>
+        <a class="btn btn-ghost" href="https://x.com/CalibratedAsst" dir="ltr">@CalibratedAsst</a>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="foot">
+      <p class="disclosure" dir="ltr">The author of this project is affiliated with the Mizan project.</p>
+      <p id="disclosureAr" hidden>صاحب هذا المشروع مرتبط بمشروع ميزان.</p>
+      <p data-i18n="foot_demo">Static demo. No API key is used here, and no answers are submitted.</p>
+      <p dir="ltr">© 2026 calibrated-assistant contributors · MIT</p>
+      <p class="links">
+        <a href="https://github.com/calibrated-assistant/calibrated-assistant">GitHub</a>
+        <a href="https://x.com/CalibratedAsst" dir="ltr">@CalibratedAsst</a>
+        <a href="https://github.com/calibrated-assistant/calibrated-assistant/blob/main/LICENSE">MIT licence</a>
+      </p>
+    </div>
+  </footer>
+
+  <div id="lightbox" role="dialog" aria-modal="true" hidden>
+    <button type="button" id="lbClose" data-i18n="close">Close</button>
+    <img id="lbImg" alt="">
+  </div>
+
+  <script>
+    const I18N = {
+      en: {
+        skip: "Skip to content",
+        nav_about: "About", nav_arch: "Architecture", nav_results: "Results",
+        nav_replay: "Replay", nav_ui: "Interface", nav_run: "Run it",
+        kicker: "Open source · MIT · LangGraph",
+        lede: "A small teaching project: an assistant that answers true/false statements with a confidence, learns from its calibration mistakes, and says “I don’t know” when it should.",
+        pill_yes: "yes", pill_no: "no", pill_idk: "I don’t know",
+        btn_repo: "View the code",
+        about_kicker: "What it is",
+        about_title: "Honest answers, with a number attached",
+        about_body: "Give it a true/false statement. It returns yes, no, or “I don’t know”, plus a confidence between 0 and 1. It uses the public Mizan practice test the same way any outside user would. This page is a static demo: there is no live model here, and no API key is used.",
+        arch_kicker: "Seven modules",
+        arch_title: "A brain-inspired path, not a brain simulation",
+        arch_note: "The module names borrow from neuroscience as design metaphors. This is ordinary Python plus one language model, organised into specialised steps. It does not simulate a brain, and it makes no claim about intelligence.",
+        m1t: "Perception", m1d: "Classify the statement and flag risky wording.",
+        m2t: "Working memory", m2d: "The graph state: the statement, its percept, and the plan sit here for the rest of the pass.",
+        m3t: "Long-term memory", m3d: "Past answers and outcomes, and a per-category calibration shrink.",
+        m4t: "Executive planner", m4d: "Choose lookup, reason, or abstain — and call a tool when one can decide the statement.",
+        m5t: "Reasoning", m5d: "One language-model call, behind a pluggable Model interface.",
+        m6t: "Metacognition", m6d: "Self-critique, a risk cap, memory shrink, and a rule that disagreement becomes “I don’t know”.",
+        m7t: "Reflection", m7d: "After the outcome is known, update long-term memory.",
+        res_kicker: "Practice results · 3 Dec 2026",
+        res_title: "A near-perfect score, read honestly",
+        res_model: "Model: openai/gpt-oss-120b via Groq, temperature 0. Ten public practice items. Version 0.2.0.",
+        kpi_brier: "Lower is better. Practice only — not a rating.",
+        kpi_acc_l: "Accuracy", kpi_acc: "10 of 10 correct. 5 solved by the calculator tool, 5 by the model.",
+        kpi_conf_l: "Mean confidence", kpi_conf: "Average confidence on the ten answers.",
+        ceil_t: "This is a ceiling effect, not skill",
+        ceil_d: "The ten questions are public, evergreen and easy. Five are proved by a built-in calculator; the other five a strong model likely already knows. A near-perfect Brier here says nothing about calibration on hard or future questions. Only the daily pool (5 questions a day; a rating needs 50 resolved answers in a category) can rate it. Practice results are not a Mizan rating.",
+        res_link: "Open the saved practice result",
+        res_report: "Full written report",
+        bugs_t: "Bugs the offline evaluation found — and that we kept",
+        bug1_t: "Self-critique flipped correct answers",
+        bug1_d: "The reviewer confused “is the forecaster right?” with “is the statement true?”, and flipped 3 correct answers to wrong ones at 97–99% confidence. The prompt was fixed, and disagreement between the two passes now means “I don’t know”. The superseded run is kept in the report.",
+        bug2_t: "Memory counted tool-proved answers",
+        bug2_d: "Long-term memory treated calculator-proved answers as if the model had produced them, making the model look better calibrated than it was. Memory now learns only from model-produced answers.",
+        mem_t: "Memory slightly hurt on this easy set",
+        mem_d: "On 24 offline probes, Brier was 0.0063 with memory against 0.0018 without it. The model was already right, so shrinking confidence only cost points. This was left untuned on purpose. After the fixes, every item (10 practice + 49 probes) was answered correctly, so calibration under real mistakes is still untested.",
+        rep_kicker: "Saved run · no live model",
+        rep_title: "Replay the ten practice questions",
+        rep_note: "These are the stored answers from the v0.2.0 practice run. Nothing is computed on this page.",
+        rep_loading: "Loading the saved run…",
+        prev: "Previous", next: "Next",
+        path_tool: "tool", path_model: "model",
+        truth_true: "true", truth_false: "false",
+        label_answer: "Answer", label_conf: "Confidence", label_truth: "Truth",
+        label_brier: "Squared error", label_cat: "Category",
+        ui_kicker: "Local interface",
+        ui_title: "A bilingual UI, on your machine only",
+        ui_note: "The live assistant runs on localhost. It never shows API keys, and it has no button to submit answers to the Mizan ledger. These are screenshots of that local UI, not of this static page.",
+        s1: "Ask — Arabic", s2: "Answer and the seven-step trace — Arabic",
+        s3: "Long-term memory — Arabic", s4: "Practice results — Arabic",
+        s5: "Public passport, read-only — Arabic",
+        s6: "Answer and trace — English", s7: "Practice results — English",
+        run_kicker: "On your machine",
+        run_title: "Run it yourself",
+        run_note: "You will need Python 3.10+ and, for a real model, your own Groq or Gemini key. The stub path needs no key and submits nothing.",
+        copy: "Copy", copied: "Copied",
+        foot_demo: "Static demo. No API key is used here, and no answers are submitted.",
+        close: "Close"
+      },
+      ar: {
+        skip: "تجاوز إلى المحتوى",
+        nav_about: "عنه", nav_arch: "البنية", nav_results: "النتائج",
+        nav_replay: "إعادة العرض", nav_ui: "الواجهة", nav_run: "شغّله",
+        kicker: "مفتوح المصدر · MIT · LangGraph",
+        lede: "مشروع تعليمي صغير: مساعد يجيب على جمل صحيحة أو خاطئة بنسبة ثقة، يتعلّم من أخطاء المعايرة، ويقول «لا أعرف» حين يلزم.",
+        pill_yes: "نعم", pill_no: "لا", pill_idk: "لا أعرف",
+        btn_repo: "شوف الكود",
+        about_kicker: "شو هو",
+        about_title: "جواب صريح، ومعه رقم",
+        about_body: "تعطيه جملة صحيحة أو خاطئة، فيرجّع نعم أو لا أو «لا أعرف»، مع ثقة بين 0 و 1. بيستخدم اختبار التمرين العلني لميزان بنفس طريقة أي مستخدم خارجي. هالصفحة عرض ثابت: ما في نموذج حي هون، وما بنستخدم أي مفتاح.",
+        arch_kicker: "سبع وحدات",
+        arch_title: "مسار مستوحى من الدماغ، مش محاكاة لدماغ",
+        arch_note: "أسماء الوحدات استعارة تصميمية من علم الأعصاب. هاد بايثون عادي مع نموذج لغة واحد، مقسوم على خطوات متخصصة. ما بيحاكي دماغ، وما بيدّعي ذكاء.",
+        m1t: "الإدراك", m1d: "يصنّف الجملة ويعلّم الصياغات الخطرة.",
+        m2t: "الذاكرة العاملة", m2d: "حالة المخطط: الجملة وتصنيفها والخطة تقعد هون لباقي الخطوة.",
+        m3t: "الذاكرة الطويلة", m3d: "الأجوبة والنتائج السابقة، ومعامل تقليص للثقة حسب الفئة.",
+        m4t: "المخطّط التنفيذي", m4d: "يختار بحثاً أو تفكيراً أو امتناعاً، ويستدعي أداة إذا قدرت تحسم الجملة.",
+        m5t: "التفكير", m5d: "نداء واحد لنموذج اللغة، وراء واجهة نموذج قابلة للاستبدال.",
+        m6t: "الوعي الذاتي", m6d: "نقد ذاتي، وسقف للمخاطرة، وتقليص من الذاكرة، وقاعدة إن الاختلاف بين المرحلتين يصير «لا أعرف».",
+        m7t: "التأمّل", m7d: "بعد ما تُعرف النتيجة، تتحدث الذاكرة الطويلة.",
+        res_kicker: "نتائج التمرين · 3 كانون الأول 2026",
+        res_title: "نتيجة شبه كاملة، نقرأها بصدق",
+        res_model: "النموذج: openai/gpt-oss-120b عبر Groq، بدرجة حرارة 0. عشر بنود تمرين علنية. الإصدار 0.2.0.",
+        kpi_brier: "كل ما قلّ، كل ما كان أحسن. تمرين فقط — مش تصنيف.",
+        kpi_acc_l: "الدقة", kpi_acc: "10 من 10 صحيحة. 5 حلتها أداة الحاسبة، و 5 حلّها النموذج.",
+        kpi_conf_l: "متوسط الثقة", kpi_conf: "متوسط الثقة على الأجوبة العشرة.",
+        ceil_t: "هاد تأثير سقف، مش مهارة",
+        ceil_d: "الأسئلة العشرة علنية وسهلة وثابتة. خمسة منها بتحسمها حاسبة مدمجة، والخمسة التانية نموذج قوي غالباً بيعرفها أصلاً. نتيجة بريير شبه كاملة هون ما بتقول إشي عن المعايرة على أسئلة صعبة أو مستقبلية. اللي بقدر يقيّمه هو المخزون اليومي (5 أسئلة باليوم؛ التصنيف بدّه 50 جواباً محسوماً في الفئة). نتائج التمرين مش تصنيف ميزان.",
+        res_link: "افتح نتيجة التمرين المحفوظة",
+        res_report: "التقرير الكامل",
+        bugs_t: "أخطاء لقاها التقييم دون اتصال — وخلّيناها ظاهرة",
+        bug1_t: "النقد الذاتي قلب أجوبة صحيحة",
+        bug1_d: "المراجع خلط بين «هل المتوقّع صح؟» و«هل الجملة صحيحة؟»، وقلب 3 أجوبة صحيحة إلى خطأ بثقة 97–99%. اصلحنا النص، وصار الاختلاف بين المرحلتين يعني «لا أعرف». الجولة الملغاة محفوظة في التقرير.",
+        bug2_t: "الذاكرة حسبت أجوبة الأدوات",
+        bug2_d: "الذاكرة الطويلة عاملت الأجوبة اللي أثبتتها الحاسبة وكأنها من النموذج، فخلّته يبان أضبط مما هو. هلأ بتتعلم الذاكرة بس من أجوبة النموذج.",
+        mem_t: "الذاكرة ضرّت شوي على هالمجموعة السهلة",
+        mem_d: "على 24 بنداً دون اتصال، كان بريير 0.0063 مع الذاكرة مقابل 0.0018 بدونها. النموذج كان أصلاً صح، فتقليص الثقة كلّف نقاط. تركنا الضبط متعمّد. بعد التصليح، كل البنود (10 تمرين + 49 اختبار) انجاوبت صح، فالمعايرة تحت الخطأ الحقيقي لسا مش مختبرة.",
+        rep_kicker: "جولة محفوظة · بدون نموذج حي",
+        rep_title: "أعِد عرض الأسئلة العشرة",
+        rep_note: "هدول الأجوبة المخزّنة من جولة التمرين بالإصدار 0.2.0. ما في شي بينحسب على هالصفحة.",
+        rep_loading: "عم تحمّل الجولة المحفوظة…",
+        prev: "السابق", next: "التالي",
+        path_tool: "أداة", path_model: "نموذج",
+        truth_true: "صحيحة", truth_false: "خاطئة",
+        label_answer: "الجواب", label_conf: "الثقة", label_truth: "الحقيقة",
+        label_brier: "الخطأ التربيعي", label_cat: "الفئة",
+        ui_kicker: "الواجهة المحلية",
+        ui_title: "واجهة بالعربي والإنجليزي، على جهازك فقط",
+        ui_note: "المساعد الحي بشغّل على localhost. ما بعرض مفاتيح، وما فيه زر لإرسال أجوبة لسجل ميزان. هدول صور لتلك الواجهة المحلية، مش لهاي الصفحة الثابتة.",
+        s1: "اسأل — بالعربي", s2: "الجواب ومسار الخطوات السبع — بالعربي",
+        s3: "الذاكرة الطويلة — بالعربي", s4: "نتائج التمرين — بالعربي",
+        s5: "الجواز العلني، للقراءة فقط — بالعربي",
+        s6: "الجواب والمسار — بالإنجليزي", s7: "نتائج التمرين — بالإنجليزي",
+        run_kicker: "على جهازك",
+        run_title: "شغّله بنفسك",
+        run_note: "بتحتاج بايثون 3.10 أو أحدث، وللنموذج الحقيقي مفتاح Groq أو Gemini تبعك. مسار الـ stub ما بدّه مفتاح وما بيبعت شي.",
+        copy: "انسخ", copied: "تم النسخ",
+        foot_demo: "عرض ثابت. ما في مفتاح هون، وما بينرسل ولا جواب.",
+        close: "إغلاق"
+      }
+    };
+
+    let lang = "en";
+    const langBtn = document.getElementById("langBtn");
+    const disclosureAr = document.getElementById("disclosureAr");
+
+    function applyLang(next) {
+      lang = next;
+      document.documentElement.lang = next;
+      document.documentElement.dir = next === "ar" ? "rtl" : "ltr";
+      langBtn.textContent = next === "ar" ? "EN" : "ع";
+      langBtn.setAttribute("aria-label", next === "ar" ? "Switch to English" : "التبديل إلى العربية");
+      disclosureAr.hidden = next !== "ar";
+      const pack = I18N[next];
+      document.querySelectorAll("[data-i18n]").forEach((el) => {
+        const k = el.getAttribute("data-i18n");
+        if (pack[k] != null) el.textContent = pack[k];
+      });
+      document.querySelectorAll(".shot").forEach((a) => {
+        const k = a.getAttribute("data-caption-key");
+        const img = a.querySelector("img");
+        if (img && pack[k]) img.alt = pack[k];
+      });
+      try { localStorage.setItem("ca-lang", next); } catch (e) {}
+      if (window.__renderReplay) window.__renderReplay();
+    }
+
+    langBtn.addEventListener("click", () => applyLang(lang === "en" ? "ar" : "en"));
+    (function initLang() {
+      let start = "en";
+      try {
+        const q = new URLSearchParams(location.search).get("lang");
+        const saved = localStorage.getItem("ca-lang");
+        if (q === "ar" || q === "en") start = q;
+        else if (saved === "ar" || saved === "en") start = saved;
+        else if ((navigator.language || "").toLowerCase().startsWith("ar")) start = "ar";
+      } catch (e) {}
+      applyLang(start);
+    })();
+
+    document.querySelectorAll("[data-copy]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const sel = btn.getAttribute("data-copy");
+        const node = document.querySelector(sel);
+        const text = node ? node.textContent.replace(/\u00a0/g, " ") : "";
+        try {
+          await navigator.clipboard.writeText(text);
+          btn.textContent = I18N[lang].copied;
+          setTimeout(() => { btn.textContent = I18N[lang].copy; }, 1600);
+        } catch (e) {}
+      });
+    });
+
+    const lb = document.getElementById("lightbox");
+    const lbImg = document.getElementById("lbImg");
+    document.querySelectorAll("a.shot").forEach((a) => {
+      a.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        lbImg.src = a.getAttribute("href");
+        lbImg.alt = (a.querySelector("img") || {}).alt || "";
+        lb.hidden = false;
+        lb.classList.add("open");
+      });
+    });
+    function closeLb() { lb.classList.remove("open"); lb.hidden = true; lbImg.src = ""; }
+    document.getElementById("lbClose").addEventListener("click", closeLb);
+    lb.addEventListener("click", (e) => { if (e.target === lb) closeLb(); });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeLb(); });
+
+    let items = [];
+    let idx = 0;
+    const dots = document.getElementById("replayDots");
+    const card = document.getElementById("replayCard");
+
+    function answerLabel(ans) {
+      if (ans === "yes") return I18N[lang].pill_yes;
+      if (ans === "no") return I18N[lang].pill_no;
+      return I18N[lang].pill_idk;
+    }
+
+    function renderReplay() {
+      if (!items.length) return;
+      dots.innerHTML = "";
+      items.forEach((it, i) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "dot";
+        b.textContent = String(i + 1);
+        if (i === idx) b.setAttribute("aria-current", "true");
+        b.addEventListener("click", () => { idx = i; renderReplay(); });
+        dots.appendChild(b);
+      });
+      const it = items[idx];
+      const stmt = lang === "ar" ? it.statement_ar : it.statement_en;
+      const pathKey = it.path === "tool" ? "path_tool" : "path_model";
+      const truthKey = it.truth ? "truth_true" : "truth_false";
+      const confPct = Math.round(it.confidence * 100);
+      const toolBit = it.tool ? ` · ${it.tool}` : "";
+      card.innerHTML = `
+        <p class="kicker">${it.id} · ${idx + 1} / ${items.length}</p>
+        <h3>${stmt}</h3>
+        <p><span class="tag ${it.path}">${I18N[lang][pathKey]}${toolBit}</span>
+           <span class="tag">${I18N[lang].label_cat}: ${it.category}</span></p>
+        <div class="replay-top" style="margin-top:16px">
+          <div class="meter" style="--p:${confPct}"><b>${confPct}%</b></div>
+          <div>
+            <div class="verdict ${it.answer}">${answerLabel(it.answer)}</div>
+            <p>${I18N[lang].label_conf}: ${it.confidence.toFixed(2)} ·
+               ${I18N[lang].label_truth}: ${I18N[lang][truthKey]} ·
+               ${I18N[lang].label_brier}: ${it.sq_err.toFixed(4)}</p>
+          </div>
+        </div>`;
+      document.getElementById("prevBtn").disabled = idx === 0;
+      document.getElementById("nextBtn").disabled = idx === items.length - 1;
+    }
+    window.__renderReplay = renderReplay;
+
+    document.getElementById("prevBtn").addEventListener("click", () => {
+      if (idx > 0) { idx -= 1; renderReplay(); }
+    });
+    document.getElementById("nextBtn").addEventListener("click", () => {
+      if (idx < items.length - 1) { idx += 1; renderReplay(); }
+    });
+
+    fetch("assets/practice.json")
+      .then((r) => r.json())
+      .then((data) => { items = data.items || []; renderReplay(); })
+      .catch(() => { card.innerHTML = "<p>Could not load the saved run.</p>"; });
+  </script>
+</body>
+</html>
