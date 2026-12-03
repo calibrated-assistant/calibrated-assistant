@@ -1,0 +1,13 @@
+
+!runs/.gitkeep
+# never commit keys or local memory
+*.egg-info/
+*.sqlite3
+.config/
+.env
+.pytest_cache/
+.venv/
+__pycache__/
+memory/
+mizan_key
+runs/*/

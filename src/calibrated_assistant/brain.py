@@ -1,0 +1,116 @@
+"""The COGNITION graph: how the assistant thinks about ONE statement.
+
+          +-----------+    +--------+    +---------+
+ text --> | perceive  |--->| recall |--->|  plan   |   (executive / prefrontal)
+          +-----------+    +--------+    +----+----+
+                                              |
+                  +---------------------------+-------------------------+
+                  | "lookup"                  | "reason"                | "abstain"
+             +----v----+   conclusive?    +----v----+                    |
+             | lookup  |----- no -------->| reason  |                    |
+             +----+----+                  +----+----+                    |
+                  | yes                        |                         |
+                  +----------------------------+-------------------------+
+                                               |
+                                        +------v-------+
+                                        | metacognize  |  -> final yes / no / IDK + confidence
+                                        +--------------+
+
+LEARNING NOTE: `add_conditional_edges` is how LangGraph branches: a router function looks at the
+state and returns the NAME of the next node. Working memory = this graph's state dict.
+"""
+from __future__ import annotations
+
+from typing import TypedDict
+
+from langgraph.graph import END, START, StateGraph
+
+from .memory import Memory
+from .metacog import metacognize
+from .models import Answer, Model
+from .percept import perceive
+from .planner import make_plan
+from .tools import ToolResult
+
+
+class Thought(TypedDict, total=False):
+    """WORKING MEMORY (module 2): everything the assistant is 'holding in mind' for one statement."""
+    statement: str
+    topic: str | None
+    percept: dict
+    memory_note: str
+    plan: dict
+    tool: dict
+    first: dict          # the reasoner's first answer
+    first_source: str    # "model" | "tool" | "abstain"
+    final: dict          # metacognition's decision (answer, confidence, trace)
+    failures: list[str]
+
+
+def build_cognition(model: Model, memory: Memory | None, *, critique: bool = True, risky_cap: float = 0.95,
+                    idk_threshold: float = 0.55, min_n: int = 5, recall_exact: bool = False):
+    # keep rich objects out of the (JSON-saved) state: closures hold them
+    objs: dict = {}
+
+    def perceive_node(s: Thought) -> Thought:
+        p = perceive(s["statement"], s.get("topic"))
+        objs["percept"] = p
+        return {"percept": p.to_dict(), "failures": []}
+
+    def recall_node(s: Thought) -> Thought:
+        if memory is None:
+            return {"memory_note": "memory disabled"}
+        cal = memory.calibration_for(objs["percept"].category, min_n=min_n)
+        note = f"calibration: {cal.basis}"
+        if recall_exact and (row := memory.recall_exact(s["statement"])):
+            note += f"; seen before, truth was {bool(row['truth'])} (recall_exact is ON)"
+        return {"memory_note": note}
+
+    def plan_node(s: Thought) -> Thought:
+        plan, tool = make_plan(objs["percept"], memory=memory, model_is_stub=model.is_stub, min_n=min_n)
+        objs["tool"] = tool
+        return {"plan": plan.to_dict(),
+                "tool": {"tool": tool.tool, "verdict": tool.verdict, "evidence": tool.evidence}}
+
+    def route_plan(s: Thought) -> str:
+        return {"lookup": "lookup", "reason": "reason", "abstain": "metacognize"}[s["plan"]["action"]]
+
+    def lookup_node(s: Thought) -> Thought:
+        t: ToolResult = objs["tool"]
+        if t.verdict is None:
+            return {}
+        # the claim is true iff the tool proved it true
+        return {"first": {"answer": "yes" if t.verdict else "no", "confidence": 1.0, "rationale": t.evidence},
+                "first_source": "tool"}
+
+    def route_lookup(s: Thought) -> str:
+        return "metacognize" if s.get("first_source") == "tool" else "reason"
+
+    def reason_node(s: Thought) -> Thought:
+        p = objs["percept"]
+        ctx = f"category={p.category}; warning signs={', '.join(p.risk_flags) or 'none'}"
+        a = model.answer(s["statement"], ctx)
+        return {"first": {"answer": a.answer, "confidence": a.confidence, "rationale": a.rationale, "raw": a.raw},
+                "first_source": "model", "failures": list(s.get("failures", [])) + a.failures}
+
+    def metacog_node(s: Thought) -> Thought:
+        src = s.get("first_source") or "abstain"
+        f = s.get("first") or {"answer": "idk", "confidence": 0.5, "rationale": s["plan"]["why"]}
+        first = Answer(f["answer"], f["confidence"], rationale=f.get("rationale", ""))
+        d = metacognize(objs["percept"], first, source=src, model=model, memory=memory, critique=critique,
+                        risky_cap=risky_cap, idk_threshold=idk_threshold, min_n=min_n)
+        return {"final": {"answer": d.answer, "confidence": d.confidence, "trace": d.trace},
+                "first_source": src, "failures": list(s.get("failures", [])) + d.failures}
+
+    g = StateGraph(Thought)
+    for name, fn in [("perceive", perceive_node), ("recall", recall_node), ("plan", plan_node),
+                     ("lookup", lookup_node), ("reason", reason_node), ("metacognize", metacog_node)]:
+        g.add_node(name, fn)
+    g.add_edge(START, "perceive")
+    g.add_edge("perceive", "recall")
+    g.add_edge("recall", "plan")
+    g.add_conditional_edges("plan", route_plan, {"lookup": "lookup", "reason": "reason", "metacognize": "metacognize"})
+    g.add_conditional_edges("lookup", route_lookup, {"metacognize": "metacognize", "reason": "reason"})
+    g.add_edge("reason", "metacognize")
+    g.add_edge("metacognize", END)
+    return g.compile()

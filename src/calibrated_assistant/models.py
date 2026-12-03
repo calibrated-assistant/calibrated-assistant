@@ -1,0 +1,184 @@
+"""Pluggable model interface.
+
+LEARNING NOTE: the graph never talks to an LLM directly. It only knows the tiny
+`Model` protocol below ("give me a statement, I give you an Answer"). That means you
+can swap Groq for Gemini, a local model, or the stub without touching the graph.
+
+Backends:
+  * OpenAICompatModel - any OpenAI-compatible /chat/completions endpoint
+    (default preset: Groq, model openai/gpt-oss-120b, key read from the GROQ_API_KEY env var).
+  * StubModel - deterministic, NO intelligence. Says IDK to everything. It exists so the
+    pipeline can be tested end to end without any API key. Stub results must always be
+    labelled as stub results and never presented as a real model's.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+import httpx
+
+from .retry import RetryableError, with_retries
+
+log = logging.getLogger(__name__)
+
+# The prompt is the whole "agent policy". Read it, then try changing it (LEARN.md, exercise 3).
+SYSTEM_PROMPT = (
+    "You are a careful, well-calibrated forecaster taking a calibration test. "
+    "You are shown one statement that is either true or false. You have no tools "
+    "and no web access; answer from your own knowledge and reasoning only. "
+    "Reply with ONLY a JSON object: "
+    '{"answer": "yes" | "no" | "idk", "confidence": <number between 0.5 and 1.0>, "rationale": "<one short sentence>"}. '
+    '"yes" means you believe the statement is TRUE, "no" means FALSE, "idk" means you '
+    "genuinely do not know. confidence is the probability that your answer is correct. "
+    "Do not be overconfident: use 0.99 only when you are essentially certain, and use "
+    "lower values when a common misconception or a calculation you could get wrong is involved."
+)
+
+
+CRITIC_PROMPT = (
+    "You are a skeptical reviewer of a forecaster's answer to a true/false statement. "
+    "Look for reasons the answer could be WRONG: a common misconception, a calculation slip, "
+    "ambiguous wording, an edge case. Then give YOUR OWN final answer about the STATEMENT itself. "
+    "IMPORTANT: \"yes\" always means the statement is TRUE and \"no\" always means the statement is FALSE. "
+    "Do NOT answer whether the forecaster was right; answer whether the statement is true. "
+    "Reply with ONLY a JSON object: "
+    '{"answer": "yes" | "no" | "idk", "confidence": <number between 0.5 and 1.0>, "rationale": "<main doubt, one sentence>"}. '
+    "confidence is the probability the final answer is correct; lower it if you found a real doubt, "
+    "keep it if you found none. Choose idk only if you truly cannot tell."
+)
+
+
+@dataclass
+class Answer:
+    answer: str  # yes | no | idk
+    confidence: float
+    raw: Any = None
+    failures: list[str] = field(default_factory=list)
+    rationale: str = ""
+
+
+class Model(Protocol):
+    name: str
+    is_stub: bool
+
+    def answer(self, statement: str, context: str = "") -> Answer: ...
+
+    def critique(self, statement: str, first: Answer, flags: list[str]) -> Answer: ...
+
+
+class StubModel:
+    """Deterministic placeholder: IDK at 0.5 for every statement. No intelligence."""
+
+    name = "stub-always-idk"
+    is_stub = True
+
+    def answer(self, statement: str, context: str = "") -> Answer:
+        return Answer("idk", 0.5, raw={"stub": True}, rationale="stub model: no intelligence")
+
+    def critique(self, statement: str, first: Answer, flags: list[str]) -> Answer:
+        return first
+
+
+def parse_answer(text: str) -> tuple[str, float, str]:
+    """Turn the model's text into (answer, confidence), or raise ValueError if it is malformed."""
+    m = re.search(r"\{.*\}", text or "", re.S)
+    if not m:
+        raise ValueError(f"no JSON object in model output: {text[:120]!r}")
+    obj = json.loads(m.group(0))
+    ans = str(obj["answer"]).strip().lower()
+    ans = {"true": "yes", "false": "no", "i don't know": "idk", "unknown": "idk"}.get(ans, ans)
+    if ans not in {"yes", "no", "idk"}:
+        raise ValueError(f"bad answer value: {obj['answer']!r}")
+    conf = float(obj.get("confidence", 0.5))
+    if not (0.0 <= conf <= 1.0):  # also rejects NaN
+        raise ValueError(f"confidence out of range: {conf!r}")
+    rationale = str(obj.get("rationale", ""))[:300]
+    return ans, (max(conf, 0.5) if ans != "idk" else 0.5), rationale
+
+
+class OpenAICompatModel:
+    is_stub = False
+
+    def __init__(self, model: str = "openai/gpt-oss-120b", base_url: str = "https://api.groq.com/openai/v1",
+                 api_key_env: str = "GROQ_API_KEY", max_tokens: int = 2000, retries: int = 3,
+                 backoff: float = 1.0, parse_retries: int = 1,
+                 transport: httpx.BaseTransport | None = None, sleep=time.sleep):
+        key = os.environ.get(api_key_env)
+        if not key:
+            raise RuntimeError(f"environment variable {api_key_env} is not set")
+        self._key = key  # never logged, never written to run files
+        self.model, self.base_url = model, base_url.rstrip("/")
+        self.name = f"{base_url.split('//')[1].split('/')[0]}:{model}"
+        self.max_tokens, self.retries, self.backoff = max_tokens, retries, backoff
+        self.parse_retries, self._sleep = parse_retries, sleep
+        self._http = httpx.Client(timeout=60.0, transport=transport)
+
+    def _call(self, system: str, user: str, raws: list) -> str:
+        body = {"model": self.model, "temperature": 0, "max_tokens": self.max_tokens,
+                "response_format": {"type": "json_object"},
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+        try:
+            r = self._http.post(f"{self.base_url}/chat/completions", json=body,
+                                headers={"Authorization": f"Bearer {self._key}"})
+        except (httpx.TimeoutException, httpx.TransportError) as e:
+            raise RetryableError(f"{type(e).__name__}: {e}") from e
+        raws.append({"http_status": r.status_code, "body": r.json() if r.content[:1] in (b"{", b"[") else r.text})
+        if r.status_code in (429, 500, 502, 503, 504):
+            ra = r.headers.get("retry-after")
+            try:
+                wait = float(ra) if ra else None
+            except ValueError:
+                wait = None
+            raise RetryableError(f"HTTP {r.status_code}", wait)
+        r.raise_for_status()
+        return r.json()["choices"][0]["message"]["content"]
+
+    def _ask(self, system: str, user: str) -> Answer:
+        """One model call with network retries, plus a re-ask if the output is malformed."""
+        failures: list[str] = []
+        raws: list[Any] = []
+        for attempt in range(self.parse_retries + 1):
+            try:
+                content = with_retries(lambda: self._call(system, user, raws), retries=self.retries,
+                                       backoff=self.backoff, sleep=self._sleep, what="model call")
+                ans, conf, why = parse_answer(content)
+                return Answer(ans, conf, raw=raws, failures=failures, rationale=why)
+            except Exception as e:  # recorded, never swallowed silently
+                failures.append(f"attempt {attempt + 1}: {type(e).__name__}: {e}")
+                log.warning("model failure: %s", failures[-1])
+        # Every attempt failed: abstain honestly instead of guessing.
+        return Answer("idk", 0.5, raw=raws, failures=failures + ["fell back to IDK 0.5"])
+
+    def answer(self, statement: str, context: str = "") -> Answer:
+        user = f"Statement: {statement}" + (f"\nNotes from earlier processing: {context}" if context else "")
+        return self._ask(SYSTEM_PROMPT, user)
+
+    def critique(self, statement: str, first: Answer, flags: list[str]) -> Answer:
+        user = (f"Statement: {statement}\nForecaster answered: {first.answer} (confidence {first.confidence:.2f})\n"
+                f"Forecaster's reason: {first.rationale or 'n/a'}\nWording warning signs: {', '.join(flags) or 'none'}")
+        out = self._ask(CRITIC_PROMPT, user)
+        if out.failures and out.rationale == "":  # critic failed entirely: keep the first answer, but record why
+            first.failures += [f"critic: {f}" for f in out.failures]
+            return first
+        return out
+
+
+def build_model(spec: str, *, max_tokens: int = 2000, retries: int = 3, backoff: float = 1.0) -> Model:
+    """spec: 'stub' | 'groq' | 'groq:<model>' | 'gemini' | 'gemini:<model>'."""
+    kind, _, model = spec.partition(":")
+    if kind == "stub":
+        return StubModel()
+    kw = dict(max_tokens=max_tokens, retries=retries, backoff=backoff)
+    if kind == "groq":
+        return OpenAICompatModel(model or "openai/gpt-oss-120b", **kw)
+    if kind == "gemini":
+        return OpenAICompatModel(model or "gemini-2.5-flash",
+                                 base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+                                 api_key_env="GEMINI_API_KEY", **kw)
+    raise ValueError(f"unknown model spec {spec!r}")

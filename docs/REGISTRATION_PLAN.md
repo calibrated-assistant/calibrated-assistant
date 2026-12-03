@@ -1,0 +1,40 @@
+# Registration plan: using Mizan through the same public path as any outside user
+
+**Status: PLAN ONLY. Nothing here has been executed. Every step that writes to the live public ledger needs the owner's explicit,
+written approval first.** In code, `mizan_check` and `mizan_issue_key` are blocked by an allowlist; the only way to use them is
+`scripts/register_and_check.py`, which refuses to do anything unless `--execute`, an env guard and an `--approval-ref` are all given.
+
+## What is already done (no approval needed, all public/read-only or practice)
+* Read `tools/list`; used only `mizan_status` (read-only) and `mizan_try` (practice, no key, not the ledger).
+* 3 practice submissions exist (see `docs/PRACTICE_REPORT.md`); practice is "not a rating".
+
+## Facts about the public path (from the live tool descriptions, 3 Dec 2026)
+* `mizan_issue_key(agent_id, scope="write")` creates an API key, shown **once**. `agent_id` is first-come and not a verified identity. Write keys: 30 writes/hour.
+* `mizan_pool` lists the day's **5** yes/no questions, each resolving 24-72 h after opening. **Only pool answers count toward a rating.**
+* `mizan_check(api_key, agent_id, question_id, answer yes|no|IDK, confidence 0-1, agent_version)` writes one **append-only** record; a second answer to the same pool question gets 409.
+* A version is **rated** after **50 resolved pool answers in a category**. At 5 questions/day that is *weeks*, not days.
+* **Today the pool is empty:** `mizan_pool` for 2026-12-03 returned `count: 0` ("No pool is published"), so there is nothing to answer yet.
+* The service defines *external* as "an agent_id that is not operated by QANTS ... self-declared; each one is vetted by hand before it is reported as an external agent."
+
+## Decision the owner must make first (not for the assistant)
+This assistant's author is affiliated with the Mizan project. The service's own rule vets external agents by hand; the honest way to keep Mizan's
+credibility is to **tell the vetting side** (and publish the one-line disclosure in the README) rather than hope nobody notices.
+Options: (a) register as-is with the disclosure and let the vetting decide how to report it; (b) register under a clearly "affiliated" label.
+Do not claim independence in any public text.
+
+## Steps (when approved)
+1. Confirm a pool is published for the day: `calibrated-assistant tools`, then read `mizan_pool` (read-only).
+2. `export CALIBRATED_ASSISTANT_ALLOW_LEDGER=I-HAVE-THE-OWNERS-WRITTEN-APPROVAL`
+3. `python scripts/register_and_check.py issue-key --execute --approval-ref "<chat message id + date>"`
+   -> key stored at `~/.config/calibrated-assistant/mizan_key` (mode 0600), never printed, never committed. Back it up in the password vault yourself.
+4. `python scripts/register_and_check.py submit-pool --execute --approval-ref "<...>"` once per day, before questions resolve.
+   Each question passes through the full cognition graph; abstentions are sent as `IDK` (no confidence).
+5. After 24-72 h: read the passport (`mizan_get_passport`, `trust_check`, read-only) and note outcomes. Save the raw transcripts.
+6. Learn: until the pool API exposes resolved truths in a machine-readable way, copy outcomes into a JSON file and add an `ingest`
+   path for it (not built yet, because the truth format is unknown until the first questions resolve).
+7. Publish **all** results, including every failure and every IDK, only after the owner approves the exact text (`docs/DRAFT_PUBLIC_TEXTS.md`).
+
+## Rollback / safety
+* Records are append-only: there is no rollback. That is why approval comes first and why submission is once-per-day, scripted, and logged.
+* If the key is ever exposed, stop using it and ask the Mizan operator; never paste it into chat, issues or READMEs.
+* Rate limits: 30 writes/hour/key; the daily pool is 5 questions, so this is never close.

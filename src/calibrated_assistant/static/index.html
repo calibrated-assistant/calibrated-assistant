@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>calibrated-assistant</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@300;400;500;600;700&family=IBM+Plex+Sans:ital,wght@0,300;0,400;0,500;0,600;1,400&family=Fraunces:opsz,wght@9..144,500;9..144,600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #f3eee4;
+      --bg-2: #fffaf2;
+      --ink: #1b1712;
+      --muted: #6d655b;
+      --line: #e4d9c8;
+      --accent: #9a3b28;
+      --accent-soft: #f3e0d8;
+      --yes: #1f6b4a;
+      --yes-bg: #e5f3eb;
+      --no: #9a3b28;
+      --no-bg: #f8e8e3;
+      --idk: #7a6230;
+      --idk-bg: #f3ecd8;
+      --shadow: 0 18px 40px rgba(60, 40, 20, .08);
+      --radius: 18px;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; background: var(--bg); color: var(--ink); }
+    body {
+      font-family: "IBM Plex Sans", "IBM Plex Sans Arabic", system-ui, sans-serif;
+      min-height: 100vh;
+      line-height: 1.55;
+    }
+    [dir="rtl"] body { font-family: "IBM Plex Sans Arabic", "IBM Plex Sans", system-ui, sans-serif; }
+    header {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      padding: 20px 28px 8px; max-width: 1120px; margin: 0 auto;
+    }
+    .brand { display: flex; align-items: baseline; gap: 10px; text-decoration: none; color: inherit; }
+    .brand strong {
+      font-family: Fraunces, "IBM Plex Sans Arabic", serif;
+      font-weight: 600; font-size: 1.45rem; letter-spacing: -.03em;
+    }
+    .brand span { color: var(--muted); font-size: .86rem; }
+    nav { display: flex; gap: 6px; flex-wrap: wrap; }
+    nav button, .lang {
+      border: 0; background: transparent; color: var(--muted); cursor: pointer;
+      font: inherit; padding: 8px 12px; border-radius: 999px;
+    }
+    nav button[aria-current="page"] { background: var(--ink); color: var(--bg-2); }
+    .lang { border: 1px solid var(--line); color: var(--ink); background: var(--bg-2); }
+    main { max-width: 1120px; margin: 0 auto; padding: 12px 28px 64px; }
+    .view { display: none; }
+    .view.on { display: block; }
+    .hero {
+      background: var(--bg-2); border-radius: 28px; padding: 28px;
+      box-shadow: var(--shadow); border: 1px solid var(--line);
+    }
+    h1, h2, h3 { font-family: Fraunces, "IBM Plex Sans Arabic", serif; font-weight: 600; letter-spacing: -.02em; }
+    h1 { font-size: 2rem; margin: 0 0 8px; }
+    .lede { color: var(--muted); margin: 0 0 22px; max-width: 46rem; }
+    textarea {
+      width: 100%; min-height: 110px; resize: vertical; font: inherit; color: inherit;
+      border: 1px solid var(--line); border-radius: 16px; padding: 14px 16px; background: #fff;
+    }
+    textarea:focus { outline: 2px solid var(--ink); border-color: var(--ink); }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+    .ask {
+      background: var(--ink); color: var(--bg-2); border: 0; border-radius: 999px;
+      padding: 12px 22px; font: inherit; font-weight: 600; cursor: pointer;
+    }
+    .ask:disabled { opacity: .55; cursor: wait; }
+    .hint { color: var(--muted); font-size: .9rem; }
+    .error { color: var(--accent); margin-top: 12px; }
+    .result { margin-top: 28px; display: grid; grid-template-columns: 280px 1fr; gap: 22px; }
+    @media (max-width: 800px) { .result { grid-template-columns: 1fr; } header, main { padding-inline: 16px; } }
+    .verdict {
+      background: var(--bg); border-radius: var(--radius); padding: 22px; text-align: center;
+      border: 1px solid var(--line);
+    }
+    .verdict .word {
+      font-family: Fraunces, "IBM Plex Sans Arabic", serif; font-size: 2.4rem;
+      margin: 8px 0 0; letter-spacing: -.03em;
+    }
+    .verdict.yes { background: var(--yes-bg); color: var(--yes); }
+    .verdict.no { background: var(--no-bg); color: var(--no); }
+    .verdict.idk { background: var(--idk-bg); color: var(--idk); }
+    .meter {
+      --p: 50; width: 132px; height: 132px; margin: 0 auto 8px; border-radius: 50%;
+      background: conic-gradient(currentColor calc(var(--p) * 1%), rgba(0,0,0,.08) 0);
+      display: grid; place-items: center;
+    }
+    .meter b { width: 96px; height: 96px; border-radius: 50%; background: var(--bg-2); display: grid; place-items: center; font-size: 1.35rem; color: var(--ink); }
+    .source { font-size: .8rem; color: var(--muted); margin-top: 10px; }
+    .timeline { list-style: none; margin: 0; padding: 0; }
+    .timeline li {
+      position: relative; padding: 0 0 18px 0; padding-inline-start: 28px;
+      border-inline-start: 2px solid var(--line); margin-inline-start: 11px;
+    }
+    .timeline li:last-child { border: 0; padding-bottom: 0; }
+    .dot {
+      position: absolute; inset-inline-start: -11px; top: 4px; width: 20px; height: 20px;
+      border-radius: 50%; background: var(--ink); color: var(--bg-2);
+      font-size: 11px; font-weight: 600; display: grid; place-items: center;
+    }
+    .mod { font-weight: 600; }
+    .sum { color: var(--muted); font-size: .92rem; }
+    .trace { margin: 6px 0 0; padding: 0; list-style: none; font-size: .86rem; color: var(--muted); }
+    .trace li::before { content: "— "; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 14px; }
+    .card {
+      background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--radius);
+      padding: 16px 18px; box-shadow: var(--shadow);
+    }
+    .card h3 { margin: 0 0 6px; font-size: 1.15rem; }
+    .kpi { font-family: Fraunces, serif; font-size: 1.6rem; margin: 8px 0 0; }
+    .muted { color: var(--muted); }
+    table { width: 100%; border-collapse: collapse; font-size: .92rem; }
+    th, td { text-align: start; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--muted); font-weight: 500; }
+    .tag { display: inline-block; font-size: .75rem; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
+    .empty { padding: 28px; text-align: center; color: var(--muted); }
+    footer { max-width: 1120px; margin: 0 auto; padding: 0 28px 32px; color: var(--muted); font-size: .82rem; }
+    a { color: inherit; }
+    bdi, .ltr { unicode-bidi: isolate; direction: ltr; }
+    .url { display: block; direction: ltr; text-align: start; word-break: break-all; font-size: .82rem; }
+    .kpi { direction: ltr; unicode-bidi: isolate; }
+  </style>
+</head>
+<body>
+  <header>
+    <a class="brand" href="#ask"><strong dir="ltr">calibrated.</strong><span data-i="tagline">معايرة صادقة</span></a>
+    <nav>
+      <button data-go="ask" aria-current="page" data-i="nav_ask">اسأل</button>
+      <button data-go="memory" data-i="nav_memory">الذاكرة</button>
+      <button data-go="results" data-i="nav_results">النتائج</button>
+      <button data-go="passport" data-i="nav_passport">الجواز</button>
+      <button class="lang" id="langBtn" type="button">EN</button>
+    </nav>
+  </header>
+  <main>
+    <section id="ask" class="view on">
+      <div class="hero">
+        <h1 data-i="ask_title">اسأل المساعد</h1>
+        <p class="lede" data-i="ask_lede">اكتب جملة صحيحة أو خاطئة. المساعد بجاوب بنعم، أو لا، أو لا أعرف، ومع كل جواب نسبة ثقة ومسار واضح عبر أجزاء التفكير السبعة. ما في إرسال لسجل ميزان من هالصفحة.</p>
+        <textarea id="statement" maxlength="2000" dir="auto" data-ph="ask_ph">العدد 91 عدد أولي.</textarea>
+        <div class="row">
+          <button class="ask" id="askBtn" data-i="ask_btn">اسأل</button>
+          <span class="hint" id="modelHint"></span>
+        </div>
+        <div class="error" id="askErr" hidden></div>
+        <div class="result" id="askResult" hidden></div>
+      </div>
+    </section>
+    <section id="memory" class="view">
+      <h1 data-i="mem_title">الذاكرة الطويلة</h1>
+      <p class="lede" data-i="mem_lede">كيف بتتقلّص الثقة حسب الفئة، من النتائج السابقة. الإجابات اللي أثبتتها الأداة مش محسوبة، حتى ما يتزيّن التقييم.</p>
+      <div id="memoryBox" class="empty" data-i="loading">عم محمّل…</div>
+    </section>
+    <section id="results" class="view">
+      <h1 data-i="res_title">النتائج</h1>
+      <p class="lede" data-i="res_lede">تجارب التدريب المحفوظة محلياً، ومخزون أسئلة اليوم (قراءة فقط).</p>
+      <h2 data-i="res_pool">مخزون اليوم</h2>
+      <div id="poolBox" class="card empty" data-i="loading">عم محمّل…</div>
+      <h2 data-i="res_runs">التجارب المحلية</h2>
+      <div id="runsBox" class="empty" data-i="loading">عم محمّل…</div>
+    </section>
+    <section id="passport" class="view">
+      <h1 data-i="pass_title">جواز المعايرة</h1>
+      <p class="lede" data-i="pass_lede">قراءة فقط من الخدمة العامة. جواز التقييم ما بيتبنى إلا بعد 50 جواب محلول في فئة واحدة من مخزون اليوم، مش من أسئلة التدريب.</p>
+      <div id="passBox" class="empty" data-i="loading">عم محمّل…</div>
+    </section>
+  </main>
+  <footer>
+    <span data-i="footer">واجهة محلية على جهازك فقط. مفتاح ميزان ما بينعرض، والإرسال للسجل العام ما بيتوفّر من هون.</span>
+    <span id="metaLine"></span>
+  </footer>
+<script>
+const T = {
+  ar: {
+    tagline: "معايرة صادقة", nav_ask: "اسأل", nav_memory: "الذاكرة", nav_results: "النتائج", nav_passport: "الجواز",
+    ask_title: "اسأل المساعد",
+    ask_lede: "اكتب جملة صحيحة أو خاطئة. المساعد بجاوب بنعم، أو لا، أو لا أعرف، ومع كل جواب نسبة ثقة ومسار واضح عبر أجزاء التفكير السبعة. ما في إرسال لسجل ميزان من هالصفحة.",
+    ask_ph: "العدد 91 عدد أولي.", ask_btn: "اسأل", asking: "عم يفكّر…",
+    mem_title: "الذاكرة الطويلة", mem_lede: "كيف بتتقلّص الثقة حسب الفئة، من النتائج السابقة. الإجابات اللي أثبتتها الأداة مش محسوبة، حتى ما يتزيّن التقييم.",
+    res_title: "النتائج", res_lede: "تجارب التدريب المحفوظة محلياً، ومخزون أسئلة اليوم (قراءة فقط).",
+    res_pool: "مخزون اليوم", res_runs: "التجارب المحلية",
+    pass_title: "جواز المعايرة", pass_lede: "قراءة فقط من الخدمة العامة. جواز التقييم ما بيتبنى إلا بعد 50 جواب محلول في فئة واحدة من مخزون اليوم، مش من أسئلة التدريب.",
+    footer: "واجهة محلية على جهازك فقط. مفتاح ميزان ما بينعرض، والإرسال للسجل العام ما بيتوفّر من هون.",
+    loading: "عم محمّل…", empty_mem: "الذاكرة فاضية بعد.", empty_runs: "ما في تجارب محفوظة.",
+    confidence: "الثقة", source: "المصدر", category: "الفئة", factor: "معامل التقلّص",
+    hit: "الإصابة", brier: "بريير", n: "العدد", episodes: "الوقائع",
+    yes: "نعم", no: "لا", idk: "لا أعرف", true: "صحيحة", false: "خاطئة",
+    pool_empty: "مخزون اليوم مش منشور بعد.", pool_n: "أسئلة اليوم",
+    stub: "شغّال بالموديل التجريبي (stub) — ما في ذكاء، كل جواب «لا أعرف».",
+    model: "الموديل", no_record: "ما في سجل تقييم بعد.", overall: "كل الفئات",
+    statement: "الجملة", answer: "الجواب", truth: "الحقيقة", wait_reflect: "التأمل بستنى النتيجة."
+  },
+  en: {
+    tagline: "honest calibration", nav_ask: "Ask", nav_memory: "Memory", nav_results: "Results", nav_passport: "Passport",
+    ask_title: "Ask the assistant",
+    ask_lede: "Write a true-or-false statement. The assistant answers yes, no, or I don't know, with a confidence and a clear path through the seven thinking modules. This page never submits to the Mizan ledger.",
+    ask_ph: "The number 91 is prime.", ask_btn: "Ask", asking: "Thinking…",
+    mem_title: "Long-term memory", mem_lede: "How confidence is shrunk by category, from past outcomes. Tool-proved answers are excluded, so the picture is not flattered.",
+    res_title: "Results", res_lede: "Practice runs saved on this machine, and today's question pool (read-only).",
+    res_pool: "Today's pool", res_runs: "Local runs",
+    pass_title: "Calibration passport", pass_lede: "Read-only from the public service. A rating needs 50 resolved daily-pool answers in one category, not practice items.",
+    footer: "Local UI on this machine only. The Mizan key is never shown, and ledger submission is not available here.",
+    loading: "Loading…", empty_mem: "Memory is empty so far.", empty_runs: "No saved runs yet.",
+    confidence: "Confidence", source: "Source", category: "Category", factor: "Shrink factor",
+    hit: "Hit rate", brier: "Brier", n: "n", episodes: "Episodes",
+    yes: "Yes", no: "No", idk: "I don't know", true: "true", false: "false",
+    pool_empty: "No pool is published for today yet.", pool_n: "Today's questions",
+    stub: "Running on the stub model — no intelligence; every answer is I don't know.",
+    model: "Model", no_record: "No rating record yet.", overall: "All categories",
+    statement: "Statement", answer: "Answer", truth: "Truth", wait_reflect: "Reflection waits for the outcome."
+  }
+};
+let lang = localStorage.getItem("ca-lang") || "ar";
+let lastAsk = null;
+const $ = (s, el=document) => el.querySelector(s);
+const $$ = (s, el=document) => [...el.querySelectorAll(s)];
+function t(k){ return (T[lang]||T.ar)[k] || k; }
+function applyLang(){
+  document.documentElement.lang = lang;
+  document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
+  $$("[data-i]").forEach(el => el.textContent = t(el.dataset.i));
+  $$("[data-ph]").forEach(el => el.placeholder = t(el.dataset.ph));
+  $("#langBtn").textContent = lang === "ar" ? "EN" : "ع";
+  const ta = $("#statement");
+  if (!ta.dataset.touched) ta.value = t("ask_ph");
+}
+function go(name){
+  $$(".view").forEach(v => v.classList.toggle("on", v.id === name));
+  $$("nav button[data-go]").forEach(b => b.setAttribute("aria-current", b.dataset.go === name ? "page" : "false"));
+  location.hash = name;
+  if (name === "memory") loadMemory();
+  if (name === "results") loadResults();
+  if (name === "passport") loadPassport();
+}
+$("#langBtn").onclick = () => {
+  lang = lang === "ar" ? "en" : "ar"; localStorage.setItem("ca-lang", lang); applyLang(); loadMeta();
+  if (lastAsk) renderAsk(lastAsk);
+  const cur = (location.hash||"#ask").replace("#","");
+  if (cur==="memory") loadMemory();
+  if (cur==="results") loadResults();
+  if (cur==="passport") loadPassport();
+};
+$$("nav button[data-go]").forEach(b => b.onclick = () => go(b.dataset.go));
+$("#statement").addEventListener("input", () => { $("#statement").dataset.touched = "1"; });
+function ansLabel(a){ a = (a||"").toLowerCase(); return a==="yes"?t("yes"):a==="no"?t("no"):t("idk"); }
+async function jget(url){ const r = await fetch(url, {cache:"no-store"}); if(!r.ok) throw new Error(await r.text()); return r.json(); }
+function esc(s){ return String(s??"").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c])); }
+function bdi(s){ return `<bdi>${esc(s)}</bdi>`; }
+function pct(x){ return (Math.round((Number(x)||0)*1000)/10) + "%"; }
+
+async function loadMeta(){
+  try {
+    const m = await jget("/api/meta");
+    $("#modelHint").textContent = m.model_is_stub ? t("stub") : (t("model") + ": " + m.model);
+    $("#metaLine").textContent = " · " + m.agent + " v" + m.version;
+  } catch(e) { $("#modelHint").textContent = e.message; }
+}
+function renderAsk(data){
+  lastAsk = data;
+  const a = (data.answer||"idk").toLowerCase();
+  const conf = Number(data.confidence||0);
+  const steps = (data.steps||[]).map((s,i) => {
+    const trace = ((s.detail||{}).trace||[]).map(x => `<li>${bdi(x)}</li>`).join("");
+    const title = lang==="ar" ? s.title_ar : s.title_en;
+    const sum = lang==="ar" ? s.summary_ar : s.summary_en;
+    return `<li><span class="dot">${i+1}</span><div class="mod">${esc(title)}</div><div class="sum">${bdi(sum)}</div>${trace?`<ul class="trace">${trace}</ul>`:""}</li>`;
+  }).join("");
+  $("#askResult").hidden = false;
+  $("#askResult").innerHTML = `
+    <div class="verdict ${esc(a)}">
+      <div class="meter" style="--p:${Math.round(conf*100)}"><b>${pct(conf)}</b></div>
+      <div class="muted">${t("confidence")}</div>
+      <div class="word">${esc(ansLabel(a))}</div>
+      <div class="source">${t("source")}: ${esc(data.source||"—")}</div>
+    </div>
+    <ol class="timeline">${steps}</ol>`;
+}
+$("#askBtn").onclick = async () => {
+  const statement = $("#statement").value.trim();
+  $("#askErr").hidden = true; $("#askBtn").disabled = true; $("#askBtn").textContent = t("asking");
+  try {
+    const r = await fetch("/api/ask", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({statement})});
+    if (!r.ok) throw new Error(await r.text());
+    renderAsk(await r.json());
+  } catch(e) {
+    $("#askErr").hidden = false; $("#askErr").textContent = e.message;
+  } finally {
+    $("#askBtn").disabled = false; $("#askBtn").textContent = t("ask_btn");
+  }
+};
+async function loadMemory(){
+  const box = $("#memoryBox");
+  try {
+    const d = await jget("/api/memory");
+    if (!(d.categories||[]).length && !(d.episodes||[]).length) { box.className="empty"; box.textContent=t("empty_mem"); return; }
+    const cards = (d.categories||[]).map(c => `
+      <article class="card">
+        <h3>${esc(c.category)}</h3>
+        <div class="muted">${t("n")} ${c.n} · ${t("hit")} ${pct(c.hit_rate)} · ${t("brier")} ${Number(c.mean_brier).toFixed(3)}</div>
+        <div class="kpi">× ${Number(c.factor).toFixed(2)}</div>
+        <div class="muted">${t("factor")}</div>
+        <p class="muted">${bdi(c.basis||"")}</p>
+      </article>`).join("");
+    const rows = (d.episodes||[]).map(e => `<tr>
+      <td class="ltr">${esc((e.ts||"").replace("T"," ").slice(0,16))}</td><td>${esc(e.category)}</td>
+      <td>${bdi(e.statement)}</td><td>${esc(ansLabel(e.answer))}</td>
+      <td>${pct(e.confidence)}</td>
+      <td>${e.truth==null?"—":(e.truth?t("true"):t("false"))}</td>
+      <td>${e.brier==null?"—":Number(e.brier).toFixed(4)}</td>
+      <td>${esc(e.method||"")}</td>
+    </tr>`).join("");
+    box.className = "";
+    box.innerHTML = `<div class="grid">${cards}</div>
+      <h2 style="margin-top:28px">${t("episodes")}</h2>
+      <div class="card" style="overflow:auto"><table>
+        <thead><tr><th></th><th>${t("category")}</th><th>${t("statement")}</th><th>${t("answer")}</th><th>${t("confidence")}</th><th>${t("truth")}</th><th>${t("brier")}</th><th>${t("source")}</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>`;
+  } catch(e) { box.className="empty"; box.textContent=e.message; }
+}
+async function loadResults(){
+  const poolBox = $("#poolBox"), runsBox = $("#runsBox");
+  try {
+    const p = await jget("/api/pool");
+    if (!p.published) {
+      poolBox.className = "card empty";
+      poolBox.innerHTML = `${esc(t("pool_empty"))}${p.message?`<div class="muted">${bdi(p.message)}</div>`:""}`;
+    } else {
+      const qs = (p.questions||[]).map(q => `<li>${esc(q.question_id||q.id||"")}: ${esc(q.text||q.question||q.statement||JSON.stringify(q))}</li>`).join("");
+      poolBox.className = "card";
+      poolBox.innerHTML = `<strong>${t("pool_n")}: ${p.count}</strong><ul>${qs}</ul>`;
+    }
+  } catch(e) { poolBox.className="card empty"; poolBox.textContent=e.message; }
+  try {
+    const d = await jget("/api/results");
+    if (!(d.runs||[]).length) { runsBox.className="empty"; runsBox.textContent=t("empty_runs"); return; }
+    runsBox.className="grid";
+    runsBox.innerHTML = d.runs.map(r => {
+      const b = r.score && r.score.brier!=null ? r.score.brier : "—";
+      const acc = r.score && r.score.accuracy!=null ? pct(r.score.accuracy) : "—";
+      const url = r.result_url ? `<a class="url" href="${esc(r.result_url)}" target="_blank" rel="noopener">${esc(r.result_url)}</a>` : "";
+      const kind = [r.kind==="dry_run"?"dry-run":r.kind, r.superseded?"superseded":""].filter(Boolean).join(" · ");
+      return `<article class="card">
+        <div class="tag">${esc(kind)}</div>
+        <h3>${t("brier")} <span class="ltr">${esc(String(b))}</span></h3>
+        <div class="muted">${t("hit")} ${esc(String(acc))} · n=${r.n||"—"}</div>
+        <p class="muted ltr">${esc(r.id)}</p>${url}
+      </article>`;
+    }).join("");
+  } catch(e) { runsBox.className="empty"; runsBox.textContent=e.message; }
+}
+async function loadPassport(){
+  const box = $("#passBox");
+  try {
+    const d = await jget("/api/passport");
+    const p = d.passport || {};
+    const rawRec = (p.record || p.statement || "");
+    const rec = /no record/i.test(rawRec) ? t("no_record") : rawRec;
+    const page = p.passport_page ? `<p><a class="url" href="${esc(p.passport_page)}" target="_blank" rel="noopener">${esc(p.passport_page)}</a></p>` : "";
+    const ext = d.status || {};
+    const defn = ext.external_definition;
+    const extLine = Object.entries(ext).filter(([k,v]) => k !== "external_definition" && typeof v !== "object").map(([k,v]) => `<tr><td class="ltr">${esc(k)}</td><td class="ltr">${esc(v)}</td></tr>`).join("");
+    box.className = "";
+    box.innerHTML = `<div class="grid">
+        <article class="card"><h3 class="ltr">${esc(d.agent_id||"")}</h3><p>${esc(rec)}</p>${page}</article>
+        <article class="card"><h3>Brier / ${t("hit")}</h3><p class="muted">${p.current ? bdi(JSON.stringify(p.current)) : esc(t("no_record"))}</p></article>
+      </div>
+      <div class="card" style="margin-top:16px;overflow:auto"><table>${extLine}</table>${defn?`<p class="muted" style="margin-top:12px">${bdi(defn)}</p>`:""}</div>`;
+  } catch(e) { box.className="empty"; box.textContent=e.message; }
+}
+applyLang();
+loadMeta();
+const start = (location.hash||"#ask").replace("#","");
+go(["ask","memory","results","passport"].includes(start) ? start : "ask");
+</script>
+</body>
+</html>
