@@ -1,18 +1,36 @@
 # Using Othman from Claude (MCP)
 
-Othman is an MCP **server**; Claude is the client and keeps its own brain. Five read-only tools:
+Othman is an MCP **server**; Claude is the client and keeps its own brain.
 
 | tool | what it does |
 |---|---|
-| `othman_ask` | a true/false claim or forecast -> `yes` / `no` / `idk`, confidence, evidence, trace, public URLs fetched |
+| `othman_ask` | a question or a true/false claim. If local sources cover it, answers only from them (citation; idk if not enough). Else `yes` / `no` / `idk` with a calibrated confidence |
 | `othman_pool_preview` | today's Mizan pool and what Othman WOULD answer (dry run, nothing is submitted) |
 | `othman_passport` | his public Mizan passport, summarised |
-| `othman_memory` | what his long-term memory has learned (calibration by category) |
-| `othman_about` | version, model, thresholds, the public hosts he may read, what he cannot do |
+| `othman_memory` | remembered facts (`othman_remember`) plus calibration stats from resolved yes/no answers |
+| `othman_about` | version, model, thresholds, sources folder, whether writes are enabled, public hosts, what he cannot do |
+| `othman_add_source` | teach him a field: ingest inline text (with a title) or a PDF/TXT/MD/EPUB from the allowed sources folder |
+| `othman_list_sources` | list the local sources |
+| `othman_remove_source` | delete one local source by id |
+| `othman_remember` | store a short fact in the local notebook |
+| `othman_update_memory` | update a remembered fact by id |
+| `othman_forget` | delete a remembered fact by id |
 
-There is no tool that writes anywhere: no ledger submission, no practice test, no key issuing. The Mizan client is wrapped so
+Write tools are **on** over stdio (Claude Desktop) and **off** over `--http` unless `OTHMAN_MCP_ALLOW_WRITE=1` or `--allow-write`.
+Every write is tagged `origin=claude`, timestamped, and appended to an audit log. Secret-shaped strings are refused, not stored.
+There is still no tool that submits to the Mizan ledger, runs the practice test or issues a key. The Mizan client is wrapped so
 only `mizan_pool`, `mizan_get_passport` and `mizan_status` exist for this server (tests enforce it), and every output is scrubbed
 of secret-shaped strings.
+
+### Local sources (how to teach him a field)
+
+Tell Claude to add sources with `othman_add_source`, then ask with `othman_ask`. You can paste text, or drop a file in the
+allowed sources folder and give its path:
+
+* default folder: `~/Othman/sources` (Windows: `C:\Users\<you>\Othman\sources`). Created if missing. Override with `OTHMAN_SOURCES_DIR`.
+* Paths outside that folder are refused.
+* Indexes, notes and the audit log live in the app data dir: Windows `%LOCALAPPDATA%\calibrated-assistant`, Linux `~/.local/share/calibrated-assistant` (or `$XDG_DATA_HOME/calibrated-assistant`).
+* Size limits: 20 MB per file, 200,000 characters of inline text, 40 sources / 8 million characters in the library. Write rate: 20/minute, 200/hour.
 
 ## A. Claude Desktop (local, stdio)
 

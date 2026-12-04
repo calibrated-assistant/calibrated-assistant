@@ -4,12 +4,23 @@ Claude (Desktop, claude.ai, the mobile app) talks to Othman through MCP, the sam
 but in the other direction: here Othman is the SERVER and Claude is the client. Claude keeps its own brain; Othman
 is a calibrated second opinion that says "I don't know" when he should.
 
-Tools (all READ-ONLY; there is no tool that writes anywhere):
-  othman_ask            a yes/no claim or forecast -> yes / no / idk + confidence + evidence + trace + fetch log
+Tools:
+  othman_ask            a question or a yes/no claim. If local sources cover it, answers only from them (citation + IDK if not enough). Else yes/no/idk + confidence.
   othman_pool_preview   today's Mizan pool and what Othman WOULD answer (a dry run; nothing is ever submitted)
   othman_passport       his public Mizan passport, summarised
-  othman_memory         what his long-term memory has learned (calibration by category)
-  othman_about          version, model, thresholds, the allowlisted public hosts, what he cannot do
+  othman_memory         remembered facts (othman_remember) plus calibration by category
+  othman_about          version, model, thresholds, sources folder, write flag, public hosts, what he cannot do
+  othman_add_source     teach him a field: ingest inline text or a file from the allowed sources folder
+  othman_list_sources   list local sources
+  othman_remove_source  delete one local source
+  othman_remember       store a short fact in the local notebook
+  othman_update_memory  update a remembered fact
+  othman_forget         delete a remembered fact
+
+Write tools are ON by default over stdio (Claude Desktop). Over --http they are OFF unless
+OTHMAN_MCP_ALLOW_WRITE=1 or --allow-write. Every write is tagged origin='claude', timestamped,
+and appended to an audit log. Secret-shaped strings are refused, not stored. File paths may only
+be read from the allowed sources folder (default ~/Othman/sources).
 
 What is deliberately NOT here
   * No tool submits to the Mizan ledger, runs the practice test or issues a key. The Mizan client is wrapped
@@ -49,34 +60,39 @@ from .memory import Memory
 from .models import StubModel, build_model
 from .pool import answer_pool, redact as redact_mizan
 from .telegram_bot import PASSPORT_URL, ReadOnlyMcp, RedactingFilter, scrub
+from .books import BookError, Hit, Library, format_book_answer, grounded_answer
+from .notes import AuditLog, NoteError, Notes, refuse_secrets
+from .paths import PathError, app_data_dir, books_dir, ensure_dir, notes_path, resolve_under, sources_dir, audit_path
 from .webtool import ALLOWED_HOSTS, FetchError, PublicFetcher, check_url
 
 log = logging.getLogger(__name__)
 
 SUPPORTED_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 TOKEN_ENV = "OTHMAN_MCP_TOKEN"
+WRITE_ENV = "OTHMAN_MCP_ALLOW_WRITE"
 MIN_TOKEN_CHARS = 32
 MAX_STATEMENT, MAX_URL, MAX_RULE = 600, 400, 600
+MAX_INLINE_CHARS = 200_000
 MAX_BODY_BYTES = 64 * 1024
 POOL_CACHE_SECONDS = 600
 
 INSTRUCTIONS = (
-    "Othman is a calibrated second opinion. Ask him yes/no claims or forecasts with othman_ask. His answer is yes, no or "
-    "idk (\"I don't know\"), with a confidence that is the probability his answer is correct. idk is a real answer: do "
-    "not turn it into a guess, and do not drop the confidence or the caveats when you relay him. He is read-only: he "
-    "cannot submit anything to any ledger, and he only reads a fixed list of public data sources."
+    "Othman is a calibrated second opinion. Ask him with othman_ask. If he has local sources that cover the question, "
+    "he answers only from those sources, with a citation, and says idk when they are not enough. Otherwise a true/false "
+    "statement goes through his calibrated yes/no brain (idk is a real answer: do not turn it into a guess). "
+    "To teach him a field, add sources with othman_add_source (paste text, or a file in the allowed sources folder) and "
+    "facts with othman_remember. He cannot submit anything to any ledger."
 )
 
 _RO = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True}
 TOOLS = [
     {"name": "othman_ask", "title": "Ask Othman (calibrated yes/no)",
      "description": (
-         "Ask Othman, a calibrated assistant, whether a claim is true or a forecast will come true. Give ONE self-contained "
-         "declarative statement that is either true or false (not a question), with every number, name, unit and date. "
-         "Returns answer = yes | no | idk, confidence (the probability the answer is correct; null when idk), a short "
-         "evidence line, the confidence trace and the list of public URLs fetched. idk means he is below his threshold: "
-         "relay that honestly. Optional resolution_url/resolution_rule are only for Mizan-style questions that name a public "
-         "source (CoinGecko, Open-Meteo, USGS, GitHub, npm, Wikimedia, ECB, mempool.space); other hosts are refused."),
+         "Ask Othman a question or a true/false claim. If he has local sources (added with othman_add_source) or remembered "
+         "facts that cover it, he answers ONLY from those, with a source and page/section citation, and says idk when they "
+         "are not enough. Otherwise a true/false statement is answered yes | no | idk with a calibrated confidence. "
+         "idk is a real answer: relay it honestly. Optional resolution_url/resolution_rule are only for Mizan-style forecast "
+         "questions that name a public source (CoinGecko, Open-Meteo, USGS, GitHub, npm, Wikimedia, ECB, mempool.space)."),
      "inputSchema": {"type": "object", "additionalProperties": False, "required": ["statement"], "properties": {
          "statement": {"type": "string", "minLength": 5, "maxLength": MAX_STATEMENT,
                        "description": "A declarative claim that is true or false, e.g. 'Venus is hotter than Mercury.'"},
@@ -96,16 +112,69 @@ TOOLS = [
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
      "annotations": {**_RO, "title": "Passport"}},
     {"name": "othman_memory", "title": "Othman's long-term memory",
-     "description": "What Othman's long-term memory has learned from resolved answers: hit rate, mean confidence, Brier score and the calibration shrink factor, overall and by category.",
+     "description": "Othman's memory: (1) remembered facts added with othman_remember (id, fact, topic, origin) and (2) calibration stats from resolved yes/no answers (hit rate, confidence, Brier, shrink factor).",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
      "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False, "title": "Memory"}},
     {"name": "othman_about", "title": "About Othman",
-     "description": "Version, model, IDK threshold and confidence cap, the allowlisted public hosts, and what Othman cannot do.",
+     "description": "Version, model, thresholds, where local sources live, whether write tools are enabled, the allowlisted public hosts, and what Othman cannot do.",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
      "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False, "title": "About"}},
 ]
-TOOL_NAMES = {t["name"] for t in TOOLS}
-EXPENSIVE = {"othman_ask", "othman_pool_preview"}      # they call the language model and/or public APIs
+
+WRITE_TOOLS = [
+    {"name": "othman_add_source", "title": "Add a local source",
+     "description": (
+         "Teach Othman a field by adding a source to his local library. Provide EITHER text (with a title) OR path to a "
+         "PDF/TXT/MD/EPUB file that already sits inside the allowed sources folder (default ~/Othman/sources; created if "
+         "missing; override with OTHMAN_SOURCES_DIR). Paths outside that folder are refused. The text is chunked and "
+         "indexed on this machine only (no cloud). After adding, ask with othman_ask and he will cite the source."),
+     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
+         "title": {"type": "string", "minLength": 1, "maxLength": 180, "description": "A short title for the source."},
+         "text": {"type": "string", "minLength": 20, "maxLength": 200000, "description": "Inline text to ingest (UTF-8)."},
+         "path": {"type": "string", "minLength": 1, "maxLength": 400, "description": "A file inside the allowed sources folder."}}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False, "title": "Add a source"}},
+    {"name": "othman_list_sources", "title": "List local sources",
+     "description": "List the sources in Othman's local library (id, title, kind, chunks, origin, added_at).",
+     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
+     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False, "title": "List sources"}},
+    {"name": "othman_remove_source", "title": "Remove a local source",
+     "description": "Delete one local source by its id (from othman_list_sources). This cannot be undone.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["id"], "properties": {
+         "id": {"type": "string", "minLength": 3, "maxLength": 80, "description": "The source id."}}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False, "title": "Remove a source"}},
+    {"name": "othman_remember", "title": "Remember a fact",
+     "description": "Store a short fact in Othman's local notebook (not the Mizan ledger). Use this for small notes; use othman_add_source for a chapter or article. topic is an optional label.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["fact"], "properties": {
+         "fact": {"type": "string", "minLength": 2, "maxLength": 2000},
+         "topic": {"type": "string", "maxLength": 80}}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False, "title": "Remember a fact"}},
+    {"name": "othman_update_memory", "title": "Update a remembered fact",
+     "description": "Update a fact previously stored with othman_remember, by its id (see othman_memory).",
+     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["id"], "properties": {
+         "id": {"type": "string", "minLength": 3, "maxLength": 80},
+         "fact": {"type": "string", "minLength": 2, "maxLength": 2000},
+         "topic": {"type": "string", "maxLength": 80}}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False, "title": "Update a fact"}},
+    {"name": "othman_forget", "title": "Forget a remembered fact",
+     "description": "Delete one remembered fact by its id. This cannot be undone.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["id"], "properties": {
+         "id": {"type": "string", "minLength": 3, "maxLength": 80}}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False, "title": "Forget a fact"}},
+]
+WRITE_NAMES = {t["name"] for t in WRITE_TOOLS}
+
+
+def visible_tools(allow_write: bool) -> list:
+    return list(TOOLS) + (list(WRITE_TOOLS) if allow_write else [])
+
+
+def writes_enabled(env=None) -> bool:
+    env = os.environ if env is None else env
+    return str(env.get(WRITE_ENV, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+TOOL_NAMES = {t["name"] for t in TOOLS} | WRITE_NAMES
+EXPENSIVE = {"othman_ask", "othman_pool_preview", "othman_add_source"}
 
 
 class ToolError(RuntimeError):
@@ -136,7 +205,8 @@ class SlidingWindow:
 
 def default_limits(clock=time.monotonic) -> dict[str, SlidingWindow]:
     return {"expensive": SlidingWindow([(10, 60), (100, 3600), (400, 86400)], clock),
-            "cheap": SlidingWindow([(60, 60), (600, 3600)], clock)}
+            "cheap": SlidingWindow([(60, 60), (600, 3600)], clock),
+            "write": SlidingWindow([(20, 60), (200, 3600)], clock)}
 
 
 # ---------------------------------------------------------------- the service (the actual tools)
@@ -147,7 +217,10 @@ def resolve_memory_path(cfg: Config, env=None) -> str:
         return env["OTHMAN_MEMORY"]
     if Path(cfg.memory_path).exists():
         return cfg.memory_path
-    return str(Path.home() / ".othman" / "memory.sqlite3")
+    legacy = Path.home() / ".othman" / "memory.sqlite3"
+    if legacy.exists():
+        return str(legacy)
+    return str(app_data_dir(env) / "memory.sqlite3")
 
 
 def _clip(s, n):
@@ -160,9 +233,14 @@ def _fetch_view(log_):
 
 
 class OthmanService:
-    def __init__(self, cfg: Config, model, memory, *, mcp_factory, fetcher_factory=PublicFetcher, now=None, clock=time.monotonic):
+    def __init__(self, cfg: Config, model, memory, *, mcp_factory, fetcher_factory=PublicFetcher, now=None, clock=time.monotonic,
+                 library: Library | None = None, notes: Notes | None = None, audit: AuditLog | None = None,
+                 sources_root: Path | None = None, allow_write: bool = True):
         self.cfg, self.model, self.memory = cfg, model, memory
         self.mcp_factory, self.fetcher_factory, self.now, self.clock = mcp_factory, fetcher_factory, now, clock
+        self.library, self.notes, self.audit = library, notes, audit
+        self.sources_root = Path(sources_root) if sources_root else None
+        self.allow_write = allow_write
         self._pool_cache: tuple[float, dict] | None = None
         self._pool_lock = threading.Lock()
 
@@ -176,7 +254,11 @@ class OthmanService:
         st = args.get("statement")
         if not isinstance(st, str) or not (5 <= len(st.strip()) <= MAX_STATEMENT):
             raise ToolError(f"statement must be a string of 5-{MAX_STATEMENT} characters")
-        state: dict = {"statement": st.strip()}
+        st = st.strip()
+        sourced = self._from_sources(st)
+        if sourced is not None:
+            return sourced
+        state: dict = {"statement": st}
         url, rule = args.get("resolution_url"), args.get("resolution_rule") or ""
         if url:
             if not isinstance(url, str) or len(url) > MAX_URL or not isinstance(rule, str) or len(rule) > MAX_RULE:
@@ -188,6 +270,161 @@ class OthmanService:
             state["source"] = {"resolution_url": url, "resolution_rule": rule}
         t = self._brain().invoke(state)
         return self._shape(t)
+
+
+    def _from_sources(self, question: str) -> dict | None:
+        """If local sources or notes clearly cover the question, answer only from them. Else None."""
+        hits, notes = [], []
+        if self.library is not None and self.library.list():
+            hits = self.library.search(question)
+        if self.notes is not None and self.notes.count():
+            notes = self.notes.search(question)
+        # Short documents score lower on BM25 than long books (Telegram uses 2.0 on book-length text).
+        # 1.0 still sits well above unrelated text (~0.4) and below a topical match (~1.7+).
+        strong = bool(hits and hits[0].score >= 1.0)
+        if not strong and not notes:
+            return None
+        used = list(hits) if strong else []
+        if notes:
+            for i, n in enumerate(notes):
+                used.append(Hit(book_id=f"note:{n.id}", title=n.topic or "remembered fact",
+                                locator="note", text=n.fact, score=1.0, ordinal=i))
+        if not used:
+            return None
+        result = grounded_answer(self.model, question, used, threshold=self.cfg.idk_threshold,
+                                 cap=self.cfg.risky_cap, lang="en")
+        titles = {b.id: b.title for b in (self.library.list() if self.library else [])}
+        for n in notes:
+            titles[f"note:{n.id}"] = n.topic or "remembered fact"
+        return {
+            "mode": "source",
+            "question": question,
+            "answer": "idk" if result.idk else "source",
+            "text": result.answer,
+            "confidence": None if result.idk else round(float(result.confidence), 3),
+            "idk": result.idk,
+            "idk_threshold": self.cfg.idk_threshold,
+            "citations": result.citations,
+            "evidence": result.answer if not result.idk else "the local sources were not enough",
+            "formatted": format_book_answer("en", result, titles),
+            "agent_version": __version__,
+            "model": getattr(self.model, "name", "?"),
+        }
+
+    _BOOK_ERR = {
+        "too_large": "the file is larger than the 20 MB limit",
+        "unsupported_type": "only PDF, TXT, MD and EPUB are accepted",
+        "scanned_pdf": "this PDF has no text layer (a scan); export a text PDF or send TXT/MD",
+        "empty": "no text was found",
+        "duplicate": "this source is already in the library",
+        "library_full": "the library is full",
+        "too_long": "the extracted text is too long",
+        "undecodable": "the file could not be decoded as text",
+    }
+
+    def add_source(self, args: dict) -> dict:
+        if self.library is None:
+            raise ToolError("the local library is not available")
+        title = (args.get("title") or "").strip()
+        text, path = args.get("text"), args.get("path")
+        has_text = isinstance(text, str) and bool(text.strip())
+        has_path = isinstance(path, str) and bool(path.strip())
+        if has_text and has_path:
+            raise ToolError("give either text or path, not both")
+        if not has_text and not has_path:
+            raise ToolError("give text (with a title) or a path inside the allowed sources folder")
+        try:
+            if has_text:
+                if not title:
+                    raise ToolError("title is required when adding inline text")
+                if len(text) > MAX_INLINE_CHARS:
+                    raise ToolError(f"text must be at most {MAX_INLINE_CHARS} characters")
+                refuse_secrets(title)
+                refuse_secrets(text)
+                meta = self.library.add_text(title, text, origin="claude")
+            else:
+                if self.sources_root is None:
+                    raise ToolError("no sources folder is configured")
+                if title:
+                    refuse_secrets(title)
+                src = resolve_under(self.sources_root, path)
+                if not src.is_file():
+                    raise ToolError("file not found in the allowed sources folder")
+                meta = self.library.add(src, src.name, title=title or src.stem, origin="claude")
+        except ToolError:
+            raise
+        except (BookError, PathError, NoteError) as e:
+            raise ToolError(self._BOOK_ERR.get(str(e), str(e))) from None
+        if self.audit:
+            self.audit.append("add_source", origin="claude", id=meta.id, title=meta.title, kind=meta.kind, chunks=meta.chunks)
+        return {"ok": True, "id": meta.id, "title": meta.title, "kind": meta.kind, "chunks": meta.chunks,
+                "origin": meta.origin, "added_at": meta.added_at,
+                "how_to_ask": "Ask with othman_ask; Othman will cite this source when it applies."}
+
+    def list_sources(self, args: dict) -> dict:
+        books = self.library.list() if self.library else []
+        return {"count": len(books), "sources_folder": str(self.sources_root) if self.sources_root else None,
+                "sources": [{"id": b.id, "title": b.title, "kind": b.kind, "chunks": b.chunks,
+                             "origin": getattr(b, "origin", "local"), "added_at": b.added_at,
+                             "chars": b.chars} for b in books]}
+
+    def remove_source(self, args: dict) -> dict:
+        sid = args.get("id")
+        if not isinstance(sid, str) or not sid.strip():
+            raise ToolError("id is required")
+        if self.library is None:
+            raise ToolError("the local library is not available")
+        try:
+            meta = self.library.delete(sid.strip())
+        except BookError:
+            raise ToolError("unknown source id") from None
+        if self.audit:
+            self.audit.append("remove_source", origin="claude", id=meta.id, title=meta.title)
+        return {"ok": True, "removed": meta.id, "title": meta.title}
+
+    def remember(self, args: dict) -> dict:
+        if self.notes is None:
+            raise ToolError("the notebook is not available")
+        fact, topic = args.get("fact"), args.get("topic") or ""
+        if not isinstance(fact, str):
+            raise ToolError("fact is required")
+        try:
+            note = self.notes.add(fact, topic=str(topic), origin="claude")
+        except NoteError as e:
+            raise ToolError(str(e)) from None
+        if self.audit:
+            self.audit.append("remember", origin="claude", id=note.id, topic=note.topic)
+        return {"ok": True, **note.to_dict()}
+
+    def update_memory(self, args: dict) -> dict:
+        if self.notes is None:
+            raise ToolError("the notebook is not available")
+        nid = args.get("id")
+        if not isinstance(nid, str) or not nid.strip():
+            raise ToolError("id is required")
+        if args.get("fact") is None and args.get("topic") is None:
+            raise ToolError("give a new fact and/or topic")
+        try:
+            note = self.notes.update(nid.strip(), fact=args.get("fact"), topic=args.get("topic"))
+        except NoteError as e:
+            raise ToolError("unknown note id" if str(e) == "unknown_note" else str(e)) from None
+        if self.audit:
+            self.audit.append("update_memory", origin="claude", id=note.id, topic=note.topic)
+        return {"ok": True, **note.to_dict()}
+
+    def forget(self, args: dict) -> dict:
+        if self.notes is None:
+            raise ToolError("the notebook is not available")
+        nid = args.get("id")
+        if not isinstance(nid, str) or not nid.strip():
+            raise ToolError("id is required")
+        try:
+            note = self.notes.forget(nid.strip())
+        except NoteError:
+            raise ToolError("unknown note id") from None
+        if self.audit:
+            self.audit.append("forget", origin="claude", id=note.id)
+        return {"ok": True, "forgotten": note.id, "fact": note.fact}
 
     def _shape(self, t: dict) -> dict:
         f, first = t.get("final") or {}, t.get("first") or {}
@@ -275,7 +512,11 @@ class OthmanService:
     # -- othman_memory
     def memory_view(self, args: dict) -> dict:
         if self.memory is None:
-            return {"enabled": False, "note": "memory is disabled"}
+            out = {"enabled": False, "note": "calibration memory is disabled"}
+            if self.notes is not None:
+                out["facts"] = [n.to_dict() for n in self.notes.list(limit=200)]
+                out["facts_count"] = self.notes.count()
+            return out
         ov = self.memory.stats(None)
         def row(st):
             cal = self.memory.calibration_for(st.category, min_n=self.cfg.min_n)
@@ -288,22 +529,32 @@ class OthmanService:
         out["categories"] = [row(c) for c in self.memory.all_category_stats()[:12]]
         if not ov.n:
             out["note"] = "No resolved answers yet, so memory does not adjust confidence."
+        if self.notes is not None:
+            out["facts"] = [n.to_dict() for n in self.notes.list(limit=200)]
+            out["facts_count"] = self.notes.count()
         return out
 
     # -- othman_about
     def about(self, args: dict) -> dict:
         return {"name": DISPLAY_NAME, "agent_id": AGENT_NAME, "version": __version__, "model": getattr(self.model, "name", "?"),
                 "model_is_stub": bool(getattr(self.model, "is_stub", False)), "idk_threshold": self.cfg.idk_threshold,
-                "confidence_cap": self.cfg.risky_cap, "read_only": True,
-                "public_hosts_read": sorted(ALLOWED_HOSTS), "tools": sorted(TOOL_NAMES),
+                "confidence_cap": self.cfg.risky_cap, "read_only": not bool(getattr(self, "allow_write", True)),
+                "writes_enabled": bool(getattr(self, "allow_write", True)),
+                "sources_folder": str(self.sources_root) if self.sources_root else None,
+                "data_dir": str(app_data_dir()),
+                "public_hosts_read": sorted(ALLOWED_HOSTS),
+                "tools": sorted(t["name"] for t in visible_tools(bool(getattr(self, "allow_write", True)))),
                 "public_base_url": (os.environ.get("OTHMAN_PUBLIC_BASE_URL") or "").rstrip("/") or None,
-                "cannot": ["submit answers to the Mizan ledger", "run the Mizan practice test", "issue or read API keys",
-                           "read anything except the public pool, public passport and the allowlisted public data hosts"],
-                "how_to_read_an_answer": "answer is yes, no or idk; confidence is the probability the answer is correct (null for idk); idk means below the threshold."}
+                "cannot": ["submit answers to the Mizan ledger", "run the Mizan practice test", "issue or read API keys"],
+                "how_to_teach": "To teach Othman a field, add sources with othman_add_source (text or a file in the sources folder), then ask with othman_ask.",
+                "how_to_read_an_answer": "If mode is source, the answer is quoted from a local source with a citation (idk when the sources are not enough). Otherwise answer is yes, no or idk; confidence is the probability the answer is correct (null for idk)."}
 
     def call(self, name: str, args: dict) -> dict:
         return {"othman_ask": self.ask, "othman_pool_preview": self.pool_preview, "othman_passport": self.passport,
-                "othman_memory": self.memory_view, "othman_about": self.about}[name](args)
+                "othman_memory": self.memory_view, "othman_about": self.about,
+                "othman_add_source": self.add_source, "othman_list_sources": self.list_sources,
+                "othman_remove_source": self.remove_source, "othman_remember": self.remember,
+                "othman_update_memory": self.update_memory, "othman_forget": self.forget}[name](args)
 
 
 # ---------------------------------------------------------------- the protocol (transport-independent)
@@ -315,8 +566,13 @@ def _err(id_, code, message):
 class McpDispatcher:
     """JSON-RPC 2.0 handling for MCP. `handle(msg)` returns the response dict, or None for notifications/responses."""
 
-    def __init__(self, service: OthmanService, limits: dict[str, SlidingWindow] | None = None):
+    def __init__(self, service: OthmanService, limits: dict[str, SlidingWindow] | None = None, *, allow_write: bool = True):
         self.service, self.limits = service, limits or default_limits()
+        self.allow_write = allow_write
+        if hasattr(service, "allow_write"):
+            service.allow_write = allow_write
+        self.tools = visible_tools(allow_write)
+        self.tool_names = {t["name"] for t in self.tools}
 
     def handle(self, msg) -> dict | None:
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
@@ -340,12 +596,12 @@ class McpDispatcher:
             if method == "ping":
                 return {"jsonrpc": "2.0", "id": id_, "result": {}}
             if method == "tools/list":
-                return {"jsonrpc": "2.0", "id": id_, "result": {"tools": TOOLS}}
+                return {"jsonrpc": "2.0", "id": id_, "result": {"tools": self.tools}}
             if method in ("resources/list", "resources/templates/list", "prompts/list"):
                 key = {"resources/list": "resources", "resources/templates/list": "resourceTemplates", "prompts/list": "prompts"}[method]
                 return {"jsonrpc": "2.0", "id": id_, "result": {key: []}}
             if method == "tools/call":
-                return {"jsonrpc": "2.0", "id": id_, "result": self._call(params)} if params.get("name") in TOOL_NAMES \
+                return {"jsonrpc": "2.0", "id": id_, "result": self._call(params)} if params.get("name") in self.tool_names \
                     else _err(id_, -32602, f"unknown tool {params.get('name')!r}")
             return _err(id_, -32601, f"method not found: {method}")
         except Exception as e:   # never crash the transport; never leak internals
@@ -357,7 +613,10 @@ class McpDispatcher:
         try:
             if not isinstance(args, dict):
                 raise ToolError("arguments must be an object")
-            wait = self.limits["expensive" if name in EXPENSIVE else "cheap"].try_acquire()
+            if name in WRITE_NAMES and not self.allow_write:
+                raise ToolError("write tools are disabled on this server")
+            bucket = "write" if name in WRITE_NAMES else ("expensive" if name in EXPENSIVE else "cheap")
+            wait = self.limits[bucket].try_acquire()
             if wait:
                 raise ToolError(f"rate limit reached; try again in about {int(wait) + 1} seconds")
             payload = self.service.call(name, args)
@@ -490,14 +749,20 @@ def build_service(cfg: Config | None = None, *, env=None) -> OthmanService:
     except Exception as e:
         log.warning("no language model (%s): running with the stub model", type(e).__name__)
         model = StubModel()
+    env = os.environ if env is None else env
     memory = Memory(resolve_memory_path(cfg, env)) if cfg.use_memory else None
-    return OthmanService(cfg, model, memory, mcp_factory=lambda: McpClient(
-        cfg.mcp_url, timeout=cfg.mcp_timeout, retries=cfg.mcp_retries, backoff=cfg.backoff))
+    src = ensure_dir(sources_dir(env))
+    svc = OthmanService(cfg, model, memory, mcp_factory=lambda: McpClient(
+        cfg.mcp_url, timeout=cfg.mcp_timeout, retries=cfg.mcp_retries, backoff=cfg.backoff),
+        library=Library(books_dir(env)), notes=Notes(notes_path(env)), audit=AuditLog(audit_path(env)),
+        sources_root=src)
+    return svc
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="calibrated-assistant-mcp", description="Othman as a read-only MCP server (stdio by default).")
+    ap = argparse.ArgumentParser(prog="calibrated-assistant-mcp", description="Othman as an MCP server (stdio by default; write tools on. HTTP writes off unless OTHMAN_MCP_ALLOW_WRITE=1).")
     ap.add_argument("--http", action="store_true", help="serve Streamable HTTP instead of stdio (needs OTHMAN_MCP_TOKEN)")
+    ap.add_argument("--allow-write", action="store_true", help="enable write tools on --http (default: stdio only). Also accepted as OTHMAN_MCP_ALLOW_WRITE=1.")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8780)
     ap.add_argument("--trust-proxy", action="store_true", help="use X-Forwarded-For for per-client limits (only behind a proxy you control)")
@@ -515,14 +780,16 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as e:
         print(f"error: {type(e).__name__}: {scrub(e)}", file=sys.stderr)
         return 2
-    disp = McpDispatcher(service)
+    allow_write = True if not a.http else (a.allow_write or writes_enabled())
+    service.allow_write = allow_write
+    disp = McpDispatcher(service, allow_write=allow_write)
     if not a.http:
         for s in (sys.stdin, sys.stdout):
             try:
                 s.reconfigure(encoding="utf-8")
             except Exception:
                 pass
-        log.info("Othman MCP server on stdio (read-only; model=%s)", getattr(service.model, "name", "?"))
+        log.info("Othman MCP server on stdio (writes=%s; model=%s)", allow_write, getattr(service.model, "name", "?"))
         try:
             serve_stdio(disp)
         except KeyboardInterrupt:
@@ -537,7 +804,7 @@ def main(argv: list[str] | None = None) -> int:
     for h in logging.getLogger().handlers:
         h.addFilter(TokenMaskFilter(token))
     import uvicorn
-    log.info("Othman MCP server on http://%s:%d (Streamable HTTP, read-only, token auth)", a.host, a.port)
+    log.info("Othman MCP server on http://%s:%d (Streamable HTTP, writes=%s, token auth)", a.host, a.port, allow_write)
     uvicorn.run(app, host=a.host, port=a.port, access_log=False, log_level="warning", server_header=False)
     return 0
 

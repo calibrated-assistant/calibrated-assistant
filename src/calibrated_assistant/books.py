@@ -44,7 +44,14 @@ MAX_BOOKS, MAX_LIBRARY_CHARS = 40, 8_000_000
 CHUNK_CHARS, CHUNK_OVERLAP = 1200, 200
 TOP_K, MAX_CONTEXT_CHARS = 6, 5500
 SUPPORTED = (".pdf", ".txt", ".md", ".markdown", ".epub")
-DEFAULT_ROOT = Path.home() / ".local" / "share" / "calibrated-assistant" / "books"
+def _default_root() -> Path:
+    try:
+        from .paths import books_dir
+        return books_dir()
+    except Exception:
+        return Path.home() / ".local" / "share" / "calibrated-assistant" / "books"
+
+DEFAULT_ROOT = _default_root()
 
 # Arabic presentation forms, tatweel, and diacritics (tashkeel) so "كتاب" matches "اَلْكِتَابُ".
 _TASHKEEL = dict.fromkeys(range(0x064B, 0x065F + 1), None)
@@ -320,6 +327,7 @@ class BookMeta:
     pages: int
     chunks: int
     added_at: str
+    origin: str = "local"
 
 
 @dataclass
@@ -336,7 +344,10 @@ class Library:
     def __init__(self, root: Path | str = DEFAULT_ROOT):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(self.root, 0o700)
+        try:
+            os.chmod(self.root, 0o700)
+        except OSError:
+            pass
         self.db_path = self.root / "index.sqlite3"
         self._db = sqlite3.connect(self.db_path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
@@ -346,7 +357,8 @@ class Library:
                 """
                 CREATE TABLE IF NOT EXISTS books (
                   id TEXT PRIMARY KEY, title TEXT, filename TEXT, kind TEXT, sha256 TEXT UNIQUE,
-                  bytes INTEGER, chars INTEGER, pages INTEGER, chunks INTEGER, added_at TEXT
+                  bytes INTEGER, chars INTEGER, pages INTEGER, chunks INTEGER, added_at TEXT,
+                  origin TEXT NOT NULL DEFAULT 'local'
                 );
                 CREATE TABLE IF NOT EXISTS chunks (
                   book_id TEXT, ordinal INTEGER, locator TEXT, text TEXT,
@@ -354,7 +366,14 @@ class Library:
                 );
                 """
             )
-        os.chmod(self.db_path, 0o600)
+            cols = {r[1] for r in self._db.execute("PRAGMA table_info(books)").fetchall()}
+            if "origin" not in cols:
+                self._db.execute("ALTER TABLE books ADD COLUMN origin TEXT NOT NULL DEFAULT 'local'")
+                self._db.commit()
+        try:
+            os.chmod(self.db_path, 0o600)
+        except OSError:
+            pass
         self._index: BM25 | None = None
         self._chunks: list[Chunk] = []
         self._reload()
@@ -387,7 +406,8 @@ class Library:
         r = self._run("SELECT * FROM books WHERE id=?", (book_id,), fetch="one")
         return BookMeta(**dict(r)) if r else None
 
-    def add(self, path: Path, filename: str, *, title: str | None = None, max_bytes: int = TELEGRAM_MAX_BYTES) -> BookMeta:
+    def add(self, path: Path, filename: str, *, title: str | None = None, max_bytes: int = TELEGRAM_MAX_BYTES,
+            origin: str = "local") -> BookMeta:
         size = path.stat().st_size
         if size > max_bytes:
             raise BookError("too_large")
@@ -411,18 +431,21 @@ class Library:
         stem = Path(filename).stem or "book"
         meta = BookMeta(id=new_id(title or stem, digest), title=(title or stem)[:180], filename=_safe_name(filename),
                         kind=kind, sha256=digest, bytes=size, chars=chars, pages=len(pages), chunks=len(chunks),
-                        added_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                        added_at=datetime.now(timezone.utc).isoformat(timespec="seconds"), origin=origin or "local")
         dest = self.root / f"{meta.id}.bin"
         data = path.read_bytes()
         dest.write_bytes(data)
-        os.chmod(dest, 0o600)
+        try:
+            os.chmod(dest, 0o600)
+        except OSError:
+            pass
         try:
             with self._lock:
                 self._db.execute(
-                    "INSERT INTO books(id,title,filename,kind,sha256,bytes,chars,pages,chunks,added_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO books(id,title,filename,kind,sha256,bytes,chars,pages,chunks,added_at,origin) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                     (meta.id, meta.title, meta.filename, meta.kind, meta.sha256, meta.bytes, meta.chars,
-                     meta.pages, meta.chunks, meta.added_at))
+                     meta.pages, meta.chunks, meta.added_at, meta.origin))
                 self._db.executemany(
                     "INSERT INTO chunks(book_id,ordinal,locator,text) VALUES(?,?,?,?)",
                     [(meta.id, i, loc, text) for i, (loc, text) in enumerate(chunks, 1)])
@@ -432,6 +455,18 @@ class Library:
             raise
         self._reload()
         return meta
+
+    def add_text(self, title: str, text: str, *, origin: str = "claude", filename: str = "note.md") -> BookMeta:
+        """Ingest a titled blob of text as if it were a Markdown file."""
+        body = (text or "").replace("\x00", "").strip()
+        if len(body) < 20:
+            raise BookError("empty")
+        if len(body) > MAX_EXTRACTED_CHARS:
+            raise BookError("too_long")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / _safe_name(filename if filename.endswith((".md", ".txt")) else "note.md")
+            path.write_text(body, encoding="utf-8")
+            return self.add(path, path.name, title=title, origin=origin)
 
     def delete(self, book_id: str) -> BookMeta:
         meta = self.get(book_id)

@@ -54,11 +54,13 @@ def bad_fetcher():
     return PublicFetcher(transport=httpx.MockTransport(lambda r: httpx.Response(500)), retries=0, sleep=lambda s: None)
 
 
-def make(model=None, mcp=None, memory=None, limits=None, fetcher=bad_fetcher):
+def make(model=None, mcp=None, memory=None, limits=None, fetcher=bad_fetcher, *, allow_write=True,
+         library=None, notes=None, audit=None, sources_root=None):
     cfg = Config(use_memory=False, critique=False)
     svc = ms.OthmanService(cfg, model or LlmFake(), memory, mcp_factory=lambda: mcp or McpFake(), fetcher_factory=fetcher,
-                           now=__import__('datetime').datetime(2026, 12, 4, 12, tzinfo=__import__('datetime').timezone.utc))
-    return ms.McpDispatcher(svc, limits), svc
+                           now=__import__('datetime').datetime(2026, 12, 4, 12, tzinfo=__import__('datetime').timezone.utc),
+                           library=library, notes=notes, audit=audit, sources_root=sources_root, allow_write=allow_write)
+    return ms.McpDispatcher(svc, limits, allow_write=allow_write), svc
 
 
 def rpc(d, method, params=None, id_=1):
@@ -94,15 +96,25 @@ def test_notifications_and_responses_get_no_reply_and_unknown_methods_error():
     assert rpc(d, "tools/call", {"name": "mizan_check", "arguments": {}})["error"]["code"] == -32602
 
 
-def test_tool_list_is_read_only_and_has_no_write_tool():
-    d, _ = make()
+READ_NAMES = {"othman_ask", "othman_pool_preview", "othman_passport", "othman_memory", "othman_about"}
+WRITE_NAMES = {"othman_add_source", "othman_list_sources", "othman_remove_source", "othman_remember", "othman_update_memory", "othman_forget"}
+
+
+def test_tool_list_stdio_includes_write_tools_http_does_not():
+    d, _ = make(allow_write=True)
     tools = rpc(d, "tools/list")["result"]["tools"]
-    assert {t["name"] for t in tools} == {"othman_ask", "othman_pool_preview", "othman_passport", "othman_memory", "othman_about"}
+    assert {t["name"] for t in tools} == READ_NAMES | WRITE_NAMES
     for t in tools:
-        assert t["annotations"]["readOnlyHint"] is True and t["annotations"]["destructiveHint"] is False
         assert t["inputSchema"]["type"] == "object"
         blob = json.dumps(t).lower()
-        assert not any(w in blob for w in ("api_key", "submit_answer", "mizan_check", "issue_key", "token"))
+        assert not any(w in blob for w in ("api_key", "submit_answer", "mizan_check", "issue_key", "mizan_submit"))
+        if t["name"] == "othman_add_source":
+            assert "teach othman a field" in t["description"].lower()
+    d2, _ = make(allow_write=False)
+    tools2 = rpc(d2, "tools/list")["result"]["tools"]
+    assert {t["name"] for t in tools2} == READ_NAMES
+    for t in tools2:
+        assert t["annotations"]["readOnlyHint"] is True and t["annotations"]["destructiveHint"] is False
 
 
 # ------------------------------------------------------------------ tools
@@ -178,7 +190,8 @@ def test_passport_is_compact_and_memory_reports_calibration():
     err, m, _ = call(d, "othman_memory")
     assert m["resolved_answers"] == 1 and m["categories"][0]["category"] == "science"
     err, a, _ = call(d, "othman_about")
-    assert a["read_only"] is True and "api.github.com" in a["public_hosts_read"] and "qants.fyi" not in a["public_hosts_read"]
+    assert a["writes_enabled"] is True and "submit answers to the Mizan ledger" in a["cannot"]
+    assert "api.github.com" in a["public_hosts_read"] and "qants.fyi" not in a["public_hosts_read"]
 
 
 def test_rate_limit_turns_into_a_tool_error_not_a_crash():
@@ -210,7 +223,7 @@ def test_stdio_loop_speaks_newline_delimited_json_only():
     ms.serve_stdio(d, io.StringIO(lines), out)
     msgs = [json.loads(x) for x in out.getvalue().splitlines()]
     assert [m.get("id") for m in msgs] == [1, None, 2] and msgs[1]["error"]["code"] == -32700
-    assert len(msgs[2]["result"]["tools"]) == 5
+    assert len(msgs[2]["result"]["tools"]) == 11
 
 
 def test_stdio_subprocess_end_to_end_with_the_stub_model(tmp_path):
@@ -232,7 +245,7 @@ def test_stdio_subprocess_end_to_end_with_the_stub_model(tmp_path):
 # ------------------------------------------------------------------ Streamable HTTP
 
 def http_client(**kw):
-    d, svc = make()
+    d, svc = make(allow_write=False)  # remote HTTP: writes off unless flagged
     app = ms.create_http_app(d, token=TOKEN, **kw)
     return TestClient(app), d
 
