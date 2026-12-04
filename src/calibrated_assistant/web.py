@@ -103,11 +103,13 @@ def thought_to_steps(thought: dict) -> list[dict]:
             **MODULE_META[4],
             "summary_en": (
                 f"tool proved {first.get('answer')} ({tool.get('evidence')})" if src == "tool"
+                else f"public data estimate: {first.get('rationale')}" if src == "data"
                 else "abstained before reasoning" if src == "abstain"
                 else f"model first said {first.get('answer')} @ {first.get('confidence')}"
             ),
             "summary_ar": (
                 f"الأداة أثبتت: {first.get('answer')}" if src == "tool"
+                else f"تقدير من بيانات عامة: {first.get('answer')}" if src == "data"
                 else "امتناع قبل التفكير" if src == "abstain"
                 else f"الجواب الأوّل: {first.get('answer')} بثقة {first.get('confidence')}"
             ),

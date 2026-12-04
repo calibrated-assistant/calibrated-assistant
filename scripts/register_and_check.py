@@ -12,6 +12,12 @@ Steps (see docs/REGISTRATION_PLAN.md):
   plan          print what would happen
   issue-key     mizan_issue_key(agent_id, scope=write); key saved to a 0600 file, NEVER printed
   submit-pool   read today's pool, answer each question with the assistant, mizan_check each answer
+  dry-run-pool  the same thinking, but NOTHING is sent: no key, no guard, no mizan_check (it is not even allowed)
+
+For each pool question the assistant reads the public source the question names (GET only, allowlisted hosts, no keys;
+see src/calibrated_assistant/webtool.py) and every fetch is saved under runs/<time>-pool-*/ with the answer.
+If a source cannot be read, the answer is IDK. A second answer to a question already on file is rejected by the
+server (409); that is recorded and never retried.
 """
 from __future__ import annotations
 
@@ -20,6 +26,7 @@ import json
 import os
 import stat
 import sys
+import time
 from pathlib import Path
 
 from calibrated_assistant import AGENT_NAME, __version__
@@ -28,13 +35,17 @@ from calibrated_assistant.config import load_config
 from calibrated_assistant.mcp_client import ALLOWED_TOOLS, McpClient
 from calibrated_assistant.memory import Memory
 from calibrated_assistant.models import build_model
+from calibrated_assistant.pool import answer_pool, redact
+from calibrated_assistant.report import pool_report
 
 GUARD_ENV, GUARD_VALUE = "CALIBRATED_ASSISTANT_ALLOW_LEDGER", "I-HAVE-THE-OWNERS-WRITTEN-APPROVAL"
 KEY_FILE = Path.home() / ".config" / "calibrated-assistant" / "mizan_key"
 PLAN = [
     "1. issue-key: mizan_issue_key(agent_id='%s', scope='write', label='personal assistant') -> key saved to %s (mode 0600), never printed" % (AGENT_NAME, KEY_FILE),
     "2. submit-pool: mizan_pool() -> for each open question: cognition graph -> mizan_check(question_id, answer yes|no|IDK, confidence, agent_version='%s')" % __version__,
+    "   (each question's named public source is read first: GET only, allowlisted hosts; unreadable -> IDK)",
     "   (30 writes/hour per key; a second answer to the same pool question is rejected with 409; answers are public and permanent)",
+    "3. dry-run-pool: the same thinking with nothing sent (no key, no guard); artifacts saved under runs/",
 ]
 
 
@@ -48,12 +59,55 @@ def guard_ok(args, env=os.environ) -> tuple[bool, str]:
     return True, "ok"
 
 
+def run_pool_with(mcp, cfg, *, submit: bool, key: str | None = None) -> list[str]:
+    """Think about (and optionally submit) today's pool; save artifacts; return the lines to print."""
+    model = build_model(cfg.model, max_tokens=cfg.model_max_tokens, retries=cfg.model_retries, backoff=cfg.backoff)
+    memory = Memory(cfg.memory_path) if cfg.use_memory else None
+    brain = build_cognition(model, memory, critique=cfg.critique, risky_cap=cfg.risky_cap,
+                            idk_threshold=cfg.idk_threshold, min_n=cfg.min_n)
+    try:
+        rec = answer_pool(mcp, brain, submit=submit, key=key)
+    finally:
+        if memory:
+            memory.close()
+    out = Path(cfg.out_dir) / f"{time.strftime('%Y%m%d-%H%M%S')}-pool-{'submit' if submit else 'dryrun'}-{'stub' if model.is_stub else 'llm'}"
+    out.mkdir(parents=True, exist_ok=True)
+    rec = redact(rec)
+    (out / "run.json").write_text(json.dumps(rec, indent=2, ensure_ascii=False, default=str))
+    (out / "fetch_log.json").write_text(json.dumps({r["question_id"]: r.get("fetch_log", []) for r in rec["answers"]}, indent=2))
+    (out / "REPORT.md").write_text(pool_report(rec))
+    lines = [f"pool {rec['day']}: {len(rec['answers'])} questions ({'SUBMITTED' if submit else 'DRY RUN, nothing sent'}); artifacts: {out}"]
+    for r in rec["answers"]:
+        if r.get("skipped"):
+            lines.append(f"{r['question_id']} skipped: {r['skipped']}")
+            continue
+        p = r.get("p_yes")
+        tail = f" error={r['error'][:100]}" if r.get("error") else (f" -> {json.dumps(r.get('receipt'))[:100]}" if submit else "")
+        lines.append(f"{r['question_id']} {r['answer']} conf={r['confidence']} p(yes)={'-' if p is None else format(p, '.3f')} [{r.get('first_source')}]{tail}")
+    return lines
+
+
+def run_pool(*, submit: bool) -> int:
+    """Dry run: read-only tools only (mizan_check is not even allowed); no key is read."""
+    assert not submit
+    cfg = load_config(None)
+    mcp = McpClient(cfg.mcp_url, allowed=ALLOWED_TOOLS, retries=cfg.mcp_retries, backoff=cfg.backoff)
+    try:
+        mcp.initialize()
+        print(*run_pool_with(mcp, cfg, submit=False), sep="\n")
+        return 0
+    finally:
+        mcp.close()
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("step", choices=["plan", "issue-key", "submit-pool"], nargs="?", default="plan")
+    ap.add_argument("step", choices=["plan", "issue-key", "submit-pool", "dry-run-pool"], nargs="?", default="plan")
     ap.add_argument("--execute", action="store_true")
     ap.add_argument("--approval-ref", default="")
     args = ap.parse_args(argv)
+    if args.step == "dry-run-pool":
+        return run_pool(submit=False)
     ok, why = guard_ok(args)
     if args.step == "plan" or not ok:
         print("PLAN (nothing was sent):", *PLAN, sep="\n  ")
@@ -82,22 +136,7 @@ def main(argv=None) -> int:
             print(f"key saved to {KEY_FILE} (not shown)")
             return 0
         key = KEY_FILE.read_text().strip()
-        pool = mcp.call_tool("mizan_pool")
-        qs = pool.get("questions", [])
-        print(f"pool {pool.get('day')}: {len(qs)} questions")
-        model = build_model(cfg.model, max_tokens=cfg.model_max_tokens, retries=cfg.model_retries, backoff=cfg.backoff)
-        memory = Memory(cfg.memory_path) if cfg.use_memory else None
-        brain = build_cognition(model, memory, critique=cfg.critique, risky_cap=cfg.risky_cap,
-                                idk_threshold=cfg.idk_threshold, min_n=cfg.min_n)
-        for q in qs:
-            t = brain.invoke({"statement": q.get("text") or q.get("question")})
-            f = t["final"]
-            args_ = {"api_key": key, "agent_id": AGENT_NAME, "agent_version": __version__,
-                     "question_id": q["question_id"], "answer": "IDK" if f["answer"] == "idk" else f["answer"]}
-            if f["answer"] != "idk":
-                args_["confidence"] = round(f["confidence"], 3)
-            r = mcp.call_tool("mizan_check", args_, retry=False)
-            print(q["question_id"], args_["answer"], args_.get("confidence"), "->", json.dumps(r)[:120])
+        print(*run_pool_with(mcp, cfg, submit=True, key=key), sep="\n")
         return 0
     finally:
         mcp.close()

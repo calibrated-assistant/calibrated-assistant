@@ -12,6 +12,9 @@ It is a pipeline of small, separately visible steps, each logged in a trace:
   4. abstain rule  if the final confidence is below the threshold, say IDK instead of betting
 
 Tool-verified answers (proved by computation) skip steps 1-3.
+Data-driven answers (source="data": a probability estimated from fresh public data) skip the LLM critique
+(there is no model opinion to second-guess), but they ALWAYS get the risk cap (a forecast is never "certain"),
+the memory shrink and the abstain rule.
 """
 from __future__ import annotations
 
@@ -44,7 +47,7 @@ def metacognize(percept: Percept, first: Answer, *, source: str, model: Model, m
         d.trace.append("already abstaining")
         return d
 
-    if critique:
+    if critique and source != "data":
         c = model.critique(percept.statement, first, percept.risk_flags)
         d.failures += c.failures if c is not first else first.failures
         if c is not first and not c.failures:
@@ -60,7 +63,10 @@ def metacognize(percept: Percept, first: Answer, *, source: str, model: Model, m
         d.answer, d.confidence = "idk", 0.5
         return d
 
-    if RISKY_FLAGS & set(percept.risk_flags) and conf > risky_cap:
+    if source == "data" and conf > risky_cap:
+        d.trace.append(f"forecast cap: a forecast is never certain -> {conf:.2f} capped to {risky_cap:.2f}")
+        conf = risky_cap
+    elif RISKY_FLAGS & set(percept.risk_flags) and conf > risky_cap:
         d.trace.append(f"risk cap: flags {sorted(RISKY_FLAGS & set(percept.risk_flags))} -> {conf:.2f} capped to {risky_cap:.2f}")
         conf = risky_cap
 

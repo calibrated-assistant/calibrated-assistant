@@ -1,7 +1,8 @@
 """MODULE 4b - TOOLS the planner may "look up" with (the calculator in the head).
 
-There is NO web access on purpose: the practice questions are public, and an agent that googles
-the answer tells you nothing about calibration. Instead the assistant has a tiny, safe,
+There is NO web access here on purpose: the practice questions are public, and an agent that googles
+the answer tells you nothing about calibration. (Daily-pool questions about the future are different: they
+use the separate, allowlisted, read-only `webtool` / `forecast` modules.) Here the assistant has a tiny, safe,
 deterministic *verifier*: for statements that are really calculations or fixed facts about
 hashes/units, it computes the truth instead of guessing.
 

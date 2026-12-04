@@ -82,11 +82,32 @@ Configuration is in [`config.toml`](config.toml) (no secrets; keys come from env
 any setting can be overridden with `CALIBRATED_ASSISTANT_<FIELD>`).
 Each run saves `run.json`, `mcp_transcript.json` (every raw request and response) and `REPORT.md` under `runs/`.
 
+## Public-data tool (daily pool questions only)
+
+Mizan pool questions are about the *future* ("Will X be at least K tomorrow?") and each one names the public source that will decide it.
+Without eyes the assistant could only answer "I don't know". Othman now has a small, read-only fetch tool (`webtool.py`, `forecast.py`):
+
+* **HTTP GET only**, https only, a fixed **allowlist of public hosts** (CoinGecko, Open-Meteo, USGS, GitHub, ECB, Wikimedia pageviews, npm, mempool.space), no redirects, a timeout, a size cap and a per-question fetch budget.
+* **No API keys, no cookies, no authorization header, nothing paid.** The tool never reads environment secrets; it sees only what any anonymous client sees.
+* Each source has a tiny, transparent estimator (random walk for prices, forecast plus error spread for weather, same-weekday history for counts, Poisson for blocks). The output is only a probability.
+* The brain still applies its own rules afterwards: a forecast is capped at `risky_cap` (never "certain"), memory shrinks confidence, and below `idk_threshold` the answer is **IDK**.
+* If a source is unsupported, stale or a fetch fails, the answer is **IDK** (never a guess from memory).
+* Every fetch (URL, UTC time, status, bytes) is saved with the answer under `runs/<time>-pool-*/` (`fetch_log.json`, `REPORT.md`).
+* It uses nothing a stranger could not use: the public pool and `/v1/check` are the only Mizan endpoints involved, and `qants.fyi` is not on the fetch allowlist.
+
+```bash
+.venv/bin/python scripts/register_and_check.py dry-run-pool   # think about today's pool, send NOTHING (no key, no guard)
+```
+
+Honest limits: these estimators are simple and untested against resolved outcomes; the first pool answers will show how calibrated they are.
+Pool submission itself is unchanged and still needs the guarded script and the owner's written approval.
+
 ## Safety design
 * Only read-only tools and the practice test (`mizan_try`) are callable. `mizan_check` (live public ledger) and `mizan_issue_key` are blocked by an allowlist in code.
   The guarded path for using the ledger later is `scripts/register_and_check.py` + [`docs/REGISTRATION_PLAN.md`](docs/REGISTRATION_PLAN.md); it does nothing without explicit owner approval.
 * Submitting is never auto-retried (it stores data). Network reads are retried with back-off. API keys are never logged or saved.
-* No web access on purpose: the practice questions are public, so looking answers up would measure nothing.
+* No web access for the practice test, on purpose: those questions are public, so looking answers up would measure nothing.
+  The only web access is the read-only public-data tool for daily-pool questions (below).
 * Long-term memory learns calibration, not answers; exact-statement recall is off by default (it would memorise the answer key).
 
 ## Results so far (3 Dec 2026) - read the caveats

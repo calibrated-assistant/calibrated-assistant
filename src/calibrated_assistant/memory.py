@@ -90,9 +90,10 @@ class Memory:
              p_true, None if truth is None else int(truth), brier, hit, method))
 
     def stats(self, category: str | None = None, model_only: bool = True) -> CategoryStats:
-        """Outcome statistics. By default only answers the MODEL gave: answers proved by a tool are
-        always right and would make the model look better calibrated than it is."""
-        where = "WHERE truth IS NOT NULL" + (" AND category=?" if category else "") + (" AND method='model'" if model_only else "")
+        """Outcome statistics. By default only answers that were *estimated* (the model's, or a public-data
+        forecast's): answers proved by a tool are always right and would make the assistant look better
+        calibrated than it is."""
+        where = "WHERE truth IS NOT NULL" + (" AND category=?" if category else "") + (" AND method IN ('model','data')" if model_only else "")
         args = (category,) if category else ()
         row = self._run(
             f"SELECT COUNT(CASE WHEN hit IS NOT NULL THEN 1 END) n, COALESCE(SUM(hit),0) hits,"
@@ -101,7 +102,7 @@ class Memory:
         return CategoryStats(category or "ALL", row["n"], row["hits"], row["mc"], row["mb"])
 
     def all_category_stats(self) -> list[CategoryStats]:
-        cats = [r[0] for r in self._run("SELECT DISTINCT category FROM episodes WHERE truth IS NOT NULL AND method='model' ORDER BY 1", fetch="all")]
+        cats = [r[0] for r in self._run("SELECT DISTINCT category FROM episodes WHERE truth IS NOT NULL AND method IN ('model','data') ORDER BY 1", fetch="all")]
         return [self.stats(c) for c in cats]
 
     def calibration_for(self, category: str, min_n: int = 5, floor: float = 0.2) -> Calibration:

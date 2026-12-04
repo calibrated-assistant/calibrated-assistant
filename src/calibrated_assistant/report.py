@@ -55,6 +55,34 @@ def practice_report(run: dict) -> str:
     return "\n".join(L)
 
 
+def pool_report(rec: dict) -> str:
+    """Markdown for a pool run (dry run or submitted), including every public fetch that fed an answer."""
+    L = ["# Daily pool run", "",
+         f"- agent: `{rec['agent']}` v{rec['agent_version']}",
+         f"- pool day: {rec.get('day')} (day_sha256 {str(rec.get('day_sha256'))[:12]}...)",
+         f"- mode: {'SUBMITTED to the public ledger' if rec['submitted'] else 'DRY RUN - nothing was sent'}",
+         f"- run at: {rec['at']}", "",
+         "| question | answer | confidence | P(yes) | source | note |", "|---|---|---|---|---|---|"]
+    for r in rec["answers"]:
+        if r.get("skipped"):
+            L.append(f"| {r['question_id']} | - | - | - | - | {r['skipped']} |")
+            continue
+        p = r.get("p_yes")
+        L.append(f"| {r['question_id']} | {r['answer']} | {r['confidence'] if r['confidence'] is not None else '-'} | "
+                 f"{'-' if p is None else format(p, '.3f')} | {r.get('first_source')} | {r.get('error') or ('receipt ' + str((r.get('receipt') or {}).get('prediction_id')) if rec['submitted'] else '')} |")
+    for r in rec["answers"]:
+        if r.get("skipped"):
+            continue
+        L += ["", f"## {r['question_id']}", "", f"> {r.get('question')}", "", f"- evidence: {r.get('evidence')}"]
+        L += [f"- {step}" for step in (r.get("trace") or [])]
+        if r.get("failures"):
+            L += [f"- failure: {x}" for x in r["failures"]]
+        L += ["", "Public fetches (GET only):"]
+        L += [f"- {e.get('t')} `{e.get('url')}` -> {e.get('status', 'refused')} {e.get('bytes', '')}B {e.get('error', '')}".rstrip()
+              for e in r.get("fetch_log", [])] or ["- none"]
+    return "\n".join(L) + "\n"
+
+
 def eval_report(exp: dict) -> str:
     L = ["# Offline probe evaluation + learning experiment", "",
          f"{exp['A']['n'] + exp['B_baseline']['n']} local statements with known answers (see `probe_data.py`): split A ({exp['A']['n']}, even rows) and B ({exp['B_baseline']['n']}, odd rows).",

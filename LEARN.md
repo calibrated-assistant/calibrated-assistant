@@ -174,3 +174,13 @@ export GROQ_API_KEY=...                                              # your own 
 5. Swap the model: `--model gemini` (needs `GEMINI_API_KEY`) and compare.
 6. Add a new node between `reason` and `metacognize` that asks the model the question *again* with a different wording and abstains if the answers differ (self-consistency).
 7. Read `docs/REGISTRATION_PLAN.md`, then explain why `mizan_check` is blocked in code until the owner approves.
+
+## Module 4c/4d - eyes for questions about the future (`webtool.py`, `forecast.py`)
+
+Pool questions ask about tomorrow, so no amount of reasoning from memory helps; you have to *look*. The planner now has a fourth branch,
+`forecast`: it reads the public source the question names (GET only, allowlisted hosts, no keys), turns the data into a probability, and hands it to
+metacognition like any other answer - so the cap, the memory shrink and the IDK threshold still apply. If the data cannot be read, the answer is IDK.
+
+**Try it:** `.venv/bin/python scripts/register_and_check.py dry-run-pool` and open `runs/<latest>-pool-dryrun-llm/REPORT.md` to see every URL that was fetched.
+**Exercise:** change `idk_threshold` in `config.toml` (or `CALIBRATED_ASSISTANT_IDK_THRESHOLD=0.7`) and watch which answers turn into IDK.
+
