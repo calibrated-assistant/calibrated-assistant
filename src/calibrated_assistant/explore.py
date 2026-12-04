@@ -12,7 +12,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from urllib.parse import urlsplit
 
-from .books import Hit, Library
+from .books import REAL_SOURCE_KINDS, Hit, Library
 from .webtool import FetchError, PublicFetcher, check_url
 
 THRESHOLD_DEFAULT, CAP_DEFAULT = 0.55, 0.95
@@ -163,7 +163,7 @@ def gather_context(topic: str, *, library: Library | None = None, notes=None,
         for i, n in enumerate(notes.search(topic)):
             sid = f"note:{n.id}"
             hits.append(Hit(book_id=sid, title=n.topic or "remembered fact", locator="note",
-                            text=n.fact, score=1.0, ordinal=i))
+                            text=n.fact, score=1.0, ordinal=i, basis="note"))
             labels[sid] = n.topic or "remembered fact"
     fetches: list[dict] = []
     urls = extract_urls(topic)
@@ -182,7 +182,7 @@ def gather_context(topic: str, *, library: Library | None = None, notes=None,
                     raw = fetcher.get(url)
                     text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
                     text = _clip(text, MAX_FETCH_CHARS)
-                    hits.append(Hit(book_id=url, title=host, locator="fetch", text=text, score=1.0, ordinal=0))
+                    hits.append(Hit(book_id=url, title=host, locator="fetch", text=text, score=1.0, ordinal=0, basis="url"))
                     labels[url] = host
                 except (FetchError, OSError, UnicodeError):
                     pass
@@ -403,6 +403,8 @@ def analyze(model, topic: str, *, library: Library | None = None, notes=None,
         msg = "ما قدرت أكمّل التحليل هلأ. جرّب كمان شوي." if lang == "ar" else "I could not finish the analysis right now. Please try again shortly."
         return Analysis(topic, lang, [], msg, 0.5, True, [], "", fetches=fetches, stub=False)
     allowed = _allowed(hits, fetches)
+    basis_of = {h.book_id: getattr(h, "basis", "file") for h in hits}
+    caps: list[float] = []
     points: list[Point] = []
     for raw in (obj.get("points") or [])[:MAX_POINTS]:
         if not isinstance(raw, dict):
@@ -412,12 +414,21 @@ def analyze(model, topic: str, *, library: Library | None = None, notes=None,
             continue
         kind, display, loc = _source_of(raw.get("source_kind"), raw.get("source_id") or raw.get("source"),
                                         raw.get("locator") or "", labels, allowed, hits)
-        conf, uncertain = clamp_conf(raw.get("confidence"), threshold=threshold, cap=basis_cap(kind, cap))
+        pcap = basis_cap(kind, cap)
+        sid = str(raw.get("source_id") or raw.get("source") or "").strip()
+        if kind == "local" and basis_of.get(sid, "file") not in REAL_SOURCE_KINDS:
+            # a note, the user's own text or text an assistant wrote is not evidence: cap it like inference
+            pcap = min(pcap, REASONING_CAP)
+            display += " — " + (("معلومة محفوظة" if basis_of.get(sid) == "note" else "نص مكتوب، مش مصدر أصلي")
+                                if lang == "ar" else
+                                ("remembered fact" if basis_of.get(sid) == "note" else "written text, not an original source"))
+        caps.append(pcap)
+        conf, uncertain = clamp_conf(raw.get("confidence"), threshold=threshold, cap=pcap)
         source = display if kind != "reasoning" else ("استدلال فقط" if lang == "ar" else "reasoning only")
         points.append(Point(text, conf, uncertain, kind, source, loc))
     # the conclusion rests on the points: it cannot beat the cap of the weakest basis among them
     # (no points at all = nothing but reasoning)
-    ccap = min([basis_cap(p.source_kind, cap) for p in points] or [basis_cap("reasoning", cap)])
+    ccap = min(caps or [basis_cap("reasoning", cap)])
     cconf, cunc = clamp_conf(obj.get("conclusion_confidence"), threshold=threshold, cap=ccap)
     conclusion = _clip(obj.get("conclusion") or "", 500)
     if not conclusion and not points:

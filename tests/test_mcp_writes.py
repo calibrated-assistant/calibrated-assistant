@@ -143,7 +143,8 @@ def test_ask_answers_from_local_source_with_citation(tmp_path):
     d, _, _ = _wired(tmp_path, model=model)
     text = ("Arboria is a small highland kingdom. Its capital city is Oakhaven, founded in the year 412. "
             "The river Lynne runs through the market district of Oakhaven.")
-    assert not call(d, "othman_add_source", {"title": "The Arboria Gazetteer", "text": text})[0]
+    assert not call(d, "othman_add_source", {"title": "The Arboria Gazetteer", "text": text, "source_kind": "url",
+                                             "source_url": "https://example.org/arboria"})[0]
     err, out, _ = call(d, "othman_ask", {"statement": "What is the capital of Arboria?"})
     assert not err and out["mode"] == "source" and out["answer"] == "source"
     assert out["confidence"] == 0.93 and out["confidence"] <= 0.95

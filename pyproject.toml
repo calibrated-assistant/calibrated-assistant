@@ -4,7 +4,7 @@ version = "0.2.0"
 description = "A small LangGraph teaching project: an assistant that answers true/false questions with a confidence and gets scored for calibration over a public MCP server."
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["langgraph>=1.0", "httpx>=0.27", "fastapi>=0.115", "uvicorn>=0.32"]
+dependencies = ["langgraph>=1.0", "httpx>=0.27", "fastapi>=0.115", "uvicorn>=0.32", "pypdf>=4.0"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]

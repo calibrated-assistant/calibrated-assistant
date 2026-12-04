@@ -835,7 +835,7 @@ class TelegramBot:
         if self.notes is None or not self.notes.count():
             return []
         return [Hit(book_id=f"note:{n.id}", title=n.topic or ("معلومة محفوظة" if re.search(r"[\u0600-\u06ff]", n.fact) else "remembered fact"),
-                    locator="note", text=n.fact, score=1.0, ordinal=i)
+                    locator="note", text=n.fact, score=1.0, ordinal=i, basis="note")
                 for i, n in enumerate(self.notes.search(question, min_overlap=min_overlap))]
 
     def _try_book_answer(self, question: str, lang: str) -> str | None:
@@ -904,7 +904,7 @@ class TelegramBot:
                 dest = Path(td) / _safe_download_name(name)
                 self.api.download_file(path, dest, max_bytes=TELEGRAM_MAX_BYTES)
                 title = (msg.get("caption") or "").strip() or Path(name).stem
-                meta = self.library.add(dest, name, title=title)
+                meta = self.library.add(dest, name, title=title, origin="telegram", added_by="telegram", source_kind="file")
             self._sync_call("source_put", meta)
             self.api.send_message(cid, t["book_ok"].format(title=meta.title, kind=meta.kind, chunks=meta.chunks, id=meta.id))
         except BookError as e:

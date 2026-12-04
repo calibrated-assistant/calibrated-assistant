@@ -68,6 +68,44 @@ class BookError(RuntimeError):
     """A problem the owner should see, in a short English phrase the bot localises."""
 
 
+SOURCE_KINDS = ("file", "url", "user_text", "model_written")
+REAL_SOURCE_KINDS = frozenset({"file", "url"})   # only these count as evidence; the rest are capped like inference
+UNSOURCED_CAP = 0.70
+FP_MIN, FP_SAME = 40, 0.5
+
+
+class DuplicateText(BookError):
+    """The same text is already in the library under another file (e.g. paper.pdf vs paper.txt)."""
+
+    def __init__(self, existing: "BookMeta"):
+        super().__init__("duplicate_text")
+        self.existing = existing
+
+
+def fingerprint(texts, *, max_tokens: int = 40000) -> set[int]:
+    """A sample of hashed word 3-grams: robust to line breaks, hyphenation and PDF-vs-text extraction differences."""
+    import zlib
+    toks: list[str] = []
+    for t in texts:
+        toks.extend(tokens(t))
+        if len(toks) >= max_tokens:
+            break
+    out = set()
+    for i in range(len(toks) - 2):
+        h = zlib.crc32(" ".join(toks[i:i + 3]).encode("utf-8"))
+        if h % 4 == 0:
+            out.add(h)
+    return out
+
+
+def basis_cap(bases, cap: float = 0.95) -> float:
+    """Cap for an answer resting on these bases: any non-file/url basis holds it to UNSOURCED_CAP."""
+    bases = list(bases)
+    if not bases or any(b not in REAL_SOURCE_KINDS for b in bases):
+        return min(cap, UNSOURCED_CAP)
+    return cap
+
+
 # ---------------------------------------------------------------- text hygiene
 
 def normalize_ar(text: str) -> str:
@@ -119,17 +157,26 @@ def extract(path: Path, filename: str = "") -> tuple[list[tuple[str, str]], str]
 
 
 def _pdf(path: Path) -> list[tuple[str, str]]:
+    """Text-layer PDF -> pages. pypdf (pure Python, works on Windows with nothing else installed) first;
+    poppler's pdftotext only as a fallback when pypdf finds no text. "scanned_pdf" is raised only after a
+    reader actually ran and found no text; a missing reader is reported as such, never as a scan."""
     pages: list[str] = []
-    if (pdftotext := _which("pdftotext")):
+    readers = 0
+    got = _pdf_pypdf(path)
+    if got is not None:
+        readers += 1
+        pages = got
+    if not any(p.strip() for p in pages) and (pdftotext := _which("pdftotext")):
         try:
             out = subprocess.run([pdftotext, "-layout", "-enc", "UTF-8", str(path), "-"],
                                  check=False, capture_output=True, timeout=60)
             if out.returncode == 0:
+                readers += 1
                 pages = (out.stdout.decode("utf-8", "replace")).split("\f")
         except (OSError, subprocess.TimeoutExpired):
-            pages = []
-    if not any(p.strip() for p in pages):
-        pages = _pdf_pypdf(path)
+            pass
+    if not readers:
+        raise BookError("no_pdf_reader")
     pages = [p.replace("\x00", "") for p in pages]
     locators = [(f"p.{i}", p) for i, p in enumerate(pages, 1) if p.strip()]
     if not locators:
@@ -137,11 +184,12 @@ def _pdf(path: Path) -> list[tuple[str, str]]:
     return locators
 
 
-def _pdf_pypdf(path: Path) -> list[str]:
+def _pdf_pypdf(path: Path) -> list[str] | None:
+    """None if pypdf is not importable (it is a declared dependency, so this means a broken install)."""
     try:
-        from pypdf import PdfReader  # optional fallback when poppler is missing
+        from pypdf import PdfReader
     except ImportError:
-        return []
+        return None
     try:
         reader = PdfReader(str(path))
     except Exception as e:
@@ -158,6 +206,8 @@ def _pdf_pypdf(path: Path) -> list[str]:
 def _which(name: str) -> str | None:
     for d in os.environ.get("PATH", "").split(os.pathsep):
         p = Path(d) / name
+        if os.name == "nt" and not p.suffix:
+            p = p.with_suffix(".exe")
         if p.is_file() and os.access(p, os.X_OK):
             return str(p)
     return None
@@ -327,7 +377,10 @@ class BookMeta:
     pages: int
     chunks: int
     added_at: str
-    origin: str = "local"
+    origin: str = "local"          # legacy: kept equal to added_by for old readers
+    added_by: str = ""             # claude | telegram | cli | local
+    source_kind: str = "file"      # file | url | user_text | model_written
+    source_url: str = ""
 
 
 @dataclass
@@ -338,6 +391,7 @@ class Hit:
     text: str
     score: float
     ordinal: int
+    basis: str = "file"            # source_kind of the source (or "note" / "url" for facts and fetches)
 
 
 class Library:
@@ -370,6 +424,17 @@ class Library:
             if "origin" not in cols:
                 self._db.execute("ALTER TABLE books ADD COLUMN origin TEXT NOT NULL DEFAULT 'local'")
                 self._db.commit()
+            # provenance split (no data loss: origin is kept, the new columns are derived from it)
+            if "added_by" not in cols:
+                self._db.execute("ALTER TABLE books ADD COLUMN added_by TEXT NOT NULL DEFAULT ''")
+                self._db.execute("UPDATE books SET added_by = origin WHERE added_by = ''")
+            if "source_kind" not in cols:
+                self._db.execute("ALTER TABLE books ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'file'")
+                # inline text added through add_text() was stored as 'note.md'; its author is unknown -> user_text
+                self._db.execute("UPDATE books SET source_kind = 'user_text' WHERE filename = 'note.md'")
+            if "source_url" not in cols:
+                self._db.execute("ALTER TABLE books ADD COLUMN source_url TEXT NOT NULL DEFAULT ''")
+            self._db.commit()
         try:
             os.chmod(self.db_path, 0o600)
         except OSError:
@@ -396,6 +461,9 @@ class Library:
         rows = self._run("SELECT book_id, title, locator, text, ordinal FROM chunks "
                          "JOIN books ON books.id = chunks.book_id ORDER BY book_id, ordinal", fetch="all") or []
         self._chunks = [Chunk(r["book_id"], r["title"], r["locator"], r["text"], r["ordinal"]) for r in rows]
+        self._basis = {r["id"]: r["source_kind"] or "file"
+                       for r in (self._run("SELECT id, source_kind FROM books", fetch="all") or [])}
+        self._fp = {k: v for k, v in getattr(self, "_fp", {}).items() if k in self._basis}
         self._index = BM25([tokens(c.text) for c in self._chunks]) if self._chunks else None
 
     def list(self) -> list[BookMeta]:
@@ -407,7 +475,11 @@ class Library:
         return BookMeta(**dict(r)) if r else None
 
     def add(self, path: Path, filename: str, *, title: str | None = None, max_bytes: int = TELEGRAM_MAX_BYTES,
-            origin: str = "local") -> BookMeta:
+            origin: str = "local", added_by: str | None = None, source_kind: str = "file",
+            source_url: str = "") -> BookMeta:
+        if source_kind not in SOURCE_KINDS:
+            raise BookError("bad_source_kind")
+        added_by = (added_by or origin or "local")[:20]
         size = path.stat().st_size
         if size > max_bytes:
             raise BookError("too_large")
@@ -428,10 +500,14 @@ class Library:
             raise BookError("library_full")
         if not chunks:
             raise BookError("empty")
+        dup = self.find_same_text(chunks)
+        if dup:
+            raise DuplicateText(dup)
         stem = Path(filename).stem or "book"
         meta = BookMeta(id=new_id(title or stem, digest), title=(title or stem)[:180], filename=_safe_name(filename),
                         kind=kind, sha256=digest, bytes=size, chars=chars, pages=len(pages), chunks=len(chunks),
-                        added_at=datetime.now(timezone.utc).isoformat(timespec="seconds"), origin=origin or "local")
+                        added_at=datetime.now(timezone.utc).isoformat(timespec="seconds"), origin=added_by,
+                        added_by=added_by, source_kind=source_kind, source_url=(source_url or "")[:500])
         dest = self.root / f"{meta.id}.bin"
         data = path.read_bytes()
         dest.write_bytes(data)
@@ -442,10 +518,11 @@ class Library:
         try:
             with self._lock:
                 self._db.execute(
-                    "INSERT INTO books(id,title,filename,kind,sha256,bytes,chars,pages,chunks,added_at,origin) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO books(id,title,filename,kind,sha256,bytes,chars,pages,chunks,added_at,origin,"
+                    "added_by,source_kind,source_url) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (meta.id, meta.title, meta.filename, meta.kind, meta.sha256, meta.bytes, meta.chars,
-                     meta.pages, meta.chunks, meta.added_at, meta.origin))
+                     meta.pages, meta.chunks, meta.added_at, meta.origin, meta.added_by, meta.source_kind,
+                     meta.source_url))
                 self._db.executemany(
                     "INSERT INTO chunks(book_id,ordinal,locator,text) VALUES(?,?,?,?)",
                     [(meta.id, i, loc, text) for i, (loc, text) in enumerate(chunks, 1)])
@@ -456,7 +533,8 @@ class Library:
         self._reload()
         return meta
 
-    def add_text(self, title: str, text: str, *, origin: str = "claude", filename: str = "note.md") -> BookMeta:
+    def add_text(self, title: str, text: str, *, origin: str = "claude", filename: str = "note.md",
+                 source_kind: str = "user_text", source_url: str = "") -> BookMeta:
         """Ingest a titled blob of text as if it were a Markdown file."""
         body = (text or "").replace("\x00", "").strip()
         if len(body) < 20:
@@ -466,7 +544,8 @@ class Library:
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / _safe_name(filename if filename.endswith((".md", ".txt")) else "note.md")
             path.write_text(body, encoding="utf-8")
-            return self.add(path, path.name, title=title, origin=origin)
+            return self.add(path, path.name, title=title, origin=origin, source_kind=source_kind,
+                            source_url=source_url)
 
     def delete(self, book_id: str) -> BookMeta:
         meta = self.get(book_id)
@@ -479,6 +558,24 @@ class Library:
         (self.root / f"{book_id}.bin").unlink(missing_ok=True)
         self._reload()
         return meta
+
+    # ---- same text under another file (e.g. a .pdf and the .txt extracted from it)
+    def _fingerprint_of(self, book_id: str) -> set[int]:
+        fp = self._fp.get(book_id)
+        if fp is None:
+            fp = fingerprint(t for _, t in self.chunks_of(book_id))
+            self._fp[book_id] = fp
+        return fp
+
+    def find_same_text(self, chunks) -> BookMeta | None:
+        new = fingerprint(t for _, t in chunks)
+        if len(new) < FP_MIN:
+            return None
+        for b in self.list():
+            old = self._fingerprint_of(b.id)
+            if len(old) >= FP_MIN and len(new & old) / min(len(new), len(old)) >= FP_SAME:
+                return b
+        return None
 
     # ---- used by sync: export a source as chunks, and materialize one that arrived from another device
     def chunks_of(self, book_id: str) -> list[tuple[str, str]]:
@@ -495,10 +592,11 @@ class Library:
             return False
         with self._lock:
             self._db.execute(
-                "INSERT INTO books(id,title,filename,kind,sha256,bytes,chars,pages,chunks,added_at,origin) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO books(id,title,filename,kind,sha256,bytes,chars,pages,chunks,added_at,origin,"
+                "added_by,source_kind,source_url) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (meta.id, meta.title, meta.filename, meta.kind, meta.sha256, meta.bytes, meta.chars,
-                 meta.pages, len(chunks), meta.added_at, meta.origin or "local"))
+                 meta.pages, len(chunks), meta.added_at, meta.origin or "local", meta.added_by or meta.origin or "local",
+                 meta.source_kind if meta.source_kind in SOURCE_KINDS else "user_text", meta.source_url or ""))
             self._db.executemany(
                 "INSERT INTO chunks(book_id,ordinal,locator,text) VALUES(?,?,?,?)",
                 [(meta.id, i, str(loc), str(text)) for i, (loc, text) in enumerate(chunks, 1)])
@@ -519,7 +617,8 @@ class Library:
             c = self._chunks[i]
             if book_id and c.book_id != book_id:
                 continue
-            hits.append(Hit(c.book_id, c.title, c.locator, c.text, round(scores[i], 4), c.ordinal))
+            hits.append(Hit(c.book_id, c.title, c.locator, c.text, round(scores[i], 4), c.ordinal,
+                            self._basis.get(c.book_id, "file")))
             if len(hits) >= k:
                 break
         return hits
@@ -599,6 +698,8 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
     ]
     if not enough or conf < threshold:
         return BookAnswer(idk, 0.5, False, citations=cites, hits=hits, idk=True)
+    basis_of = {h.book_id: getattr(h, "basis", "file") for h in hits}
+    cap = basis_cap([basis_of.get(c["book_id"], "file") for c in cites], cap)
     return BookAnswer(ans[:900], min(conf, cap), True, citations=cites, hits=hits, idk=False)
 
 

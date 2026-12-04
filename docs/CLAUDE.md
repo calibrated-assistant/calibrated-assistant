@@ -60,6 +60,19 @@ By default each copy of Othman keeps its own local library and notebook. Turn on
 
 `othman_about` shows the sync status (device, pending pushes, last error).
 
+### Provenance and PDFs
+
+* Every source records **who added it** (`added_by`: claude, telegram, cli) separately from **where the content came
+  from** (`source_kind`): `file` (a document in the sources folder or sent on Telegram), `url` (text copied from a web
+  page, with `source_url`), `user_text` (the user's own words) or `model_written` (text an assistant composed or
+  summarised; the default for inline text from Claude). Only `file` and `url` count as evidence: an answer that rests on
+  `user_text`, `model_written` or a remembered fact is capped at 0.70, like inference. Older libraries are migrated in
+  place (nothing is deleted; the old `origin` field is kept).
+* PDFs are read with pypdf (pure Python, a normal dependency), so text PDFs work on Windows with nothing else installed;
+  poppler's `pdftotext` is only a fallback. "Scanned" is reported only when a reader ran and found no text.
+* The same text under another file (for example `paper.pdf` and the `paper.txt` extracted from it) is refused as a
+  duplicate with the id of the copy already in the library. To swap one for the other, remove that id first.
+
 ## A. Claude Desktop (local, stdio)
 
 Claude Desktop starts the server on your computer (`claude_desktop_config.json`). It does not use your shell PATH, so give the

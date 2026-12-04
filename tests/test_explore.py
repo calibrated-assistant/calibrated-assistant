@@ -51,7 +51,8 @@ def test_extract_urls_keeps_allowlist_only():
 
 def test_analysis_caps_confidence_marks_uncertain_and_drops_invented_citations(tmp_path):
     lib = Library(tmp_path / "books")
-    lib.add_text("The Arboria Gazetteer", "Arboria's capital is Oakhaven, a highland city on the river Lynne. " * 4)
+    lib.add_text("The Arboria Gazetteer", "Arboria's capital is Oakhaven, a highland city on the river Lynne. " * 4,
+                 source_kind="file")
     book_id = lib.list()[0].id
     payload = {
         "points": [
@@ -198,7 +199,8 @@ def test_reasoning_only_points_are_capped_below_sourced_and_conclusion_by_weakes
     assert "capped at 70%" in format_analysis(r)
     # a sourced point keeps the 0.95 global cap; one reasoning point still caps the conclusion
     lib = Library(tmp_path / "books")
-    lib.add_text("Sales Notes", "Small shops that used demand forecasting cut unsold stock by a third. " * 4)
+    lib.add_text("Sales Notes", "Small shops that used demand forecasting cut unsold stock by a third. " * 4,
+                 source_kind="file")
     bid = lib.list()[0].id
     mixed = {"points": [{"text": "Forecasting cut unsold stock", "confidence": 0.99, "source_kind": "local",
                          "source_id": bid, "locator": "§1"},

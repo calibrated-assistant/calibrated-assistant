@@ -62,7 +62,7 @@ from .memory import Memory
 from .models import StubModel, build_model
 from .pool import answer_pool, redact as redact_mizan
 from .telegram_bot import PASSPORT_URL, ReadOnlyMcp, RedactingFilter, scrub
-from .books import BookError, Hit, Library, format_book_answer, grounded_answer
+from .books import REAL_SOURCE_KINDS, BookError, DuplicateText, Hit, Library, format_book_answer, grounded_answer
 from .notes import AuditLog, NoteError, Notes, refuse_secrets
 from .sync import build_sync, safe_call, safe_pull
 from .paths import PathError, app_data_dir, books_dir, ensure_dir, notes_path, resolve_under, sources_dir, audit_path
@@ -156,14 +156,22 @@ WRITE_TOOLS = [
          "Teach Othman a field by adding a source to his local library. Provide EITHER text (with a title) OR path to a "
          "PDF/TXT/MD/EPUB file that already sits inside the allowed sources folder (default ~/Othman/sources; created if "
          "missing; override with OTHMAN_SOURCES_DIR). Paths outside that folder are refused. The text is chunked and "
-         "indexed on this machine only (no cloud). After adding, ask with othman_ask and he will cite the source."),
+         "indexed on this machine only (no cloud). After adding, ask with othman_ask and he will cite the source. "
+         "Provenance: a file is source_kind=file. For inline text set source_kind honestly: 'user_text' (the user's own "
+         "words or text they pasted), 'url' (copied from a web page; give source_url), or 'model_written' (text YOU, the "
+         "assistant, composed or summarised; this is the default). Only file and url content counts as real evidence; "
+         "answers resting on user_text or model_written are capped at 0.70 like inference. The same text under another "
+         "file (e.g. paper.pdf and paper.txt) is refused as a duplicate."),
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
          "title": {"type": "string", "minLength": 1, "maxLength": 180, "description": "A short title for the source."},
          "text": {"type": "string", "minLength": 20, "maxLength": 200000, "description": "Inline text to ingest (UTF-8)."},
-         "path": {"type": "string", "minLength": 1, "maxLength": 400, "description": "A file inside the allowed sources folder."}}},
+         "path": {"type": "string", "minLength": 1, "maxLength": 400, "description": "A file inside the allowed sources folder."},
+         "source_kind": {"type": "string", "enum": ["user_text", "url", "model_written"],
+                         "description": "Only with text: where the text came from (default model_written)."},
+         "source_url": {"type": "string", "maxLength": 500, "description": "With source_kind=url: the https page the text came from."}}},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False, "title": "Add a source"}},
     {"name": "othman_list_sources", "title": "List local sources",
-     "description": "List the sources in Othman's local library (id, title, kind, chunks, origin, added_at).",
+     "description": "List the sources in Othman's local library (id, title, kind, chunks, added_by, source_kind, source_url, added_at).",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
      "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False, "title": "List sources"}},
     {"name": "othman_remove_source", "title": "Remove a local source",
@@ -319,7 +327,7 @@ class OthmanService:
         if notes:
             for i, n in enumerate(notes):
                 used.append(Hit(book_id=f"note:{n.id}", title=n.topic or "remembered fact",
-                                locator="note", text=n.fact, score=1.0, ordinal=i))
+                                locator="note", text=n.fact, score=1.0, ordinal=i, basis="note"))
         if not used:
             return None
         result = grounded_answer(self.model, question, used, threshold=self.cfg.idk_threshold,
@@ -351,6 +359,9 @@ class OthmanService:
         "library_full": "the library is full",
         "too_long": "the extracted text is too long",
         "undecodable": "the file could not be decoded as text",
+        "no_pdf_reader": "no PDF reader is installed (pypdf is missing); reinstall calibrated-assistant",
+        "bad_pdf": "the PDF could not be opened (damaged or encrypted)",
+        "bad_source_kind": "unknown source_kind",
     }
 
     def add_source(self, args: dict) -> dict:
@@ -372,8 +383,18 @@ class OthmanService:
                     raise ToolError(f"text must be at most {MAX_INLINE_CHARS} characters")
                 refuse_secrets(title)
                 refuse_secrets(text)
-                meta = self.library.add_text(title, text, origin="claude")
+                kind = args.get("source_kind") or "model_written"
+                url = (args.get("source_url") or "").strip()
+                if kind not in ("user_text", "url", "model_written"):
+                    raise ToolError("source_kind must be user_text, url or model_written")
+                if kind == "url" and not url.startswith("https://"):
+                    raise ToolError("source_kind=url needs source_url (an https address)")
+                if kind != "url" and url:
+                    raise ToolError("source_url is only for source_kind=url")
+                meta = self.library.add_text(title, text, origin="claude", source_kind=kind, source_url=url)
             else:
+                if args.get("source_kind") or args.get("source_url"):
+                    raise ToolError("source_kind/source_url are only for inline text; a file is always source_kind=file")
                 if self.sources_root is None:
                     raise ToolError("no sources folder is configured")
                 if title:
@@ -384,13 +405,18 @@ class OthmanService:
                 meta = self.library.add(src, src.name, title=title or src.stem, origin="claude")
         except ToolError:
             raise
+        except DuplicateText as e:
+            raise ToolError(f"the same text is already in the library as '{e.existing.title}' (id {e.existing.id}). "
+                            "To replace it, remove that id with othman_remove_source first, then add this one.") from None
         except (BookError, PathError, NoteError) as e:
             raise ToolError(self._BOOK_ERR.get(str(e), str(e))) from None
         safe_call(self.sync, "source_put", meta)
         if self.audit:
-            self.audit.append("add_source", origin="claude", id=meta.id, title=meta.title, kind=meta.kind, chunks=meta.chunks)
+            self.audit.append("add_source", origin="claude", id=meta.id, title=meta.title, kind=meta.kind, chunks=meta.chunks,
+                              source_kind=meta.source_kind)
         return {"ok": True, "id": meta.id, "title": meta.title, "kind": meta.kind, "chunks": meta.chunks,
-                "origin": meta.origin, "added_at": meta.added_at,
+                "origin": meta.origin, "added_by": meta.added_by, "source_kind": meta.source_kind,
+                "source_url": meta.source_url or None, "added_at": meta.added_at,
                 "how_to_ask": "Ask with othman_ask; Othman will cite this source when it applies."}
 
     def list_sources(self, args: dict) -> dict:
@@ -398,7 +424,9 @@ class OthmanService:
         books = self.library.list() if self.library else []
         return {"count": len(books), "sources_folder": str(self.sources_root) if self.sources_root else None,
                 "sources": [{"id": b.id, "title": b.title, "kind": b.kind, "chunks": b.chunks,
-                             "origin": getattr(b, "origin", "local"), "added_at": b.added_at,
+                             "origin": getattr(b, "origin", "local"), "added_by": b.added_by or b.origin,
+                             "source_kind": b.source_kind, "source_url": b.source_url or None,
+                             "counts_as_evidence": b.source_kind in REAL_SOURCE_KINDS, "added_at": b.added_at,
                              "chars": b.chars} for b in books]}
 
     def remove_source(self, args: dict) -> dict:
