@@ -197,3 +197,7 @@ Everything so far had Othman as an MCP *client* (talking to Mizan). Flip it: as 
 Claude. The protocol is the same JSON-RPC, so one small `McpDispatcher` serves two transports: newline-delimited stdio (Claude
 Desktop launches the process) and Streamable HTTP (a URL). Notice the design rule again: the write tools simply do not exist
 on this server, and the secret is the URL, so there is no access log. Exercise: add a `resource` that exposes the IDK threshold.
+
+## Module 9 - a local bookshelf (`books.py`)
+
+Documents the owner sends (PDF, text, Markdown, EPUB) are extracted, chunked with a page or section label, and stored only on this machine. A BM25 index (Arabic-aware) retrieves the top passages; the model may answer from those passages alone and must say "I don't know" when they are not enough. Exercise: add a `/book <id>` filter so a question searches one book only, and write the test first.

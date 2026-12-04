@@ -296,6 +296,7 @@ class OthmanService:
                 "model_is_stub": bool(getattr(self.model, "is_stub", False)), "idk_threshold": self.cfg.idk_threshold,
                 "confidence_cap": self.cfg.risky_cap, "read_only": True,
                 "public_hosts_read": sorted(ALLOWED_HOSTS), "tools": sorted(TOOL_NAMES),
+                "public_base_url": (os.environ.get("OTHMAN_PUBLIC_BASE_URL") or "").rstrip("/") or None,
                 "cannot": ["submit answers to the Mizan ledger", "run the Mizan practice test", "issue or read API keys",
                            "read anything except the public pool, public passport and the allowlisted public data hosts"],
                 "how_to_read_an_answer": "answer is yes, no or idk; confidence is the probability the answer is correct (null for idk); idk means below the threshold."}

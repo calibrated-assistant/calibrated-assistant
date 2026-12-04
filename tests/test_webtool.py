@@ -27,7 +27,7 @@ def ok(_req):
 def test_allowlist_is_public_data_hosts_only():
     assert {"api.coingecko.com", "api.open-meteo.com", "earthquake.usgs.gov", "api.github.com", "www.ecb.europa.eu",
             "wikimedia.org", "api.npmjs.org", "mempool.space"} == set(ALLOWED_HOSTS)
-    assert not any("qants" in h for h in ALLOWED_HOSTS), "stranger rule: no QANTS endpoints in the fetch tool"
+    assert not any("qants" in h for h in ALLOWED_HOSTS), "stranger rule: the Mizan host is not on the fetch-tool allowlist"
 
 
 @pytest.mark.parametrize("url", [
@@ -41,7 +41,7 @@ def test_allowed_urls_pass(url):
 
 @pytest.mark.parametrize("url", [
     "http://api.coingecko.com/api/v3/ping",                      # not https
-    "https://qants.fyi/v1/pool/2026-12-04",                      # QANTS is not for the fetch tool
+    "https://qants.fyi/v1/pool/2026-12-04",                      # the Mizan host is not on the fetch-tool allowlist
     "https://example.com/data",                                  # not on the list
     "https://api.coingecko.com.evil.com/x",                      # look-alike suffix
     "https://evil.com/api.coingecko.com",                        # allowed name only in the path

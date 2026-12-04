@@ -1,0 +1,567 @@
+"""MODULE 9 - A LOCAL BOOKSHELF (documents the owner sends; answers grounded only in them).
+
+What it is
+  The owner can send Othman a document (PDF, text, Markdown, EPUB). The text is extracted, split into
+  overlapping chunks with a page or section label, and stored on this machine under
+  ~/.local/share/calibrated-assistant/books/ (mode 0700; files 0600). A simple BM25 index (plus an
+  Arabic-aware lexical score) is kept in SQLite next to the books. No paid API, no cloud, no vector DB.
+
+What a question does
+  The query is scored against every chunk. The top few (enough to stay inside the language-model context)
+  are given to the model with a strict instruction: answer ONLY from these excerpts, cite book + page, and
+  say "I don't know" / «ما بعرف» if the excerpts are not enough. Confidence is then capped (0.95) and the
+  usual IDK threshold (0.55) is applied. The model is never shown anything except the retrieved excerpts.
+
+Limits (all visible and tested)
+  * Telegram's bot-API file cap is 20 MiB; anything larger is refused before a download is attempted.
+  * A book after extraction may be at most 2 million characters; a library at most 40 books / 8 million
+    characters in total. A scanned PDF with no text layer is refused with a clear message.
+"""
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import math
+import os
+import re
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import unicodedata
+import zipfile
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+log_name = "calibrated_assistant.books"
+
+TELEGRAM_MAX_BYTES = 20 * 1024 * 1024
+MAX_EXTRACTED_CHARS = 2_000_000
+MAX_BOOKS, MAX_LIBRARY_CHARS = 40, 8_000_000
+CHUNK_CHARS, CHUNK_OVERLAP = 1200, 200
+TOP_K, MAX_CONTEXT_CHARS = 6, 5500
+SUPPORTED = (".pdf", ".txt", ".md", ".markdown", ".epub")
+DEFAULT_ROOT = Path.home() / ".local" / "share" / "calibrated-assistant" / "books"
+
+# Arabic presentation forms, tatweel, and diacritics (tashkeel) so "كتاب" matches "اَلْكِتَابُ".
+_TASHKEEL = dict.fromkeys(range(0x064B, 0x065F + 1), None)
+_TASHKEEL.update(dict.fromkeys((0x0670, 0x0640, 0x0610, 0x0611, 0x0612, 0x0613, 0x0614, 0x0615, 0x06D6,
+                                0x06D7, 0x06D8, 0x06D9, 0x06DA, 0x06DB, 0x06DC, 0x06DF, 0x06E0, 0x06E1,
+                                0x06E2, 0x06E3, 0x06E4, 0x06EA, 0x06EB, 0x06EC, 0x06ED), None))
+_ALEF = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ؤ": "و", "ئ": "ي", "ة": "ه",
+                       "گ": "ك", "ک": "ك"})
+_TOKEN = re.compile(r"[0-9A-Za-z\u0600-\u06FF]+", re.U)
+_WS = re.compile(r"\s+")
+
+
+class BookError(RuntimeError):
+    """A problem the owner should see, in a short English phrase the bot localises."""
+
+
+# ---------------------------------------------------------------- text hygiene
+
+def normalize_ar(text: str) -> str:
+    s = unicodedata.normalize("NFKC", text or "")
+    s = s.translate(_TASHKEEL).translate(_ALEF)
+    return _WS.sub(" ", s).strip().casefold()
+
+
+def tokens(text: str) -> list[str]:
+    return _TOKEN.findall(normalize_ar(text))
+
+
+def _safe_name(name: str) -> str:
+    base = Path(name or "book").name
+    base = re.sub(r"[^\w.\- \u0600-\u06FF]+", "_", base).strip("._") or "book"
+    return base[:180]
+
+
+def new_id(title: str, digest: str) -> str:
+    slug = re.sub(r"[^a-z0-9\u0600-\u06ff]+", "-", normalize_ar(title))[:24].strip("-") or "book"
+    return f"{slug}-{digest[:8]}"
+
+
+# ---------------------------------------------------------------- extraction
+
+def extract(path: Path, filename: str = "") -> tuple[list[tuple[str, str]], str]:
+    """Return ([(locator, text), ...], kind). Raises BookError."""
+    name = filename or path.name
+    ext = Path(name).suffix.lower()
+    if ext not in SUPPORTED:
+        raise BookError("unsupported_type")
+    if ext == ".pdf":
+        return _pdf(path), "pdf"
+    if ext == ".epub":
+        return _epub(path), "epub"
+    raw = path.read_bytes()
+    for enc in ("utf-8", "utf-8-sig", "cp1256", "latin-1"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            text = None
+    if text is None:
+        raise BookError("undecodable")
+    text = text.replace("\x00", "")
+    if not text.strip():
+        raise BookError("empty")
+    return [("§1", text)], "md" if ext in {".md", ".markdown"} else "txt"
+
+
+def _pdf(path: Path) -> list[tuple[str, str]]:
+    pages: list[str] = []
+    if (pdftotext := _which("pdftotext")):
+        try:
+            out = subprocess.run([pdftotext, "-layout", "-enc", "UTF-8", str(path), "-"],
+                                 check=False, capture_output=True, timeout=60)
+            if out.returncode == 0:
+                pages = (out.stdout.decode("utf-8", "replace")).split("\f")
+        except (OSError, subprocess.TimeoutExpired):
+            pages = []
+    if not any(p.strip() for p in pages):
+        pages = _pdf_pypdf(path)
+    pages = [p.replace("\x00", "") for p in pages]
+    locators = [(f"p.{i}", p) for i, p in enumerate(pages, 1) if p.strip()]
+    if not locators:
+        raise BookError("scanned_pdf")
+    return locators
+
+
+def _pdf_pypdf(path: Path) -> list[str]:
+    try:
+        from pypdf import PdfReader  # optional fallback when poppler is missing
+    except ImportError:
+        return []
+    try:
+        reader = PdfReader(str(path))
+    except Exception as e:
+        raise BookError("bad_pdf") from e
+    out = []
+    for page in reader.pages:
+        try:
+            out.append(page.extract_text() or "")
+        except Exception:
+            out.append("")
+    return out
+
+
+def _which(name: str) -> str | None:
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        p = Path(d) / name
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    return None
+
+
+_HREF = re.compile(r"href=['\"]([^'\"]+)['\"]", re.I)
+_BODY = re.compile(r"(?is)<body[^>]*>(.*)</body>")
+
+
+def _epub(path: Path) -> list[tuple[str, str]]:
+    try:
+        z = zipfile.ZipFile(path)
+    except zipfile.BadZipFile as e:
+        raise BookError("bad_epub") from e
+    try:
+        names = set(z.namelist())
+        opf = _epub_opf(z, names)
+        docs = _epub_spine(z, opf, names) or [n for n in names if n.lower().endswith((".xhtml", ".html", ".htm", ".xml"))]
+        out = []
+        for i, name in enumerate(docs, 1):
+            try:
+                raw = z.read(name).decode("utf-8", "replace")
+            except KeyError:
+                continue
+            text = _html_text(raw)
+            if text.strip():
+                title = _html_title(raw) or Path(name).stem
+                out.append((f"ch.{i} {title}"[:80], text))
+        if not out:
+            raise BookError("empty")
+        return out
+    finally:
+        z.close()
+
+
+def _epub_opf(z: zipfile.ZipFile, names: set[str]) -> str | None:
+    if "META-INF/container.xml" in names:
+        try:
+            root = ET.fromstring(z.read("META-INF/container.xml"))
+            for el in root.iter():
+                if el.tag.endswith("rootfile") and el.attrib.get("full-path"):
+                    return el.attrib["full-path"]
+        except ET.ParseError:
+            pass
+    return next((n for n in names if n.lower().endswith(".opf")), None)
+
+
+def _epub_spine(z: zipfile.ZipFile, opf: str | None, names: set[str]) -> list[str]:
+    if not opf:
+        return []
+    try:
+        root = ET.fromstring(z.read(opf))
+    except (KeyError, ET.ParseError):
+        return []
+    ids = {el.attrib.get("id"): el.attrib.get("href") for el in root.iter() if el.tag.endswith("item")}
+    base = str(Path(opf).parent).replace("\\", "/").rstrip(".")
+    out = []
+    for itemref in root.iter():
+        if not itemref.tag.endswith("itemref"):
+            continue
+        href = ids.get(itemref.attrib.get("idref") or "")
+        if not href:
+            continue
+        path = href if not base or base == "." else f"{base}/{href}"
+        path = os.path.normpath(path).replace("\\", "/")
+        if path in names:
+            out.append(path)
+    return out
+
+
+def _html_title(raw: str) -> str:
+    m = re.search(r"(?is)<(?:title|h1)[^>]*>(.*?)</(?:title|h1)>", raw)
+    return _html_text(m.group(1)) if m else ""
+
+
+def _html_text(raw: str) -> str:
+    raw = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", raw)
+    body = _BODY.search(raw)
+    raw = body.group(1) if body else raw
+    raw = re.sub(r"(?i)<br\s*/?>", "\n", raw)
+    raw = re.sub(r"(?i)</(p|div|h[1-6]|li|tr|section|article|blockquote)>", "\n", raw)
+    raw = re.sub(r"(?s)<[^>]+>", " ", raw)
+    return _WS.sub(" ", html.unescape(raw)).strip()
+
+
+# ---------------------------------------------------------------- chunking
+
+@dataclass
+class Chunk:
+    book_id: str
+    title: str
+    locator: str
+    text: str
+    ordinal: int
+
+
+def chunk_pages(pages: list[tuple[str, str]], *, size: int = CHUNK_CHARS, overlap: int = CHUNK_OVERLAP) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for loc, text in pages:
+        t = _WS.sub(" ", text).strip()
+        if not t:
+            continue
+        if len(t) <= size:
+            out.append((loc, t))
+            continue
+        i, part = 0, 1
+        while i < len(t):
+            piece = t[i: i + size]
+            # break on a space when we can, so we don't split a word
+            if i + size < len(t):
+                cut = piece.rfind(" ")
+                if cut > size // 2:
+                    piece = piece[:cut]
+            out.append((f"{loc} #{part}" if part > 1 or i + len(piece) < len(t) else loc, piece.strip()))
+            if i + len(piece) >= len(t):
+                break
+            i += max(1, len(piece) - overlap)
+            part += 1
+    return out
+
+
+# ---------------------------------------------------------------- BM25
+
+class BM25:
+    """Okapi BM25 over a frozen list of token lists. k1=1.5, b=0.75."""
+
+    def __init__(self, docs: list[list[str]], k1: float = 1.5, b: float = 0.75):
+        self.docs, self.k1, self.b = docs, k1, b
+        self.N = len(docs) or 1
+        self.avg = sum(len(d) for d in docs) / self.N
+        df: dict[str, int] = {}
+        for d in docs:
+            for t in set(d):
+                df[t] = df.get(t, 0) + 1
+        self.idf = {t: math.log(1 + (self.N - c + 0.5) / (c + 0.5)) for t, c in df.items()}
+
+    def scores(self, query: list[str]) -> list[float]:
+        out = [0.0] * len(self.docs)
+        for i, d in enumerate(self.docs):
+            if not d:
+                continue
+            tf: dict[str, int] = {}
+            for t in d:
+                tf[t] = tf.get(t, 0) + 1
+            s, dl = 0.0, len(d)
+            for t in query:
+                f = tf.get(t, 0)
+                if not f:
+                    continue
+                idf = self.idf.get(t, 0.0)
+                s += idf * (f * (self.k1 + 1)) / (f + self.k1 * (1 - self.b + self.b * dl / self.avg))
+            out[i] = s
+        return out
+
+
+# ---------------------------------------------------------------- store
+
+@dataclass
+class BookMeta:
+    id: str
+    title: str
+    filename: str
+    kind: str
+    sha256: str
+    bytes: int
+    chars: int
+    pages: int
+    chunks: int
+    added_at: str
+
+
+@dataclass
+class Hit:
+    book_id: str
+    title: str
+    locator: str
+    text: str
+    score: float
+    ordinal: int
+
+
+class Library:
+    def __init__(self, root: Path | str = DEFAULT_ROOT):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.root, 0o700)
+        self.db_path = self.root / "index.sqlite3"
+        self._db = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        self._lock = threading.Lock()
+        with self._lock:
+            self._db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS books (
+                  id TEXT PRIMARY KEY, title TEXT, filename TEXT, kind TEXT, sha256 TEXT UNIQUE,
+                  bytes INTEGER, chars INTEGER, pages INTEGER, chunks INTEGER, added_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS chunks (
+                  book_id TEXT, ordinal INTEGER, locator TEXT, text TEXT,
+                  PRIMARY KEY (book_id, ordinal)
+                );
+                """
+            )
+        os.chmod(self.db_path, 0o600)
+        self._index: BM25 | None = None
+        self._chunks: list[Chunk] = []
+        self._reload()
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()
+
+    def _run(self, sql, args=(), fetch=None):
+        with self._lock:
+            cur = self._db.execute(sql, args)
+            if fetch == "one":
+                return cur.fetchone()
+            if fetch == "all":
+                return cur.fetchall()
+            self._db.commit()
+            return None
+
+    def _reload(self) -> None:
+        rows = self._run("SELECT book_id, title, locator, text, ordinal FROM chunks "
+                         "JOIN books ON books.id = chunks.book_id ORDER BY book_id, ordinal", fetch="all") or []
+        self._chunks = [Chunk(r["book_id"], r["title"], r["locator"], r["text"], r["ordinal"]) for r in rows]
+        self._index = BM25([tokens(c.text) for c in self._chunks]) if self._chunks else None
+
+    def list(self) -> list[BookMeta]:
+        rows = self._run("SELECT * FROM books ORDER BY added_at", fetch="all") or []
+        return [BookMeta(**dict(r)) for r in rows]
+
+    def get(self, book_id: str) -> BookMeta | None:
+        r = self._run("SELECT * FROM books WHERE id=?", (book_id,), fetch="one")
+        return BookMeta(**dict(r)) if r else None
+
+    def add(self, path: Path, filename: str, *, title: str | None = None, max_bytes: int = TELEGRAM_MAX_BYTES) -> BookMeta:
+        size = path.stat().st_size
+        if size > max_bytes:
+            raise BookError("too_large")
+        if size <= 0:
+            raise BookError("empty")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        if self._run("SELECT id FROM books WHERE sha256=?", (digest,), fetch="one"):
+            raise BookError("duplicate")
+        existing = self.list()
+        if len(existing) >= MAX_BOOKS:
+            raise BookError("library_full")
+        pages, kind = extract(path, filename)
+        chunks = chunk_pages(pages)
+        chars = sum(len(t) for _, t in chunks)
+        if chars > MAX_EXTRACTED_CHARS:
+            raise BookError("too_long")
+        if sum(b.chars for b in existing) + chars > MAX_LIBRARY_CHARS:
+            raise BookError("library_full")
+        if not chunks:
+            raise BookError("empty")
+        stem = Path(filename).stem or "book"
+        meta = BookMeta(id=new_id(title or stem, digest), title=(title or stem)[:180], filename=_safe_name(filename),
+                        kind=kind, sha256=digest, bytes=size, chars=chars, pages=len(pages), chunks=len(chunks),
+                        added_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        dest = self.root / f"{meta.id}.bin"
+        data = path.read_bytes()
+        dest.write_bytes(data)
+        os.chmod(dest, 0o600)
+        try:
+            with self._lock:
+                self._db.execute(
+                    "INSERT INTO books(id,title,filename,kind,sha256,bytes,chars,pages,chunks,added_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (meta.id, meta.title, meta.filename, meta.kind, meta.sha256, meta.bytes, meta.chars,
+                     meta.pages, meta.chunks, meta.added_at))
+                self._db.executemany(
+                    "INSERT INTO chunks(book_id,ordinal,locator,text) VALUES(?,?,?,?)",
+                    [(meta.id, i, loc, text) for i, (loc, text) in enumerate(chunks, 1)])
+                self._db.commit()
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
+        self._reload()
+        return meta
+
+    def delete(self, book_id: str) -> BookMeta:
+        meta = self.get(book_id)
+        if meta is None:
+            raise BookError("unknown_book")
+        with self._lock:
+            self._db.execute("DELETE FROM chunks WHERE book_id=?", (book_id,))
+            self._db.execute("DELETE FROM books WHERE id=?", (book_id,))
+            self._db.commit()
+        (self.root / f"{book_id}.bin").unlink(missing_ok=True)
+        self._reload()
+        return meta
+
+    def search(self, query: str, *, k: int = TOP_K, book_id: str | None = None) -> list[Hit]:
+        q = tokens(query)
+        if not q or self._index is None:
+            return []
+        scores = self._index.scores(q)
+        ranked = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
+        hits = []
+        for i in ranked:
+            if scores[i] <= 0:
+                break
+            c = self._chunks[i]
+            if book_id and c.book_id != book_id:
+                continue
+            hits.append(Hit(c.book_id, c.title, c.locator, c.text, round(scores[i], 4), c.ordinal))
+            if len(hits) >= k:
+                break
+        return hits
+
+
+# ---------------------------------------------------------------- answering, grounded only in the excerpts
+
+BOOK_ANSWER_PROMPT = (
+    "You are Othman (عثمان). You are given excerpts from books the user uploaded. Answer the user's question "
+    "using ONLY those excerpts. Reply with ONLY a JSON object: "
+    '{"answer": "<plain text, under 700 characters>", "confidence": <number between 0.5 and 1.0>, '
+    '"enough": <true if the excerpts actually contain the answer, else false>, '
+    '"citations": [{"book_id": "...", "locator": "..."}]}. '
+    "If the excerpts are missing the answer, or only hint at it, set enough=false, confidence<=0.5, and "
+    "answer with a short 'I don't know' (or «ما بعرف» if the question is in Arabic) plus one sentence on what is missing. "
+    "Never use knowledge from outside the excerpts. Never invent a page, a name, a number or a quote. "
+    "When you do answer, cite every excerpt you used. Match the user's language (Palestinian/Levantine Arabic or English)."
+)
+
+
+@dataclass
+class BookAnswer:
+    answer: str
+    confidence: float
+    enough: bool
+    citations: list[dict] = field(default_factory=list)
+    hits: list[Hit] = field(default_factory=list)
+    idk: bool = False
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        return d
+
+
+def parse_book_answer(text: str) -> tuple[str, float, bool, list[dict]]:
+    m = re.search(r"\{.*\}", text or "", re.S)
+    if not m:
+        raise ValueError("no JSON object in model output")
+    obj = json.loads(m.group(0))
+    ans = str(obj.get("answer") or "").strip()
+    conf = float(obj.get("confidence", 0.5))
+    if not (0.0 <= conf <= 1.0) or not ans:
+        raise ValueError("bad confidence or empty answer")
+    enough = bool(obj.get("enough"))
+    cites = []
+    for c in obj.get("citations") or []:
+        if isinstance(c, dict) and c.get("book_id") and c.get("locator"):
+            cites.append({"book_id": str(c["book_id"]), "locator": str(c["locator"])})
+    return ans, max(0.5, conf), enough, cites
+
+
+def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float = 0.55, cap: float = 0.95,
+                    lang: str = "ar") -> BookAnswer:
+    """Answer `question` using only `hits`. Empty hits or a shy model -> IDK. Never invents."""
+    idk = "ما بعرف" if lang == "ar" else "I don't know"
+    if not hits:
+        return BookAnswer(idk, 0.5, False, idk=True)
+    budget = MAX_CONTEXT_CHARS
+    blocks = []
+    for h in hits:
+        block = f"[{h.title} | {h.locator} | id={h.book_id}]\n{h.text}"
+        if sum(len(b) for b in blocks) + len(block) > budget:
+            break
+        blocks.append(block)
+    user = f"Question: {question}\n\nExcerpts:\n\n" + "\n\n".join(blocks)
+    fn = getattr(model, "complete_json", None)
+    if fn is None:
+        return BookAnswer(idk, 0.5, False, hits=hits, idk=True)
+    try:
+        raw = fn(BOOK_ANSWER_PROMPT, user, max_tokens=700)
+        ans, conf, enough, cites = parse_book_answer(raw)
+    except Exception:
+        return BookAnswer(idk, 0.5, False, hits=hits, idk=True)
+    allowed = {(h.book_id, h.locator) for h in hits}
+    cites = [c for c in cites if (c["book_id"], c["locator"]) in allowed] or [
+        {"book_id": h.book_id, "locator": h.locator} for h in hits[:3]
+    ]
+    if not enough or conf < threshold:
+        return BookAnswer(idk, 0.5, False, citations=cites, hits=hits, idk=True)
+    return BookAnswer(ans[:900], min(conf, cap), True, citations=cites, hits=hits, idk=False)
+
+
+def format_book_answer(lang: str, result: BookAnswer, titles: dict[str, str] | None = None) -> str:
+    titles = titles or {}
+    if result.idk:
+        head = "ما بعرف. ما لقيت إجابة كافية بهاد الكتاب." if lang == "ar" else "I don't know. I couldn't find a sufficient answer in the book."
+        if result.hits:
+            bits = ", ".join(f"{titles.get(h.book_id, h.title)} ({h.locator})" for h in result.hits[:3])
+            extra = f"\nأقرب مقاطع دوّرت فيها: {bits}" if lang == "ar" else f"\nClosest passages I looked at: {bits}"
+            return head + extra
+        return head
+    lines = [result.answer.strip(), ""]
+    if lang == "ar":
+        lines.append(f"ثقتي: {round(100 * result.confidence)}%")
+        lines.append("المصدر:")
+    else:
+        lines.append(f"Confidence: {round(100 * result.confidence)}%")
+        lines.append("Source:")
+    seen = set()
+    for c in result.citations:
+        key = (c["book_id"], c["locator"])
+        if key in seen:
+            continue
+        seen.add(key)
+        lines.append(f"• {titles.get(c['book_id'], c['book_id'])} — {c['locator']}")
+    return "\n".join(lines).strip()

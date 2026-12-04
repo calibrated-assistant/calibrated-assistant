@@ -4,7 +4,7 @@
 
 Othman is a small **LangGraph** teaching project: a personal assistant that answers true/false statements with a confidence, learns from its
 calibration mistakes, and says **"I don't know"** when it should. It uses the public Mizan MCP server's practice test
-(`https://qants.fyi/mcp`) the same way any outside user would.
+(the public Mizan MCP server at `https://qants.fyi/mcp`) the same way any outside participant would.
 
 The repository and package remain [`calibrated-assistant`](https://github.com/calibrated-assistant/calibrated-assistant).
 
@@ -93,7 +93,7 @@ Without eyes the assistant could only answer "I don't know". Othman now has a sm
 * The brain still applies its own rules afterwards: a forecast is capped at `risky_cap` (never "certain"), memory shrinks confidence, and below `idk_threshold` the answer is **IDK**.
 * If a source is unsupported, stale or a fetch fails, the answer is **IDK** (never a guess from memory).
 * Every fetch (URL, UTC time, status, bytes) is saved with the answer under `runs/<time>-pool-*/` (`fetch_log.json`, `REPORT.md`).
-* It uses nothing a stranger could not use: the public pool and `/v1/check` are the only Mizan endpoints involved, and `qants.fyi` is not on the fetch allowlist.
+* It uses nothing a stranger could not use: the public pool and `/v1/check` are the only Mizan endpoints involved, and the Mizan host is not on the fetch allowlist.
 
 ```bash
 .venv/bin/python scripts/register_and_check.py dry-run-pool   # think about today's pool, send NOTHING (no key, no guard)
@@ -112,7 +112,10 @@ Telegram for new messages and replies. No webhook, no hosting, no open port.
   shrink, IDK threshold): the reply shows the answer, the confidence, a short evidence line and the confidence trace,
   or "ما بعرف" / "I don't know" when the final confidence is below the threshold.
 - Commands: `/start`, `/help`, `/pool` (today's pool and what Othman *would* answer; `/pool 3` for the evidence of
-  question 3), `/passport`, `/memory`, `/reset`. Live public-data forecasting applies to `/pool` questions only.
+  question 3), `/passport`, `/memory`, `/books`, `/book`, `/book_delete`, `/reset`. Live public-data forecasting applies to `/pool` questions only.
+- Books: the owner may send a PDF, TXT, MD or EPUB (Telegram bot limit 20 MB). Text is extracted, chunked with a page/section
+  label, and stored only on this machine (`~/.local/share/calibrated-assistant/books/`). Questions are answered from the top retrieved
+  chunks only, with a citation; if the book is not enough, the answer is IDK. Scanned PDFs with no text layer are refused.
 
 Safety, all enforced in code (`src/calibrated_assistant/telegram_bot.py`, tests in `tests/test_telegram.py`):
 

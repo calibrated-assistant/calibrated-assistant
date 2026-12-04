@@ -11,6 +11,7 @@ What it can do
                                   when the final confidence is below the IDK threshold
   * /pool      today's pool questions and what Othman WOULD answer (dry run)
   * /passport  the public passport link and a summary       * /memory   what long-term memory has learned
+  * /books, /book, /book_delete  local bookshelf (PDF/TXT/MD/EPUB), answers grounded only in the book
   * /help, /start, /reset
 
 What it can NEVER do (enforced in code, not by promise)
@@ -44,6 +45,11 @@ from .brain import build_cognition
 from .mcp_client import ToolNotAllowed
 from .pool import answer_pool, redact as redact_mizan
 from .webtool import PublicFetcher
+from .books import (
+    DEFAULT_ROOT as BOOKS_ROOT, TELEGRAM_MAX_BYTES, BookError, Library,
+    format_book_answer, grounded_answer,
+)
+from .books import _safe_name as _safe_download_name
 
 log = logging.getLogger(__name__)
 
@@ -162,6 +168,31 @@ class TelegramApi:
     def set_commands(self, commands: list[tuple[str, str]]) -> None:
         self.call("setMyCommands", {"commands": [{"command": c, "description": d} for c, d in commands]})
 
+    def get_file(self, file_id: str) -> dict:
+        return self.call("getFile", {"file_id": file_id}) or {}
+
+    def download_file(self, file_path: str, dest: Path, *, max_bytes: int) -> int:
+        """Write the file to `dest`. The download URL contains the token: never log it."""
+        url = self._prefix.replace("/bot", "/file/bot") + file_path.lstrip("/")
+        n = 0
+        try:
+            with self._http.stream("GET", url, timeout=60.0) as r:
+                r.raise_for_status()
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with open(dest, "wb") as f:
+                    for chunk in r.iter_bytes():
+                        n += len(chunk)
+                        if n > max_bytes:
+                            dest.unlink(missing_ok=True)
+                            raise TelegramError("getFile", r.status_code, "file too large")
+                        f.write(chunk)
+        except TelegramError:
+            raise
+        except httpx.HTTPError:
+            dest.unlink(missing_ok=True)
+            raise TelegramError("getFile", None, "download failed") from None
+        return n
+
 
 def split_message(text: str, limit: int = MAX_REPLY_CHARS) -> list[str]:
     text = text.strip() or "…"
@@ -277,13 +308,17 @@ TEXT = {
                  "/pool 3: تفاصيل ودليل السؤال رقم 3\n"
                  "/passport: رابط جواز السفر العام وملخّصه\n"
                  "/memory: شو تعلّمت الذاكرة طويلة المدى\n"
+                 "/books: الكتب اللي خزّنتها عندي\n"
+                 "/book سؤالك: اسألني من الكتب بس\n"
+                 "/book_delete المعرّف: احذف كتاب\n"
                  "/reset: امسح سياق المحادثة\n\n"
-                 "اسألني سؤال صح أو خطأ بالعربي أو الانجليزي وبجاوبك مع الثقة. التوقّع من مصدر عام حي بشتغل على أسئلة /pool بس. "
-                 "هاد البوت للقراءة فقط: ما بقدر أبعت إجابات لميزان ولا أشغّل تمرين."),
+                 "ابعتلي ملف PDF أو TXT أو MD أو EPUB (حدّ 20 ميغا) بخزّنه عندي، وبعدين اسألني منه. "
+                 "بجاوب من مقاطع الكتاب وبذكر الصفحة، وإذا الجواب مش موجود بقولك «ما بعرف» وما بألف. "
+                 "اسألني سؤال صح أو خطأ وبجاوبك مع الثقة. هاد البوت للقراءة فقط: ما بقدر أبعت إجابات لميزان ولا أشغّل تمرين."),
         "refuse": "عذراً، هاد المساعد خاص ومربوط بمستخدم واحد بس.\nSorry, this assistant is private and paired with a single user.",
         "slow": "على مهلك شوي، كتير رسائل بدقيقة. جرّب كمان لحظات.",
         "too_long": "(الرسالة طويلة، قرأت أول {n} حرف بس.)\n\n",
-        "non_text": "بفهم نص بس هلأ. ابعتلي سؤالك كتابة.",
+        "non_text": "ابعتلي سؤالك كتابة، أو ملف PDF أو TXT أو MD أو EPUB.",
         "error": "صار عندي خلل وأنا بجاوب. جرّب كمان شوي.",
         "reset": "تمام، مسحت سياق المحادثة.",
         "yes": "آه", "no": "لأ", "idk": "ما بعرف",
@@ -300,6 +335,20 @@ TEXT = {
         "mem_head": "الذاكرة طويلة المدى: {n} إجابة محسومة، إصابات {hits} ({rate}%), متوسط الثقة {conf}%، Brier {brier}.",
         "no_model": "هلأ ما عندي نموذج لغوي شغّال، فبقدر أجاوب على الأوامر وأسئلة الحساب البسيطة بس.",
         "source": "المصدر",
+        "book_ok": "تمام، خزّنت «{title}» ({kind}، {chunks} مقطع، المعرّف `{id}`). اسألني منه، أو اكتب /book السؤال إذا بدك تجبر الإجابة من الكتاب.",
+        "book_list": "الكتب المخزّنة ({n}):",
+        "book_none": "ما عندي كتب مخزّنة. ابعتلي PDF أو TXT أو MD أو EPUB (حدّ 20 ميغا).",
+        "book_deleted": "حذفت «{title}» (`{id}`).",
+        "book_need_id": "اكتب /book_delete وبعديه معرّف الكتاب. شوف المعرّفات بـ /books.",
+        "book_need_q": "اكتب /book وبعديه السؤال.",
+        "book_too_big": "الملف أكبر من 20 ميغا، وحدّ تلغرام للبوتات 20 ميغا. قسّمه أو ابعت نسخة أصغر.",
+        "book_unsupported": "بفهم PDF وTXT وMD وEPUB بس.",
+        "book_scanned": "هالـPDF صورة من غير طبقة نص، فما بقدر أقرأه. ابعت نسخة فيها نص قابل للنسخ، أو TXT/MD.",
+        "book_empty": "ما لقيت نص بالملف.",
+        "book_dup": "هاد الكتاب مخزّن من قبل (`{id}`).",
+        "book_full": "المكتبة ممتلئة (حدّ 40 كتاب أو 8 مليون حرف). احذف كتاب بـ /book_delete.",
+        "book_bad": "ما قدرت أقرأ الملف ({why}).",
+        "book_fail": "فشل تنزيل أو تخزين الملف. جرّب كمان شوي.",
     },
     "en": {
         "welcome": "Hi, I'm Othman. I answer questions. When you ask a true/false (or forecast) question I give a verdict with a confidence and short evidence, and if I'm not sure I say \"I don't know\".\n\nType /help for the commands.",
@@ -309,13 +358,17 @@ TEXT = {
                  "/pool 3: details and evidence for question 3\n"
                  "/passport: my public passport link and a summary\n"
                  "/memory: what my long-term memory has learned\n"
+                 "/books: the books I have stored\n"
+                 "/book QUESTION: ask me from the books only\n"
+                 "/book_delete ID: delete a book\n"
                  "/reset: clear the chat context\n\n"
-                 "Ask me a true/false question in Arabic or English and I'll answer with a confidence. Live public-data forecasting only works for /pool questions. "
-                 "This bot is read-only: it cannot send answers to Mizan or run the practice test."),
+                 "Send me a PDF, TXT, MD or EPUB (20 MB limit) and I'll store it, then answer questions from it with a page citation. "
+                 "If the answer is not in the book I say I don't know and I will not invent one. "
+                 "Ask a true/false question and I'll answer with a confidence. This bot is read-only: it cannot send answers to Mizan or run the practice test."),
         "refuse": "عذراً، هاد المساعد خاص ومربوط بمستخدم واحد بس.\nSorry, this assistant is private and paired with a single user.",
         "slow": "Easy, that's a lot of messages in a minute. Try again in a moment.",
         "too_long": "(Long message: I read only the first {n} characters.)\n\n",
-        "non_text": "I only understand text right now. Please type your question.",
+        "non_text": "Please type your question, or send a PDF, TXT, MD or EPUB file.",
         "error": "Something went wrong while answering. Please try again shortly.",
         "reset": "Done, the chat context is cleared.",
         "yes": "Yes", "no": "No", "idk": "I don't know",
@@ -332,11 +385,27 @@ TEXT = {
         "mem_head": "Long-term memory: {n} resolved answers, {hits} hits ({rate}%), mean confidence {conf}%, Brier {brier}.",
         "no_model": "I have no working language model right now, so I can only run commands and simple calculations.",
         "source": "Source",
+        "book_ok": "Saved «{title}» ({kind}, {chunks} passages, id `{id}`). Ask me about it, or use /book QUESTION to force an answer from the books.",
+        "book_list": "Stored books ({n}):",
+        "book_none": "I have no books stored. Send me a PDF, TXT, MD or EPUB (20 MB limit).",
+        "book_deleted": "Deleted «{title}» (`{id}`).",
+        "book_need_id": "Type /book_delete followed by the book id. See /books for ids.",
+        "book_need_q": "Type /book followed by your question.",
+        "book_too_big": "The file is over 20 MB, which is Telegram's bot limit. Split it or send a smaller copy.",
+        "book_unsupported": "I only read PDF, TXT, MD and EPUB.",
+        "book_scanned": "This PDF is a scan with no text layer, so I cannot read it. Send a copy with selectable text, or a TXT/MD file.",
+        "book_empty": "I found no text in the file.",
+        "book_dup": "This book is already stored (`{id}`).",
+        "book_full": "The library is full (40 books or 8 million characters). Delete one with /book_delete.",
+        "book_bad": "I could not read the file ({why}).",
+        "book_fail": "Downloading or storing the file failed. Please try again shortly.",
     },
 }
 
 COMMANDS = [("pool", "Today's pool: what I'd answer (dry run)"), ("passport", "My public passport"),
-            ("memory", "What my memory learned"), ("reset", "Clear chat context"), ("help", "Help")]
+            ("memory", "What my memory learned"), ("books", "Books I have stored"),
+            ("book", "Ask a question from the books"), ("book_delete", "Delete a stored book"),
+            ("reset", "Clear chat context"), ("help", "Help")]
 
 
 def pct(x: float) -> str:
@@ -549,8 +618,10 @@ def format_memory(lang: str, overall, cats: list) -> str:
 
 class TelegramBot:
     def __init__(self, api, owners: OwnerStore, assistant: Assistant, offsets: OffsetStore, *,
+                 library: Library | None = None,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep):
         self.api, self.owners, self.assistant, self.offsets = api, owners, assistant, offsets
+        self.library = library
         self.clock, self.sleep = clock, sleep
         self.rate = RateLimiter(clock=clock)
         self.history: dict[int, deque] = {}
@@ -605,6 +676,9 @@ class TelegramBot:
 
     def _owner_message(self, cid: int, text: str, cmd: str | None, msg: dict) -> None:
         lang = self.lang_pref.get(cid, "ar")
+        if msg.get("document"):
+            self._ingest_document(cid, msg, lang)
+            return
         if not text:
             self.api.send_message(cid, TEXT[lang]["non_text"])
             return
@@ -619,13 +693,15 @@ class TelegramBot:
         prefix = TEXT[lang]["too_long"].format(n=MAX_INPUT_CHARS) if cut else ""
         hist = self.history.setdefault(cid, deque(maxlen=HISTORY_MESSAGES))
         hist.append({"role": "user", "content": text})
-        if intent.kind == "claim":
+        book_reply = None if intent.kind == "claim" else self._try_book_answer(text, lang)
+        if book_reply is not None:
+            reply = book_reply
+        elif intent.kind == "claim":
             thought = self.assistant.judge(intent.statement)
             reply = format_claim_reply(lang, intent.statement, thought, self.assistant.threshold)
-            hist.append({"role": "assistant", "content": _clip(reply, 600)})
         else:
             reply = self.assistant.chat(list(hist), lang)
-            hist.append({"role": "assistant", "content": _clip(reply, 800)})
+        hist.append({"role": "assistant", "content": _clip(reply, 800)})
         self.api.send_message(cid, prefix + reply)
 
     def _command(self, cid: int, cmd: str, args: list[str], lang: str) -> None:
@@ -656,10 +732,109 @@ class TelegramBot:
             self.api.send_message(cid, text)
         elif cmd == "/memory":
             self.api.send_message(cid, format_memory(lang, *self.assistant.memory_stats()))
+        elif cmd == "/books":
+            self.api.send_message(cid, self._format_books(lang))
+        elif cmd in ("/book_delete", "/forget"):
+            if not args:
+                self.api.send_message(cid, t["book_need_id"])
+                return
+            self.api.send_message(cid, self._delete_book(args[0], lang))
+        elif cmd == "/book":
+            q = " ".join(args).strip()
+            if not q:
+                self.api.send_message(cid, t["book_need_q"])
+                return
+            self.api.send_typing(cid)
+            self.api.send_message(cid, self._ask_book(q, lang))
         else:
             self.api.send_message(cid, t["help"])
 
     # ---- the loop
+
+    BOOK_ERR = {"too_large": "book_too_big", "unsupported_type": "book_unsupported", "scanned_pdf": "book_scanned",
+                "empty": "book_empty", "undecodable": "book_empty", "duplicate": "book_dup", "library_full": "book_full",
+                "unknown_book": "book_need_id", "bad_pdf": "book_bad", "bad_epub": "book_bad"}
+
+    def _format_books(self, lang: str) -> str:
+        t = TEXT[lang]
+        if self.library is None:
+            return t["book_none"]
+        books = self.library.list()
+        if not books:
+            return t["book_none"]
+        unit = "مقطع" if lang == "ar" else "passages"
+        lines = [t["book_list"].format(n=len(books)), ""]
+        for b in books:
+            lines.append(f"• {b.title} (`{b.id}`) — {b.kind}, {b.chunks} {unit}")
+        hint = "اسألني سؤال عادي، أو /book السؤال." if lang == "ar" else "Ask a question, or /book QUESTION."
+        return "\n".join(lines) + "\n\n" + hint
+
+    def _delete_book(self, book_id: str, lang: str) -> str:
+        t = TEXT[lang]
+        if self.library is None:
+            return t["book_none"]
+        try:
+            meta = self.library.delete(book_id)
+        except BookError as e:
+            key = self.BOOK_ERR.get(str(e), "book_need_id")
+            msg = t[key]
+            return msg.format(id=book_id, why=str(e), title="") if "{" in msg else msg
+        return t["book_deleted"].format(title=meta.title, id=meta.id)
+
+    def _try_book_answer(self, question: str, lang: str) -> str | None:
+        if self.library is None or not self.library.list():
+            return None
+        hits = self.library.search(question)
+        if not hits or hits[0].score < 2.0:
+            return None
+        return self._answer_from_hits(question, hits, lang)
+
+    def _ask_book(self, question: str, lang: str) -> str:
+        t = TEXT[lang]
+        if self.library is None or not self.library.list():
+            return t["book_none"]
+        return self._answer_from_hits(question, self.library.search(question), lang)
+
+    def _answer_from_hits(self, question: str, hits, lang: str) -> str:
+        titles = {b.id: b.title for b in (self.library.list() if self.library else [])}
+        result = grounded_answer(self.assistant.model, question, hits,
+                                 threshold=self.assistant.threshold, cap=self.assistant.cfg.risky_cap, lang=lang)
+        return format_book_answer(lang, result, titles)
+
+    def _ingest_document(self, cid: int, msg: dict, lang: str) -> None:
+        t = TEXT[lang]
+        doc = msg.get("document") or {}
+        if not doc.get("file_id"):
+            self.api.send_message(cid, t["non_text"])
+            return
+        size = int(doc.get("file_size") or 0)
+        name = doc.get("file_name") or "book.bin"
+        if size > TELEGRAM_MAX_BYTES:
+            self.api.send_message(cid, t["book_too_big"])
+            return
+        if self.library is None:
+            self.api.send_message(cid, t["book_fail"])
+            return
+        self.api.send_typing(cid)
+        try:
+            info = self.api.get_file(doc["file_id"])
+            path = info.get("file_path") or ""
+            if not path:
+                raise TelegramError("getFile", None, "no path")
+            with tempfile.TemporaryDirectory() as td:
+                dest = Path(td) / _safe_download_name(name)
+                self.api.download_file(path, dest, max_bytes=TELEGRAM_MAX_BYTES)
+                title = (msg.get("caption") or "").strip() or Path(name).stem
+                meta = self.library.add(dest, name, title=title)
+            self.api.send_message(cid, t["book_ok"].format(title=meta.title, kind=meta.kind, chunks=meta.chunks, id=meta.id))
+        except BookError as e:
+            key = self.BOOK_ERR.get(str(e), "book_bad")
+            msg_t = t[key]
+            self.api.send_message(cid, msg_t.format(why=str(e), id="", title="") if "{" in msg_t else msg_t)
+        except TelegramError as e:
+            log.warning("document download failed: %s", type(e).__name__)
+            self.api.send_message(cid, t["book_fail"])
+
     def drain(self) -> int | None:
         """Skip everything waiting at Telegram (used before pairing so an old /start cannot pair anyone)."""
         ups = self.api.get_updates(-1, timeout=0)
@@ -724,7 +899,9 @@ def run_bot(cfg, *, env: dict | None = None, state_dir: Path | None = None, owne
     assistant = Assistant(cfg, model, memory, mcp_factory=lambda: McpClient(
         cfg.mcp_url, timeout=cfg.mcp_timeout, retries=cfg.mcp_retries, backoff=cfg.backoff))
     api = TelegramApi(token)
-    bot = TelegramBot(api, OwnerStore(owner_file or OWNER_FILE), assistant, OffsetStore(state / "telegram_offset.json"))
+    library = Library(Path(env["OTHMAN_BOOKS"]) if env.get("OTHMAN_BOOKS") else BOOKS_ROOT)
+    bot = TelegramBot(api, OwnerStore(owner_file or OWNER_FILE), assistant, OffsetStore(state / "telegram_offset.json"),
+                      library=library)
 
     def _term(signum, frame):
         raise SystemExit(0)

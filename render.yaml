@@ -1,0 +1,21 @@
+# Blueprint for a public Streamable-HTTP MCP server (othman-mcp).
+# Nothing here deploys by itself: a Render account must be connected and the service created.
+# Secrets (OTHMAN_MCP_TOKEN, GROQ_API_KEY) are set in the Render dashboard; they are never committed.
+# After a first deploy, the public URL is typically https://othman-mcp.onrender.com; set
+# OTHMAN_PUBLIC_BASE_URL to that (or to a later custom domain) if you want it reported by othman_about.
+services:
+  - type: web
+    name: othman-mcp
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    dockerCommand: "calibrated-assistant-mcp --http --host 0.0.0.0 --port $PORT --trust-proxy"
+    envVars:
+      - key: OTHMAN_MCP_TOKEN
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: OTHMAN_PUBLIC_BASE_URL
+        sync: false
+      - key: OTHMAN_MEMORY
+        value: /tmp/othman-memory.sqlite3

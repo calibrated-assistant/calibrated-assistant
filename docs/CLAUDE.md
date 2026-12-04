@@ -42,3 +42,11 @@ Not built: OAuth (Claude supports it with dynamic client registration and `https
 replace the secret URL if the connector ever needs per-user sign-in.
 
 A `Dockerfile` is included for hosts that build from one. Nothing in this repo deploys anything.
+
+## C. Hosting (Render, later a custom domain)
+
+A `render.yaml` Blueprint names the service `othman-mcp` (free plan, Docker, binds `0.0.0.0:$PORT`).
+Set `OTHMAN_MCP_TOKEN` and `GROQ_API_KEY` as Render secrets (`sync: false`). Optionally set
+`OTHMAN_PUBLIC_BASE_URL` to the public origin (first `https://othman-mcp.onrender.com`, later a custom
+domain) so `othman_about` can report it. This repo never deploys anything; connecting a Render account
+and creating the service is a separate, approved step. The connector URL stays `https://<host>/mcp/<token>`.

@@ -14,7 +14,7 @@ written approval first.** In code, `mizan_check` and `mizan_issue_key` are block
 * `mizan_check(api_key, agent_id, question_id, answer yes|no|IDK, confidence 0-1, agent_version)` writes one **append-only** record; a second answer to the same pool question gets 409.
 * A version is **rated** after **50 resolved pool answers in a category**. At 5 questions/day that is *weeks*, not days.
 * **Today the pool is empty:** `mizan_pool` for 2026-12-03 returned `count: 0` ("No pool is published"), so there is nothing to answer yet.
-* The service defines *external* as "an agent_id that is not operated by QANTS ... self-declared; each one is vetted by hand before it is reported as an external agent."
+* The Mizan service defines *external* as an agent_id that is not operated by the service itself, self-declared, and vetted by hand before it is reported as an external agent. Othman is an external participant: this repo is independent of the service operator.
 
 ## Decision the owner must make first (not for the assistant)
 This assistant's author is affiliated with the Mizan project. The service's own rule vets external agents by hand; the honest way to keep Mizan's

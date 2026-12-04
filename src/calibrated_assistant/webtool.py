@@ -14,7 +14,8 @@ future. This is the smallest safe way to give it eyes:
     is saved into the run artifacts so a human can audit exactly what the assistant looked at.
 
 It reads *current public data* (prices, forecasts, recent counts). It never reads the resolver's
-evidence, the question bank, or anything inside QANTS other than the public pool and /v1/check.
+evidence or the question bank. The only Mizan endpoints it may involve are the public pool and /v1/check;
+the Mizan host is not on this tool's allowlist.
 """
 from __future__ import annotations
 
