@@ -142,7 +142,9 @@ keeping its own brain. Read tools: `othman_ask`, `othman_pool_preview`, `othman_
 Write tools (stdio on by default; off over `--http` unless `OTHMAN_MCP_ALLOW_WRITE=1` or `--allow-write`): `othman_add_source`,
 `othman_list_sources`, `othman_remove_source`, `othman_remember`, `othman_update_memory`, `othman_forget`. To teach him a field,
 add sources with `othman_add_source` (paste text, or a file in `~/Othman/sources`). `othman_ask` then answers from those sources
-with a citation, or says idk if they are not enough. Nothing is submitted to any ledger; the Mizan client is still wrapped so only
+with a citation, or says idk if they are not enough. `othman_analyze` breaks a topic into points with a capped confidence and a real
+source (or reasoning only); `othman_inspire` suggests labelled ideas (not facts, never saved as memory). Both are read tools, so they
+are available over `--http` as well as stdio. Nothing is submitted to any ledger; the Mizan client is still wrapped so only
 `mizan_pool`, `mizan_get_passport` and `mizan_status` exist. Two transports share one dispatcher: stdio for Claude Desktop, and
 Streamable HTTP (`--http`, token in the URL path or a Bearer header, rate limits, loopback by default) for a claude.ai custom
 connector. Setup steps and the hardening list are in [`docs/CLAUDE.md`](docs/CLAUDE.md); a config template is in

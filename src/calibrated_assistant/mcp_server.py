@@ -10,6 +10,8 @@ Tools:
   othman_passport       his public Mizan passport, summarised
   othman_memory         remembered facts (othman_remember) plus calibration by category
   othman_about          version, model, thresholds, sources folder, write flag, public hosts, what he cannot do
+  othman_analyze        break a topic/text into points with a capped confidence and a real source (or reasoning only)
+  othman_inspire        generate labelled IDEAS (not facts) on a topic, optionally sparked by local sources
   othman_add_source     teach him a field: ingest inline text or a file from the allowed sources folder
   othman_list_sources   list local sources
   othman_remove_source  delete one local source
@@ -63,6 +65,7 @@ from .telegram_bot import PASSPORT_URL, ReadOnlyMcp, RedactingFilter, scrub
 from .books import BookError, Hit, Library, format_book_answer, grounded_answer
 from .notes import AuditLog, NoteError, Notes, refuse_secrets
 from .paths import PathError, app_data_dir, books_dir, ensure_dir, notes_path, resolve_under, sources_dir, audit_path
+from .explore import analyze as run_analysis, inspire as run_inspiration
 from .webtool import ALLOWED_HOSTS, FetchError, PublicFetcher, check_url
 
 log = logging.getLogger(__name__)
@@ -81,7 +84,9 @@ INSTRUCTIONS = (
     "he answers only from those sources, with a citation, and says idk when they are not enough. Otherwise a true/false "
     "statement goes through his calibrated yes/no brain (idk is a real answer: do not turn it into a guess). "
     "To teach him a field, add sources with othman_add_source (paste text, or a file in the allowed sources folder) and "
-    "facts with othman_remember. He cannot submit anything to any ledger."
+    "facts with othman_remember. For a structured breakdown with confidence and sources, use othman_analyze. "
+    "For fresh ideas (labelled as ideas, not facts, never saved as memory) use othman_inspire. "
+    "He cannot submit anything to any ledger."
 )
 
 _RO = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True}
@@ -119,6 +124,27 @@ TOOLS = [
      "description": "Version, model, thresholds, where local sources live, whether write tools are enabled, the allowlisted public hosts, and what Othman cannot do.",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
      "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False, "title": "About"}},
+    {"name": "othman_analyze", "title": "Analyse a topic",
+     "description": (
+         "Break a topic, text or problem into key points. Each point has a calibrated confidence (capped at 0.95; "
+         "below 0.55 is marked uncertain) and a source: a local source with a page/section, an allowlisted public URL "
+         "that was fetched, or 'reasoning only'. Citations are never invented. Also returns a short overall conclusion "
+         "with confidence, open questions, and what evidence would change it. Use this for analysis, not for a yes/no "
+         "verdict (that is othman_ask) and not for brainstorming (that is othman_inspire)."),
+     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
+         "topic": {"type": "string", "minLength": 3, "maxLength": 4000, "description": "The topic, question, or text to analyse."},
+         "text": {"type": "string", "minLength": 3, "maxLength": 4000, "description": "Optional extra text to analyse with the topic."}}},
+     "annotations": {**_RO, "title": "Analyse"}},
+    {"name": "othman_inspire", "title": "Suggest ideas (not facts)",
+     "description": (
+         "Generate fresh ideas or suggestions about a topic. The output is clearly labelled as IDEAS, not facts, and is "
+         "never saved to Othman's memory. Each idea has a rough novelty (familiar/fresh/bold) and feasibility "
+         "(easy/medium/hard) tag, not a truth-confidence. If a local source sparked an idea, it is cited. "
+         "Default 5 ideas, max 10. Do not treat this as a calibrated answer; use othman_ask or othman_analyze for that."),
+     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["topic"], "properties": {
+         "topic": {"type": "string", "minLength": 3, "maxLength": 4000, "description": "The topic to brainstorm about."},
+         "n": {"type": "integer", "minimum": 1, "maximum": 10, "description": "How many ideas (default 5, max 10)."}}},
+     "annotations": {**_RO, "title": "Inspire"}},
 ]
 
 WRITE_TOOLS = [
@@ -174,7 +200,7 @@ def writes_enabled(env=None) -> bool:
 
 
 TOOL_NAMES = {t["name"] for t in TOOLS} | WRITE_NAMES
-EXPENSIVE = {"othman_ask", "othman_pool_preview", "othman_add_source"}
+EXPENSIVE = {"othman_ask", "othman_pool_preview", "othman_add_source", "othman_analyze", "othman_inspire"}
 
 
 class ToolError(RuntimeError):
@@ -534,6 +560,37 @@ class OthmanService:
             out["facts_count"] = self.notes.count()
         return out
 
+    # -- othman_analyze / othman_inspire (read-only; allowed on --http)
+    def _topic(self, args: dict) -> str:
+        parts = [args.get("topic"), args.get("text")]
+        topic = "\n\n".join(p.strip() for p in parts if isinstance(p, str) and p.strip())
+        if len(topic) < 3:
+            raise ToolError("give a topic or some text (at least 3 characters)")
+        if len(topic) > 4000:
+            raise ToolError("topic/text must be at most 4000 characters")
+        return topic
+
+    def analyze(self, args: dict) -> dict:
+        topic = self._topic(args)
+        result = run_analysis(self.model, topic, library=self.library, notes=self.notes,
+                              fetcher_factory=self.fetcher_factory, threshold=self.cfg.idk_threshold,
+                              cap=self.cfg.risky_cap)
+        out = result.to_dict()
+        out["agent_version"] = __version__
+        out["model"] = getattr(self.model, "name", "?")
+        return out
+
+    def inspire(self, args: dict) -> dict:
+        topic = args.get("topic")
+        if not isinstance(topic, str) or len(topic.strip()) < 3:
+            raise ToolError("topic is required")
+        n = args.get("n", 5)
+        result = run_inspiration(self.model, topic.strip(), n=n, library=self.library, notes=self.notes)
+        out = result.to_dict()
+        out["agent_version"] = __version__
+        out["model"] = getattr(self.model, "name", "?")
+        return out
+
     # -- othman_about
     def about(self, args: dict) -> dict:
         return {"name": DISPLAY_NAME, "agent_id": AGENT_NAME, "version": __version__, "model": getattr(self.model, "name", "?"),
@@ -552,6 +609,7 @@ class OthmanService:
     def call(self, name: str, args: dict) -> dict:
         return {"othman_ask": self.ask, "othman_pool_preview": self.pool_preview, "othman_passport": self.passport,
                 "othman_memory": self.memory_view, "othman_about": self.about,
+                "othman_analyze": self.analyze, "othman_inspire": self.inspire,
                 "othman_add_source": self.add_source, "othman_list_sources": self.list_sources,
                 "othman_remove_source": self.remove_source, "othman_remember": self.remember,
                 "othman_update_memory": self.update_memory, "othman_forget": self.forget}[name](args)

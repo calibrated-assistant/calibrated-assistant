@@ -1,0 +1,443 @@
+"""Analysis and inspiration — two read-only modes, separate from calibrated yes/no and from memory.
+
+Analysis breaks a topic into points, each with a capped confidence and a source that
+must already be in the retrieved excerpts or an allowlisted public fetch. Inspiration
+produces labelled IDEAS (not facts), with a novelty/feasibility tag and an optional
+spark citation; nothing is written to the notebook or the ledger.
+"""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import asdict, dataclass, field
+from urllib.parse import urlsplit
+
+from .books import Hit, Library
+from .webtool import FetchError, PublicFetcher, check_url
+
+THRESHOLD_DEFAULT, CAP_DEFAULT = 0.55, 0.95
+MAX_TOPIC_CHARS = 4000
+MAX_EXCERPT_CHARS = 5000
+MAX_FETCH_CHARS = 1800
+MAX_PUBLIC_URLS = 3
+MAX_POINTS, MAX_QUESTIONS = 8, 6
+DEFAULT_IDEAS, MAX_IDEAS = 5, 10
+
+_URL = re.compile(r"https://[^\s<>\"')\]]+", re.I)
+_TRAIL = re.compile(r"[.,;:!?؟،]+$")
+
+NOVELTY = {"familiar": ("مألوف", "familiar"), "fresh": ("جديد", "fresh"), "bold": ("جريء", "bold")}
+FEASIBLE = {"easy": ("سهل", "easy"), "medium": ("متوسط", "medium"), "hard": ("صعب", "hard")}
+
+
+def detect_lang(text: str) -> str:
+    ar = sum(1 for c in text if "\u0600" <= c <= "\u06ff")
+    la = sum(1 for c in text if c.isascii() and c.isalpha())
+    return "ar" if ar > la else "en"
+
+
+def clamp_n(n, default: int = DEFAULT_IDEAS) -> int:
+    try:
+        v = int(n)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(MAX_IDEAS, v))
+
+
+def clamp_conf(raw, *, threshold: float = THRESHOLD_DEFAULT, cap: float = CAP_DEFAULT) -> tuple[float, bool]:
+    try:
+        c = float(raw)
+    except (TypeError, ValueError):
+        c = 0.5
+    if c != c or c < 0:  # NaN or negative
+        c = 0.5
+    c = min(c, cap)
+    return round(c, 3), c < threshold
+
+
+def extract_urls(text: str) -> list[str]:
+    out, seen = [], set()
+    for raw in _URL.findall(text or ""):
+        url = _TRAIL.sub("", raw)
+        try:
+            check_url(url)
+        except FetchError:
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+        out.append(url)
+        if len(out) >= MAX_PUBLIC_URLS:
+            break
+    return out
+
+
+def parse_inspire_args(args: list[str] | tuple[str, ...]) -> tuple[int, str]:
+    """`/inspire 7 topic` or `/inspire topic` (default 5)."""
+    parts = [a for a in args if str(a).strip()]
+    if parts and str(parts[0]).isdigit() and len(parts) > 1:
+        return clamp_n(parts[0]), " ".join(parts[1:]).strip()
+    return DEFAULT_IDEAS, " ".join(parts).strip()
+
+
+@dataclass
+class Point:
+    text: str
+    confidence: float
+    uncertain: bool
+    source_kind: str  # local | public | reasoning
+    source: str
+    locator: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class Analysis:
+    topic: str
+    lang: str
+    points: list[Point]
+    conclusion: str
+    conclusion_confidence: float
+    conclusion_uncertain: bool
+    open_questions: list[str]
+    what_would_change: str
+    fetches: list = field(default_factory=list)
+    stub: bool = False
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["formatted"] = format_analysis(self)
+        return d
+
+
+@dataclass
+class Idea:
+    text: str
+    novelty: str
+    feasibility: str
+    sparked_by: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class Inspiration:
+    topic: str
+    lang: str
+    ideas: list[Idea]
+    stub: bool = False
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["kind"] = "ideas"
+        d["disclaimer"] = _disclaimer(self.lang)
+        d["formatted"] = format_inspiration(self)
+        return d
+
+
+# ---------------------------------------------------------------- context
+
+def _clip(s: str, n: int) -> str:
+    s = " ".join(str(s or "").split())
+    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+
+def gather_context(topic: str, *, library: Library | None = None, notes=None,
+                   fetcher_factory=None) -> tuple[list[Hit], list[dict], dict[str, str]]:
+    """Hits (local + notes + public), fetch log, and a map of source_id -> display label."""
+    hits: list[Hit] = []
+    labels: dict[str, str] = {}
+    if library is not None and library.list():
+        for h in library.search(topic, k=8):
+            hits.append(h)
+            labels[h.book_id] = h.title
+        for b in library.list():
+            labels.setdefault(b.id, b.title)
+    if notes is not None and notes.count():
+        for i, n in enumerate(notes.search(topic)):
+            sid = f"note:{n.id}"
+            hits.append(Hit(book_id=sid, title=n.topic or "remembered fact", locator="note",
+                            text=n.fact, score=1.0, ordinal=i))
+            labels[sid] = n.topic or "remembered fact"
+    fetches: list[dict] = []
+    urls = extract_urls(topic)
+    factory = fetcher_factory if (fetcher_factory is not None or not urls) else PublicFetcher
+    if factory is not None and urls:
+        own = False
+        if hasattr(factory, "get") and not isinstance(factory, type):
+            fetcher = factory
+        else:
+            fetcher = factory()
+            own = True
+        try:
+            for url in urls:
+                host = urlsplit(url).hostname or url
+                try:
+                    raw = fetcher.get(url)
+                    text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+                    text = _clip(text, MAX_FETCH_CHARS)
+                    hits.append(Hit(book_id=url, title=host, locator="fetch", text=text, score=1.0, ordinal=0))
+                    labels[url] = host
+                except (FetchError, OSError, UnicodeError):
+                    pass
+            fetches = list(getattr(fetcher, "log", []) or [])
+        finally:
+            if own:
+                close = getattr(fetcher, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+    return hits, fetches, labels
+
+
+def _blocks(hits: list[Hit], labels: dict[str, str]) -> str:
+    budget, parts = MAX_EXCERPT_CHARS, []
+    for h in hits:
+        title = labels.get(h.book_id, h.title)
+        block = f"[{title} | {h.locator} | id={h.book_id}]\n{h.text}"
+        if sum(len(p) for p in parts) + len(block) > budget:
+            break
+        parts.append(block)
+    return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------- model I/O
+
+ANALYZE_PROMPT = (
+    "You are Othman (عثمان). Break the user's topic or text into key analytical points. "
+    "Use the provided excerpts and public fetches when they apply. You may also reason carefully, "
+    "but you must NEVER invent a source, book title, page, or URL that is not in the excerpts. "
+    "If a point is only your reasoning, set source_kind to \"reasoning\" and leave source_id empty. "
+    "confidence is the probability the point is correct (0.5 to 1.0). Be conservative. "
+    "Reply with ONLY a JSON object: "
+    '{"points":[{"text":"<one point>","confidence":0.0,"source_kind":"local|public|reasoning",'
+    '"source_id":"<id or empty>","locator":"<page/section or empty>"}],'
+    '"conclusion":"<short overall conclusion>",'
+    '"conclusion_confidence":0.0,'
+    '"open_questions":["<question>"],'
+    '"what_would_change":"<what evidence would change the conclusion>"}.'
+)
+
+INSPIRE_PROMPT = (
+    "You are Othman (عثمان). Generate FRESH IDEAS and suggestions about the topic — not facts, not advice "
+    "presented as true. Clearly imaginative. If an excerpt sparked an idea, set source_id to that excerpt's id "
+    "(only an id that appears in the excerpts). Otherwise leave source_id empty. "
+    "novelty is familiar, fresh, or bold. feasibility is easy, medium, or hard. "
+    "Reply with ONLY a JSON object: "
+    '{"ideas":[{"text":"<the idea>","novelty":"familiar|fresh|bold","feasibility":"easy|medium|hard",'
+    '"source_id":"<id or empty>","locator":"<or empty>"}]}.'
+)
+
+
+def _complete(model, system: str, user: str, *, max_tokens: int, temperature: float = 0) -> dict:
+    fn = getattr(model, "complete_json", None)
+    if fn is None:
+        raise RuntimeError("no_model")
+    try:
+        raw = fn(system, user, max_tokens=max_tokens, temperature=temperature)
+    except TypeError:
+        raw = fn(system, user, max_tokens=max_tokens)
+    m = re.search(r"\{.*\}", raw or "", re.S)
+    if not m:
+        raise ValueError("no JSON object in model output")
+    obj = json.loads(m.group(0))
+    if not isinstance(obj, dict):
+        raise ValueError("JSON was not an object")
+    return obj
+
+
+def _allowed(hits: list[Hit], fetches: list[dict]) -> set[str]:
+    ids = {h.book_id for h in hits}
+    for e in fetches:
+        if e.get("ok") and e.get("url"):
+            ids.add(e["url"])
+    return ids
+
+
+def _source_of(kind: str, sid: str, locator: str, labels: dict[str, str], allowed: set[str],
+               hits: list[Hit]) -> tuple[str, str, str]:
+    """Return (kind, display, locator) after dropping invented citations."""
+    sid = (sid or "").strip()
+    locator = (locator or "").strip()
+    kind = (kind or "").strip().lower()
+    if kind == "public" and sid in allowed and sid.startswith("https://"):
+        return "public", labels.get(sid) or urlsplit(sid).hostname or sid, sid
+    if sid in allowed and not sid.startswith("https://"):
+        # confirm locator if the model named one; otherwise keep the first matching hit's locator
+        loc = locator
+        if locator and not any(h.book_id == sid and h.locator == locator for h in hits):
+            loc = next((h.locator for h in hits if h.book_id == sid), locator)
+        label = labels.get(sid, sid)
+        display = f"{label} — {loc}" if loc else label
+        return "local", display, loc
+    if kind == "public" or (sid.startswith("https://") and sid not in allowed):
+        return "reasoning", "", ""
+    if sid and sid not in allowed:
+        return "reasoning", "", ""
+    return "reasoning", "", locator if False else ""
+
+
+def analyze(model, topic: str, *, library: Library | None = None, notes=None,
+            fetcher_factory=None, threshold: float = THRESHOLD_DEFAULT, cap: float = CAP_DEFAULT,
+            lang: str | None = None) -> Analysis:
+    topic = (topic or "").strip()[:MAX_TOPIC_CHARS]
+    lang = lang or detect_lang(topic)
+    if len(topic) < 3:
+        raise ValueError("topic too short")
+    hits, fetches, labels = gather_context(topic, library=library, notes=notes, fetcher_factory=fetcher_factory)
+    if getattr(model, "complete_json", None) is None and getattr(model, "is_stub", False):
+        msg = "ما عندي نموذج لغوي شغّال، فما بقدر أحلّل هلأ." if lang == "ar" else "I have no language model, so I cannot analyse this right now."
+        return Analysis(topic, lang, [], msg, 0.5, True, [], "", fetches=fetches, stub=True)
+    excerpts = _blocks(hits, labels)
+    user = f"Topic:\n{topic}\n\nExcerpts:\n{excerpts or '(none)'}"
+    try:
+        obj = _complete(model, ANALYZE_PROMPT, user, max_tokens=1200, temperature=0)
+    except Exception:
+        msg = "ما قدرت أكمّل التحليل هلأ. جرّب كمان شوي." if lang == "ar" else "I could not finish the analysis right now. Please try again shortly."
+        return Analysis(topic, lang, [], msg, 0.5, True, [], "", fetches=fetches, stub=False)
+    allowed = _allowed(hits, fetches)
+    points: list[Point] = []
+    for raw in (obj.get("points") or [])[:MAX_POINTS]:
+        if not isinstance(raw, dict):
+            continue
+        text = _clip(raw.get("text") or "", 400)
+        if not text:
+            continue
+        conf, uncertain = clamp_conf(raw.get("confidence"), threshold=threshold, cap=cap)
+        kind, display, loc = _source_of(raw.get("source_kind"), raw.get("source_id") or raw.get("source"),
+                                        raw.get("locator") or "", labels, allowed, hits)
+        source = display if kind != "reasoning" else ("استدلال فقط" if lang == "ar" else "reasoning only")
+        points.append(Point(text, conf, uncertain, kind, source, loc))
+    cconf, cunc = clamp_conf(obj.get("conclusion_confidence"), threshold=threshold, cap=cap)
+    conclusion = _clip(obj.get("conclusion") or "", 500)
+    if not conclusion and not points:
+        conclusion = "ما قدرت أستخرج نقاط كافية." if lang == "ar" else "I could not extract enough points."
+        cunc = True
+        cconf = 0.5
+    questions = [_clip(q, 200) for q in (obj.get("open_questions") or []) if str(q).strip()][:MAX_QUESTIONS]
+    change = _clip(obj.get("what_would_change") or "", 400)
+    return Analysis(topic, lang, points, conclusion, cconf, cunc, questions, change, fetches=fetches)
+
+
+def inspire(model, topic: str, *, n: int = DEFAULT_IDEAS, library: Library | None = None,
+            notes=None, lang: str | None = None) -> Inspiration:
+    topic = (topic or "").strip()[:MAX_TOPIC_CHARS]
+    lang = lang or detect_lang(topic)
+    n = clamp_n(n)
+    if len(topic) < 3:
+        raise ValueError("topic too short")
+    # Inspiration may draw on sources, but never writes to them. No public fetches by default
+    # (ideas should not be dressed up as live-data claims).
+    hits, _, labels = gather_context(topic, library=library, notes=notes, fetcher_factory=None)
+    if getattr(model, "complete_json", None) is None and getattr(model, "is_stub", False):
+        return Inspiration(topic, lang, [], stub=True)
+    excerpts = _blocks(hits, labels)
+    user = f"Topic:\n{topic}\nNumber of ideas wanted: {n}\n\nExcerpts (optional sparks):\n{excerpts or '(none)'}"
+    try:
+        obj = _complete(model, INSPIRE_PROMPT + f" Give exactly {n} ideas.", user, max_tokens=1200, temperature=0.7)
+    except Exception:
+        return Inspiration(topic, lang, [])
+    allowed = {h.book_id for h in hits}
+    ideas: list[Idea] = []
+    for raw in (obj.get("ideas") or [])[:n]:
+        if not isinstance(raw, dict):
+            continue
+        text = _clip(raw.get("text") or "", 400)
+        if not text:
+            continue
+        nov = str(raw.get("novelty") or "fresh").strip().lower()
+        fea = str(raw.get("feasibility") or "medium").strip().lower()
+        if nov not in NOVELTY:
+            nov = "fresh"
+        if fea not in FEASIBLE:
+            fea = "medium"
+        sid = str(raw.get("source_id") or "").strip()
+        loc = str(raw.get("locator") or "").strip()
+        sparked = ""
+        if sid in allowed:
+            label = labels.get(sid, sid)
+            sparked = f"{label} — {loc}" if loc else label
+        ideas.append(Idea(text, nov, fea, sparked))
+    return Inspiration(topic, lang, ideas)
+
+
+# ---------------------------------------------------------------- formatting (Telegram + MCP `formatted`)
+
+def _pct(c: float) -> str:
+    return str(int(round(100 * float(c))))
+
+
+def _disclaimer(lang: str) -> str:
+    return "أفكار، مش حقائق. ما interprétها كإجابات موزونة ولا بتنحفظ بذاكرة عثمان." if False else (
+        "أفكار، مش حقائق. ما بتتنحسب إجابات موزونة، وما بتنحفظ بذاكرة عثمان." if lang == "ar"
+        else "Ideas, not facts. These are not calibrated answers and are not saved to Othman's memory."
+    )
+
+
+def format_analysis(result: Analysis) -> str:
+    lang = result.lang
+    if result.stub and not result.points:
+        return result.conclusion
+    lines = []
+    if lang == "ar":
+        lines.append(f"تحليل: {_clip(result.topic, 160)}")
+    else:
+        lines.append(f"Analysis: {_clip(result.topic, 160)}")
+    lines.append("")
+    for i, p in enumerate(result.points, 1):
+        flag = " — مش مؤكد" if (p.uncertain and lang == "ar") else (" — uncertain" if p.uncertain else "")
+        conf = f"{_pct(p.confidence)}%"
+        src = p.source or ("استدلال فقط" if lang == "ar" else "reasoning only")
+        if lang == "ar":
+            lines.append(f"{i}) {p.text}\n   الثقة: {conf}{flag}\n   المصدر: {src}")
+        else:
+            lines.append(f"{i}) {p.text}\n   confidence: {conf}{flag}\n   source: {src}")
+        lines.append("")
+    if result.conclusion:
+        cflag = " — مش مؤكد" if (result.conclusion_uncertain and lang == "ar") else (
+            " — uncertain" if result.conclusion_uncertain else "")
+        if lang == "ar":
+            lines.append(f"الخلاصة ({_pct(result.conclusion_confidence)}%{cflag}): {result.conclusion}")
+        else:
+            lines.append(f"Conclusion ({_pct(result.conclusion_confidence)}%{cflag}): {result.conclusion}")
+    if result.open_questions:
+        lines.append("")
+        lines.append("أسئلة مفتوحة:" if lang == "ar" else "Open questions:")
+        for q in result.open_questions:
+            lines.append(f"• {q}")
+    if result.what_would_change:
+        lines.append("")
+        label = "شو ممكن يغيّر الخلاصة:" if lang == "ar" else "What evidence would change this:"
+        lines.append(f"{label} {result.what_would_change}")
+    return "\n".join(lines).strip()
+
+
+def format_inspiration(result: Inspiration) -> str:
+    lang = result.lang
+    if result.stub and not result.ideas:
+        return ("ما عندي نموذج لغوي شغّال، فما بقدر أطلع أفكار هلأ." if lang == "ar"
+                else "I have no language model, so I cannot suggest ideas right now.")
+    if not result.ideas:
+        return ("ما قدرت أطلّع أفكار هلأ. جرّب كمان شوي." if lang == "ar"
+                else "I could not produce ideas right now. Please try again shortly.")
+    lines = [_disclaimer(lang), ""]
+    if lang == "ar":
+        lines.append(f"أفكار عن: {_clip(result.topic, 160)}")
+    else:
+        lines.append(f"Ideas about: {_clip(result.topic, 160)}")
+    lines.append("")
+    for i, idea in enumerate(result.ideas, 1):
+        nov = NOVELTY[idea.novelty][0 if lang == "ar" else 1]
+        fea = FEASIBLE[idea.feasibility][0 if lang == "ar" else 1]
+        tag = f"{nov} · {fea}"
+        lines.append(f"{i}) {idea.text}\n   [{tag}]")
+        if idea.sparked_by:
+            spark = "مستوحى من" if lang == "ar" else "sparked by"
+            lines.append(f"   {spark}: {idea.sparked_by}")
+        lines.append("")
+    return "\n".join(lines).strip()

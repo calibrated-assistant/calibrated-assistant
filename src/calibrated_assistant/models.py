@@ -162,10 +162,10 @@ class OpenAICompatModel:
         return self._ask(SYSTEM_PROMPT, user)
 
     # --- plain text / JSON helpers for the chat front-ends (Telegram). They do not touch the cognition graph. ---
-    def complete_json(self, system: str, user: str, *, max_tokens: int = 800) -> str:
+    def complete_json(self, system: str, user: str, *, max_tokens: int = 800, temperature: float = 0) -> str:
         """One JSON-mode completion with network retries. Raises on failure (the caller decides the fallback)."""
-        return with_retries(lambda: self._call(system, user, [], max_tokens=max_tokens), retries=self.retries,
-                            backoff=self.backoff, sleep=self._sleep, what="model call")
+        return with_retries(lambda: self._call(system, user, [], max_tokens=max_tokens, temperature=temperature),
+                            retries=self.retries, backoff=self.backoff, sleep=self._sleep, what="model call")
 
     def converse(self, system: str, messages: list[dict], *, max_tokens: int = 1500, temperature: float = 0.4) -> str:
         """A normal chat completion (free text) over a short message history."""

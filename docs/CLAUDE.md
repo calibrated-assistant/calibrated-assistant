@@ -9,6 +9,8 @@ Othman is an MCP **server**; Claude is the client and keeps its own brain.
 | `othman_passport` | his public Mizan passport, summarised |
 | `othman_memory` | remembered facts (`othman_remember`) plus calibration stats from resolved yes/no answers |
 | `othman_about` | version, model, thresholds, sources folder, whether writes are enabled, public hosts, what he cannot do |
+| `othman_analyze` | break a topic or text into points; each has a capped confidence (below 0.55 is uncertain) and a real source, or reasoning only |
+| `othman_inspire` | labelled IDEAS (not facts) about a topic, with novelty/feasibility tags; never saved as memory |
 | `othman_add_source` | teach him a field: ingest inline text (with a title) or a PDF/TXT/MD/EPUB from the allowed sources folder |
 | `othman_list_sources` | list the local sources |
 | `othman_remove_source` | delete one local source by id |
@@ -17,6 +19,7 @@ Othman is an MCP **server**; Claude is the client and keeps its own brain.
 | `othman_forget` | delete a remembered fact by id |
 
 Write tools are **on** over stdio (Claude Desktop) and **off** over `--http` unless `OTHMAN_MCP_ALLOW_WRITE=1` or `--allow-write`.
+`othman_analyze` and `othman_inspire` are read tools: they are available on both transports, including `--http`.
 Every write is tagged `origin=claude`, timestamped, and appended to an audit log. Secret-shaped strings are refused, not stored.
 There is still no tool that submits to the Mizan ledger, runs the practice test or issues a key. The Mizan client is wrapped so
 only `mizan_pool`, `mizan_get_passport` and `mizan_status` exist for this server (tests enforce it), and every output is scrubbed

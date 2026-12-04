@@ -411,3 +411,63 @@ def test_the_module_never_names_a_write_tool_in_code(tmp_path):
     src = open(tb.__file__).read()
     code_calls = re.findall(r"call_tool\(\s*[\"'](\w+)[\"']", src)
     assert set(code_calls) <= tb.READ_ONLY_TOOLS
+
+
+# ------------------------------------------------------------------ analyze / inspire
+
+def test_help_lists_analyze_and_inspire(tmp_path):
+    bot, api, _ = make_bot(tmp_path)
+    bot.handle_update(upd(1, OWNER, "/help"))
+    out = api.texts()[-1]
+    assert "/analyze" in out and "/inspire" in out
+
+
+def test_analyze_and_inspire_commands_reply_in_arabic_and_do_not_save_facts(tmp_path):
+    class M(FakeLlm):
+        def complete_json(self, system, user, **kw):
+            if "FRESH IDEAS" in system or "fresh ideas" in system.lower():
+                return json.dumps({"ideas": [
+                    {"text": "جولة على ضفة النهر", "novelty": "fresh", "feasibility": "easy"}]})
+            if "key analytical points" in system or "Break the user's topic" in system:
+                return json.dumps({
+                    "points": [{"text": "السوق كبر بسرعة", "confidence": 0.7,
+                                "source_kind": "reasoning", "source_id": "", "locator": ""}],
+                    "conclusion": "في فرص، بس الدليل محدود",
+                    "conclusion_confidence": 0.6,
+                    "open_questions": ["وين الأرقام؟"],
+                    "what_would_change": "تقرير سنوي موثوق",
+                })
+            return json.dumps(self.route or {"kind": "chat", "lang": "ar", "statement": ""})
+
+    bot, api, _ = make_bot(tmp_path, model=M())
+    bot.handle_update(upd(1, OWNER, "/analyze"))
+    assert "اكتب /analyze" in api.texts()[-1]
+    bot.handle_update(upd(2, OWNER, "/analyze سوق الذكاء الاصطناعي"))
+    out = api.texts()[-1]
+    assert "تحليل:" in out and "السوق كبر بسرعة" in out and "الثقة:" in out
+    assert "استدلال فقط" in out and "وين الأرقام؟" in out
+    bot.handle_update(upd(3, OWNER, "/inspire 2 أفكار لرحلة"))
+    insp = api.texts()[-1]
+    assert insp.startswith("أفكار، مش حقائق") and "جولة على ضفة النهر" in insp
+    assert "ثقة" not in insp and "%" not in insp
+    bot.handle_update(upd(4, OWNER, "/inspire"))
+    assert "اكتب /inspire" in api.texts()[-1]
+
+
+def test_analyze_english_and_http_read_tools_include_them(tmp_path):
+    # language follows the command's topic
+    class M(FakeLlm):
+        def complete_json(self, system, user, **kw):
+            return json.dumps({
+                "points": [{"text": "Demand is rising.", "confidence": 0.8, "source_kind": "reasoning"}],
+                "conclusion": "Cautiously optimistic.",
+                "conclusion_confidence": 0.8,
+                "open_questions": [],
+                "what_would_change": "A slump in orders.",
+            })
+    bot, api, _ = make_bot(tmp_path, model=M())
+    bot.handle_update(upd(1, OWNER, "/analyse the local market"))
+    assert "Analysis:" in api.texts()[-1] and "confidence:" in api.texts()[-1]
+    from calibrated_assistant.mcp_server import visible_tools
+    http_names = {t["name"] for t in visible_tools(False)}
+    assert {"othman_analyze", "othman_inspire"} <= http_names

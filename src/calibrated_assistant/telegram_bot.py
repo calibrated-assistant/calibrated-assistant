@@ -12,6 +12,8 @@ What it can do
   * /pool      today's pool questions and what Othman WOULD answer (dry run)
   * /passport  the public passport link and a summary       * /memory   what long-term memory has learned
   * /books, /book, /book_delete  local bookshelf (PDF/TXT/MD/EPUB), answers grounded only in the book
+  * /analyze TOPIC   break a topic into points with confidence and a real source (or reasoning only)
+  * /inspire TOPIC   labelled ideas (not facts); never saved as memory
   * /help, /start, /reset
 
 What it can NEVER do (enforced in code, not by promise)
@@ -44,6 +46,7 @@ from . import AGENT_NAME, DISPLAY_NAME
 from .brain import build_cognition
 from .mcp_client import ToolNotAllowed
 from .pool import answer_pool, redact as redact_mizan
+from .explore import analyze as run_analysis, format_analysis, format_inspiration, inspire as run_inspiration, parse_inspire_args
 from .webtool import PublicFetcher
 from .books import (
     DEFAULT_ROOT as BOOKS_ROOT, TELEGRAM_MAX_BYTES, BookError, Library,
@@ -311,6 +314,8 @@ TEXT = {
                  "/books: الكتب اللي خزّنتها عندي\n"
                  "/book سؤالك: اسألني من الكتب بس\n"
                  "/book_delete المعرّف: احذف كتاب\n"
+                 "/analyze الموضوع: حلّل موضوع أو نص لنقاط، كل نقطة بثقة ومصدر (أو استدلال فقط). تحت 55% بتتنعلم مش مؤكد\n"
+                 "/inspire الموضوع: أفكار واقتراحات (أفكار مش حقائق، وما بتنحفظ بالذاكرة). اختياري: /inspire 7 الموضوع\n"
                  "/reset: امسح سياق المحادثة\n\n"
                  "ابعتلي ملف PDF أو TXT أو MD أو EPUB (حدّ 20 ميغا) بخزّنه عندي، وبعدين اسألني منه. "
                  "بجاوب من مقاطع الكتاب وبذكر الصفحة، وإذا الجواب مش موجود بقولك «ما بعرف» وما بألف. "
@@ -341,6 +346,8 @@ TEXT = {
         "book_deleted": "حذفت «{title}» (`{id}`).",
         "book_need_id": "اكتب /book_delete وبعديه معرّف الكتاب. شوف المعرّفات بـ /books.",
         "book_need_q": "اكتب /book وبعديه السؤال.",
+        "analyze_need": "اكتب /analyze وبعديه الموضوع أو النص اللي بدك أحلّله.",
+        "inspire_need": "اكتب /inspire وبعديه الموضوع. اختياري: /inspire 7 الموضوع (من 1 لـ 10 أفكار).",
         "book_too_big": "الملف أكبر من 20 ميغا، وحدّ تلغرام للبوتات 20 ميغا. قسّمه أو ابعت نسخة أصغر.",
         "book_unsupported": "بفهم PDF وTXT وMD وEPUB بس.",
         "book_scanned": "هالـPDF صورة من غير طبقة نص، فما بقدر أقرأه. ابعت نسخة فيها نص قابل للنسخ، أو TXT/MD.",
@@ -361,6 +368,8 @@ TEXT = {
                  "/books: the books I have stored\n"
                  "/book QUESTION: ask me from the books only\n"
                  "/book_delete ID: delete a book\n"
+                 "/analyze TOPIC: break a topic or text into points, each with a confidence and a source (or reasoning only). Below 55% is marked uncertain\n"
+                 "/inspire TOPIC: ideas and suggestions (ideas, not facts, and not saved to memory). Optional: /inspire 7 TOPIC\n"
                  "/reset: clear the chat context\n\n"
                  "Send me a PDF, TXT, MD or EPUB (20 MB limit) and I'll store it, then answer questions from it with a page citation. "
                  "If the answer is not in the book I say I don't know and I will not invent one. "
@@ -391,6 +400,8 @@ TEXT = {
         "book_deleted": "Deleted «{title}» (`{id}`).",
         "book_need_id": "Type /book_delete followed by the book id. See /books for ids.",
         "book_need_q": "Type /book followed by your question.",
+        "analyze_need": "Type /analyze followed by the topic or text you want me to break down.",
+        "inspire_need": "Type /inspire followed by a topic. Optional: /inspire 7 TOPIC (1 to 10 ideas).",
         "book_too_big": "The file is over 20 MB, which is Telegram's bot limit. Split it or send a smaller copy.",
         "book_unsupported": "I only read PDF, TXT, MD and EPUB.",
         "book_scanned": "This PDF is a scan with no text layer, so I cannot read it. Send a copy with selectable text, or a TXT/MD file.",
@@ -405,6 +416,8 @@ TEXT = {
 COMMANDS = [("pool", "Today's pool: what I'd answer (dry run)"), ("passport", "My public passport"),
             ("memory", "What my memory learned"), ("books", "Books I have stored"),
             ("book", "Ask a question from the books"), ("book_delete", "Delete a stored book"),
+            ("analyze", "Break a topic into points with confidence"),
+            ("inspire", "Suggest ideas (not facts)"),
             ("reset", "Clear chat context"), ("help", "Help")]
 
 
@@ -746,6 +759,22 @@ class TelegramBot:
                 return
             self.api.send_typing(cid)
             self.api.send_message(cid, self._ask_book(q, lang))
+        elif cmd in ("/analyze", "/analyse"):
+            q = " ".join(args).strip()
+            if not q:
+                self.api.send_message(cid, t["analyze_need"])
+                return
+            lang = self.lang_pref[cid] = detect_lang(q)
+            self.api.send_typing(cid)
+            self.api.send_message(cid, self._analyze(q, lang))
+        elif cmd == "/inspire":
+            n, q = parse_inspire_args(args)
+            if not q:
+                self.api.send_message(cid, t["inspire_need"])
+                return
+            lang = self.lang_pref[cid] = detect_lang(q)
+            self.api.send_typing(cid)
+            self.api.send_message(cid, self._inspire(q, lang, n=n))
         else:
             self.api.send_message(cid, t["help"])
 
@@ -794,6 +823,17 @@ class TelegramBot:
         if self.library is None or not self.library.list():
             return t["book_none"]
         return self._answer_from_hits(question, self.library.search(question), lang)
+
+    def _analyze(self, topic: str, lang: str) -> str:
+        result = run_analysis(self.assistant.model, topic, library=self.library,
+                              fetcher_factory=self.assistant.fetcher_factory,
+                              threshold=self.assistant.threshold, cap=self.assistant.cfg.risky_cap, lang=lang)
+        return format_analysis(result)
+
+    def _inspire(self, topic: str, lang: str, n: int = 5) -> str:
+        result = run_inspiration(self.assistant.model, topic, n=n, library=self.library, lang=lang)
+        return format_inspiration(result)
+
 
     def _answer_from_hits(self, question: str, hits, lang: str) -> str:
         titles = {b.id: b.title for b in (self.library.list() if self.library else [])}
