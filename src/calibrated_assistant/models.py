@@ -119,10 +119,12 @@ class OpenAICompatModel:
         self.parse_retries, self._sleep = parse_retries, sleep
         self._http = httpx.Client(timeout=60.0, transport=transport)
 
-    def _call(self, system: str, user: str, raws: list) -> str:
-        body = {"model": self.model, "temperature": 0, "max_tokens": self.max_tokens,
-                "response_format": {"type": "json_object"},
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+    def _call(self, system: str, user: str, raws: list, *, messages: list | None = None, json_mode: bool = True,
+              temperature: float = 0, max_tokens: int | None = None) -> str:
+        body = {"model": self.model, "temperature": temperature, "max_tokens": max_tokens or self.max_tokens,
+                "messages": [{"role": "system", "content": system}] + (messages or [{"role": "user", "content": user}])}
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
         try:
             r = self._http.post(f"{self.base_url}/chat/completions", json=body,
                                 headers={"Authorization": f"Bearer {self._key}"})
@@ -158,6 +160,18 @@ class OpenAICompatModel:
     def answer(self, statement: str, context: str = "") -> Answer:
         user = f"Statement: {statement}" + (f"\nNotes from earlier processing: {context}" if context else "")
         return self._ask(SYSTEM_PROMPT, user)
+
+    # --- plain text / JSON helpers for the chat front-ends (Telegram). They do not touch the cognition graph. ---
+    def complete_json(self, system: str, user: str, *, max_tokens: int = 800) -> str:
+        """One JSON-mode completion with network retries. Raises on failure (the caller decides the fallback)."""
+        return with_retries(lambda: self._call(system, user, [], max_tokens=max_tokens), retries=self.retries,
+                            backoff=self.backoff, sleep=self._sleep, what="model call")
+
+    def converse(self, system: str, messages: list[dict], *, max_tokens: int = 1500, temperature: float = 0.4) -> str:
+        """A normal chat completion (free text) over a short message history."""
+        return with_retries(lambda: self._call(system, "", [], messages=messages, json_mode=False,
+                                               temperature=temperature, max_tokens=max_tokens),
+                            retries=self.retries, backoff=self.backoff, sleep=self._sleep, what="model call")
 
     def critique(self, statement: str, first: Answer, flags: list[str]) -> Answer:
         user = (f"Statement: {statement}\nForecaster answered: {first.answer} (confidence {first.confidence:.2f})\n"

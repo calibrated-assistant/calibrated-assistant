@@ -1,0 +1,742 @@
+"""MODULE 7 - A CHAT FRONT-END: Othman on Telegram (long polling, read-only, one owner).
+
+What it is
+  A small bot that lets the owner talk to the same brain from a phone. It uses Telegram's `getUpdates`
+  long polling: the process on this machine asks Telegram "anything new?" and answers. No webhook, no
+  hosting, no open port.
+
+What it can do
+  * free-form questions        -> a normal assistant reply (Palestinian Arabic or English, matching the user)
+  * yes/no or forecast claims  -> the cognition graph: answer + confidence + short evidence, or "ما بعرف"
+                                  when the final confidence is below the IDK threshold
+  * /pool      today's pool questions and what Othman WOULD answer (dry run)
+  * /passport  the public passport link and a summary       * /memory   what long-term memory has learned
+  * /help, /start, /reset
+
+What it can NEVER do (enforced in code, not by promise)
+  * submit anything to the Mizan ledger or run the practice test: the MCP client it uses is wrapped so that
+    only `mizan_pool`, `mizan_get_passport` and `mizan_status` exist (see `ReadOnlyMcp`).
+  * talk to a second person: ONE Telegram user is paired (the first private-chat /start after the bot starts);
+    his id is stored in a local file outside git (mode 0600). Everyone else gets a polite refusal.
+  * leak its token: the token is only read from the environment, only ever put into the request URL, never
+    logged (exceptions are re-raised without URLs; the log filter also masks anything shaped like a token).
+
+Everything that is not the network (routing, auth, formatting) is plain Python and unit-tested with fakes.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import tempfile
+import time
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable
+
+import httpx
+
+from . import AGENT_NAME, DISPLAY_NAME
+from .brain import build_cognition
+from .mcp_client import ToolNotAllowed
+from .pool import answer_pool, redact as redact_mizan
+from .webtool import PublicFetcher
+
+log = logging.getLogger(__name__)
+
+TOKEN_ENV = "OTHMAN_TELEGRAM_BOT_TOKEN"
+TOKEN_RE = re.compile(r"\d{6,}:[A-Za-z0-9_-]{30,}")
+_SECRET_SHAPES = re.compile(r"(\d{6,}:[A-Za-z0-9_-]{30,}|mzk_[A-Za-z0-9._~+/-]+=*|gsk_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,})")
+
+OWNER_FILE = Path.home() / ".config" / "calibrated-assistant" / "telegram_owner.json"
+STATE_DIR = Path.home() / ".local" / "state" / "calibrated-assistant"
+PASSPORT_URL = f"https://qants.fyi/passport/{AGENT_NAME}"
+
+MAX_INPUT_CHARS = 1500       # longer messages are cut (and the user is told)
+MAX_REPLY_CHARS = 3800       # Telegram's hard limit is 4096
+HISTORY_MESSAGES = 12        # short per-chat context (6 turns), in memory only
+RATE_MAX, RATE_WINDOW = 12, 60.0   # at most 12 messages per minute from the owner
+REFUSAL_EVERY = 60.0         # a stranger is answered at most once per minute
+POOL_CACHE_SECONDS = 600
+POLL_SECONDS = 25
+READ_ONLY_TOOLS = frozenset({"mizan_pool", "mizan_get_passport", "mizan_status"})
+
+
+# ---------------------------------------------------------------- secrets hygiene
+
+class TokenError(RuntimeError):
+    pass
+
+
+def extract_token(raw: str | None) -> str:
+    """The env value may be a whole pasted BotFather message; pull out the one token in it."""
+    found = list(dict.fromkeys(TOKEN_RE.findall(raw or "")))
+    if len(found) != 1:
+        raise TokenError(f"{TOKEN_ENV} must contain exactly one bot token (found {len(found)})")
+    return found[0]
+
+
+def scrub(text: object) -> str:
+    """Mask anything shaped like a secret (bot token, Mizan key, Groq / GitHub token)."""
+    return _SECRET_SHAPES.sub("[redacted]", str(text))
+
+
+class RedactingFilter(logging.Filter):
+    """Attach to every log handler: whatever gets logged, a token-shaped string never reaches the file."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = scrub(record.getMessage())
+        record.args = ()
+        if record.exc_info:
+            record.exc_text = scrub(logging.Formatter().formatException(record.exc_info))
+            record.exc_info = None
+        elif record.exc_text:
+            record.exc_text = scrub(record.exc_text)
+        return True
+
+
+def install_log_redaction() -> None:
+    f = RedactingFilter()
+    for h in logging.getLogger().handlers:
+        h.addFilter(f)
+
+
+# ---------------------------------------------------------------- Telegram HTTP
+
+class TelegramError(RuntimeError):
+    """A failed Bot API call. Never carries the URL (the URL contains the token)."""
+
+    def __init__(self, method: str, status: int | None, description: str = "", retry_after: float | None = None):
+        super().__init__(f"telegram {method} failed: status={status} {scrub(description)[:200]}")
+        self.method, self.status, self.retry_after = method, status, retry_after
+
+
+class TelegramApi:
+    def __init__(self, token: str, *, base: str = "https://api.telegram.org",
+                 transport: httpx.BaseTransport | None = None, timeout: float = POLL_SECONDS + 20):
+        self._prefix = f"{base.rstrip('/')}/bot{token}/"
+        self._http = httpx.Client(timeout=timeout, transport=transport)
+
+    def __repr__(self) -> str:
+        return "TelegramApi(<token hidden>)"
+
+    def close(self) -> None:
+        self._http.close()
+
+    def call(self, method: str, params: dict | None = None, *, timeout: float | None = None):
+        try:
+            r = self._http.post(self._prefix + method, json=params or {}, **({"timeout": timeout} if timeout else {}))
+        except httpx.HTTPError as e:   # str(e) can contain the URL: keep only the class name
+            raise TelegramError(method, None, type(e).__name__) from None
+        try:
+            data = r.json()
+        except ValueError:
+            data = {}
+        if r.status_code != 200 or not data.get("ok"):
+            ra = (data.get("parameters") or {}).get("retry_after")
+            raise TelegramError(method, r.status_code, str(data.get("description", "")), float(ra) if ra else None)
+        return data.get("result")
+
+    def get_me(self) -> dict:
+        return self.call("getMe")
+
+    def get_updates(self, offset: int | None, timeout: int = POLL_SECONDS) -> list[dict]:
+        p: dict = {"timeout": timeout, "allowed_updates": ["message"]}
+        if offset is not None:
+            p["offset"] = offset
+        return self.call("getUpdates", p, timeout=timeout + 20) or []
+
+    def send_message(self, chat_id: int, text: str) -> None:
+        for chunk in split_message(text):
+            self.call("sendMessage", {"chat_id": chat_id, "text": chunk, "disable_web_page_preview": True})
+
+    def send_typing(self, chat_id: int) -> None:
+        try:
+            self.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+        except TelegramError:
+            pass
+
+    def set_commands(self, commands: list[tuple[str, str]]) -> None:
+        self.call("setMyCommands", {"commands": [{"command": c, "description": d} for c, d in commands]})
+
+
+def split_message(text: str, limit: int = MAX_REPLY_CHARS) -> list[str]:
+    text = text.strip() or "…"
+    out = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        cut = cut if cut > limit // 2 else limit
+        out.append(text[:cut].rstrip())
+        text = text[cut:].lstrip()
+    out.append(text)
+    return out
+
+
+# ---------------------------------------------------------------- read-only MCP
+
+class ReadOnlyMcp:
+    """Wraps the MCP client: only the three read tools exist. mizan_check / mizan_try / mizan_issue_key do not."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def initialize(self):
+        return self._inner.initialize()
+
+    def call_tool(self, name: str, arguments: dict | None = None, **kw):
+        if name not in READ_ONLY_TOOLS:
+            raise ToolNotAllowed(f"tool {name!r} is not available from Telegram (read-only chat)")
+        return self._inner.call_tool(name, arguments, **kw)
+
+    def close(self):
+        self._inner.close()
+
+
+# ---------------------------------------------------------------- owner pairing and local state
+
+class OwnerStore:
+    """The one paired Telegram user, in a local file outside git (0600)."""
+
+    def __init__(self, path: Path | str = OWNER_FILE):
+        self.path = Path(path)
+
+    def load(self) -> dict | None:
+        try:
+            d = json.loads(self.path.read_text())
+            return d if isinstance(d.get("user_id"), int) else None
+        except (OSError, ValueError, AttributeError):
+            return None
+
+    def pair(self, user: dict) -> dict:
+        if self.load():
+            raise RuntimeError("an owner is already paired")
+        rec = {"user_id": int(user["id"]), "username": user.get("username"), "first_name": user.get("first_name"),
+               "paired_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".owner-")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(rec, f)
+            os.replace(tmp, self.path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+        os.chmod(self.path, 0o600)
+        return rec
+
+
+class OffsetStore:
+    """Last handled update id, so a restart does not answer the same message twice."""
+
+    def __init__(self, path: Path | str):
+        self.path = Path(path)
+
+    def load(self) -> int | None:
+        try:
+            return int(json.loads(self.path.read_text())["offset"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def save(self, offset: int) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps({"offset": offset}))
+
+
+class RateLimiter:
+    def __init__(self, max_events: int = RATE_MAX, window: float = RATE_WINDOW, clock: Callable[[], float] = time.monotonic):
+        self.max, self.window, self.clock, self._t = max_events, window, clock, deque()
+
+    def allow(self) -> bool:
+        now = self.clock()
+        while self._t and now - self._t[0] > self.window:
+            self._t.popleft()
+        if len(self._t) >= self.max:
+            return False
+        self._t.append(now)
+        return True
+
+
+# ---------------------------------------------------------------- language and wording
+
+def detect_lang(text: str) -> str:
+    ar = sum(1 for c in text if "\u0600" <= c <= "\u06ff")
+    la = sum(1 for c in text if c.isascii() and c.isalpha())
+    return "ar" if ar > la else "en"
+
+
+TEXT = {
+    "ar": {
+        "welcome": "أهلين، أنا عثمان. بجاوب على أي سؤال، ولما تسألني سؤال صح أو خطأ (أو توقّع) بعطيك الجواب مع نسبة ثقة ودليل قصير، وإذا ما بكون متأكد بقولك «ما بعرف».\n\nاكتب /help لتشوف الأوامر.",
+        "paired": "تمام، انربطت فيك. هاد البوت الك لحالك من هلأ، وأي حدا تاني برفضه.\n\n",
+        "help": ("الأوامر:\n"
+                 "/pool: أسئلة بركة اليوم وشو كنت رح أجاوب (تجربة بس، ما بنبعت إشي)\n"
+                 "/pool 3: تفاصيل ودليل السؤال رقم 3\n"
+                 "/passport: رابط جواز السفر العام وملخّصه\n"
+                 "/memory: شو تعلّمت الذاكرة طويلة المدى\n"
+                 "/reset: امسح سياق المحادثة\n\n"
+                 "اسألني سؤال صح أو خطأ بالعربي أو الانجليزي وبجاوبك مع الثقة. التوقّع من مصدر عام حي بشتغل على أسئلة /pool بس. "
+                 "هاد البوت للقراءة فقط: ما بقدر أبعت إجابات لميزان ولا أشغّل تمرين."),
+        "refuse": "عذراً، هاد المساعد خاص ومربوط بمستخدم واحد بس.\nSorry, this assistant is private and paired with a single user.",
+        "slow": "على مهلك شوي، كتير رسائل بدقيقة. جرّب كمان لحظات.",
+        "too_long": "(الرسالة طويلة، قرأت أول {n} حرف بس.)\n\n",
+        "non_text": "بفهم نص بس هلأ. ابعتلي سؤالك كتابة.",
+        "error": "صار عندي خلل وأنا بجاوب. جرّب كمان شوي.",
+        "reset": "تمام، مسحت سياق المحادثة.",
+        "yes": "آه", "no": "لأ", "idk": "ما بعرف",
+        "answer": "الجواب", "conf": "ثقتي", "understood": "فهمت السؤال هيك", "evidence": "الدليل", "trace": "كيف وصلت",
+        "lean": "كنت بميل لـ", "below": "ثقتي أقل من {t}%، فما بغامر",
+        "pool_head": "بركة {day}: هيك كنت رح أجاوب (تجربة، ما انبعت إشي)",
+        "pool_none": "ما في بركة منشورة هلأ.",
+        "pool_note": "الإجابات الرسمية على السجل ممكن تختلف عن هاي. اكتب /pool رقم لتشوف الدليل.",
+        "pool_bad": "ما في سؤال بهاد الرقم.",
+        "pool_fail": "ما قدرت أقرا البركة هلأ: {why}",
+        "passport_fail": "ما قدرت أقرا جواز السفر هلأ.",
+        "passport": "جواز عثمان العام: {url}\nالإصدار: {ver}\nإجابات مسجّلة: {sub}، منها محسومة: {res}\nالحالة: {status}\nبيحتاج {need} إجابة محسومة من البركة قبل ما ينحسب تقييمه رسمياً.",
+        "mem_none": "الذاكرة لسا فاضية: ما في نتائج محسومة تعلّمت منها.",
+        "mem_head": "الذاكرة طويلة المدى: {n} إجابة محسومة، إصابات {hits} ({rate}%), متوسط الثقة {conf}%، Brier {brier}.",
+        "no_model": "هلأ ما عندي نموذج لغوي شغّال، فبقدر أجاوب على الأوامر وأسئلة الحساب البسيطة بس.",
+        "source": "المصدر",
+    },
+    "en": {
+        "welcome": "Hi, I'm Othman. I answer questions. When you ask a true/false (or forecast) question I give a verdict with a confidence and short evidence, and if I'm not sure I say \"I don't know\".\n\nType /help for the commands.",
+        "paired": "Done, I'm paired with you. This bot is yours alone from now on; anyone else is refused.\n\n",
+        "help": ("Commands:\n"
+                 "/pool: today's pool questions and what I would answer (a dry run; nothing is sent)\n"
+                 "/pool 3: details and evidence for question 3\n"
+                 "/passport: my public passport link and a summary\n"
+                 "/memory: what my long-term memory has learned\n"
+                 "/reset: clear the chat context\n\n"
+                 "Ask me a true/false question in Arabic or English and I'll answer with a confidence. Live public-data forecasting only works for /pool questions. "
+                 "This bot is read-only: it cannot send answers to Mizan or run the practice test."),
+        "refuse": "عذراً، هاد المساعد خاص ومربوط بمستخدم واحد بس.\nSorry, this assistant is private and paired with a single user.",
+        "slow": "Easy, that's a lot of messages in a minute. Try again in a moment.",
+        "too_long": "(Long message: I read only the first {n} characters.)\n\n",
+        "non_text": "I only understand text right now. Please type your question.",
+        "error": "Something went wrong while answering. Please try again shortly.",
+        "reset": "Done, the chat context is cleared.",
+        "yes": "Yes", "no": "No", "idk": "I don't know",
+        "answer": "Answer", "conf": "confidence", "understood": "I read the question as", "evidence": "Evidence", "trace": "How I got there",
+        "lean": "I lean", "below": "my confidence is below {t}%, so I won't bet",
+        "pool_head": "Pool {day}: this is what I would answer (a dry run, nothing sent)",
+        "pool_none": "No pool is published right now.",
+        "pool_note": "The official answers on the ledger may differ. Type /pool N for the evidence.",
+        "pool_bad": "There is no question with that number.",
+        "pool_fail": "I couldn't read the pool right now: {why}",
+        "passport_fail": "I couldn't read the passport right now.",
+        "passport": "Othman's public passport: {url}\nVersion: {ver}\nAnswers on file: {sub}, resolved: {res}\nStatus: {status}\nIt needs {need} resolved pool answers before it is formally rated.",
+        "mem_none": "Memory is still empty: no resolved answers to learn from.",
+        "mem_head": "Long-term memory: {n} resolved answers, {hits} hits ({rate}%), mean confidence {conf}%, Brier {brier}.",
+        "no_model": "I have no working language model right now, so I can only run commands and simple calculations.",
+        "source": "Source",
+    },
+}
+
+COMMANDS = [("pool", "Today's pool: what I'd answer (dry run)"), ("passport", "My public passport"),
+            ("memory", "What my memory learned"), ("reset", "Clear chat context"), ("help", "Help")]
+
+
+def pct(x: float) -> str:
+    return f"{round(100 * float(x))}"
+
+
+def _clip(s: str, n: int) -> str:
+    s = " ".join(str(s).split())
+    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+
+def verdict_text(lang: str, answer: str, confidence: float | None, threshold: float) -> str:
+    t = TEXT[lang]
+    if answer == "idk" or answer == "IDK" or confidence is None:
+        return f"🤷 {t['idk']} ({t['below'].format(t=pct(threshold))})"
+    return f"{'✅' if answer == 'yes' else '❌'} {t['answer']}: {t[answer]} ({t['conf']} {pct(confidence)}%)"
+
+
+def format_claim_reply(lang: str, statement: str, thought: dict, threshold: float) -> str:
+    t = TEXT[lang]
+    final = thought.get("final") or {}
+    first = thought.get("first") or {}
+    ans = final.get("answer", "idk")
+    lines = [f"{t['understood']}: {_clip(statement, 300)}", "", verdict_text(lang, ans, final.get("confidence"), threshold)]
+    if ans == "idk" and first.get("answer") in ("yes", "no"):
+        lines.append(f"{t['lean']} {t[first['answer']]} ({pct(first.get('confidence', 0.5))}%)")
+    why = first.get("rationale") or ""
+    fc = thought.get("forecast") or {}
+    if fc.get("error"):
+        why = fc["error"]
+    if why:
+        lines += ["", f"{t['evidence']}: {_clip(why, 400)}"]
+    src = thought.get("first_source")
+    if src:
+        lines.append(f"{t['source']}: {src}")
+    trace = [x for x in (final.get("trace") or [])][:6]
+    if trace:
+        lines += ["", f"{t['trace']}:"] + [f"• {_clip(x, 170)}" for x in trace]
+    return "\n".join(lines)
+
+
+def format_pool(lang: str, rec: dict, threshold: float, detail: int | None = None) -> str:
+    t = TEXT[lang]
+    rows = rec.get("answers") or []
+    if not rows:
+        return t["pool_none"]
+    if detail is not None:
+        if not (1 <= detail <= len(rows)):
+            return t["pool_bad"]
+        r = rows[detail - 1]
+        out = [f"{detail}) {_clip(r.get('question') or '', 500)}", "",
+               verdict_text(lang, (r.get("answer") or "idk").lower(), r.get("confidence"), threshold)]
+        if r.get("p_yes") is not None:
+            out.append(f"P(yes) = {r['p_yes']:.3f}")
+        if r.get("evidence"):
+            out += ["", f"{t['evidence']}: {_clip(r['evidence'], 600)}"]
+        if r.get("failures"):
+            out.append(_clip("; ".join(map(str, r["failures"])), 300))
+        if r.get("trace"):
+            out += ["", f"{t['trace']}:"] + [f"• {_clip(x, 170)}" for x in r["trace"][:6]]
+        hosts = sorted({(f.get("url") or "").split("/")[2] for f in (r.get("fetch_log") or []) if f.get("url")})
+        if hosts:
+            out += ["", "GET: " + ", ".join(hosts)]
+        return "\n".join(out)
+    out = [t["pool_head"].format(day=rec.get("day") or "?"), ""]
+    for i, r in enumerate(rows[:15], 1):
+        if r.get("skipped"):
+            out.append(f"{i}) {_clip(r.get('question') or '', 140)}\n   → {r['skipped']}")
+            continue
+        a = (r.get("answer") or "idk").lower()
+        v = t["idk"] if a == "idk" else f"{t[a]} {pct(r['confidence'])}%"
+        out.append(f"{i}) {_clip(r.get('question') or '', 140)}\n   → {v}")
+    out += ["", t["pool_note"]]
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------- intent routing
+
+@dataclass
+class Intent:
+    kind: str          # "claim" | "chat"
+    lang: str          # "ar" | "en"
+    statement: str = ""
+
+
+ROUTER_PROMPT = (
+    "You route chat messages for Othman, an assistant. Decide whether the user's message asks for a yes/no verdict "
+    "on a factual claim or a forecast (something that is either true or false), or is anything else (chit-chat, advice, "
+    "explanations, open questions, tasks, opinions). Reply with ONLY a JSON object: "
+    '{"kind": "claim" | "chat", "lang": "ar" | "en", "statement": "<text>"}. '
+    'For "claim", statement = the claim restated as ONE self-contained declarative English sentence that is either true '
+    "or false, keeping every number, name, unit and date (no hedging words, no question mark). "
+    'For "chat", statement = "". lang = "ar" if the user wrote Arabic (any dialect), otherwise "en".'
+)
+
+_EN_Q = re.compile(r"^\s*(is|are|was|were|does|do|did|will|can|could|has|have|had|would|should)\b.*\?\s*$", re.I | re.S)
+_EN_TF = re.compile(r"\b(true or false|yes or no|true\?|is it true)\b", re.I)
+_AR_Q = re.compile(r"^\s*هل\b|صح ولا|صحيح (أن|إن|انو|إنو)|صح أو خطأ")
+
+
+def heuristic_intent(text: str) -> Intent:
+    lang = detect_lang(text)
+    claim = bool(_EN_Q.match(text) or _EN_TF.search(text) or _AR_Q.search(text))
+    return Intent("claim" if claim else "chat", lang, text.strip() if claim else "")
+
+
+CHAT_SYSTEM = (
+    "You are Othman (عثمان), a calibrated personal assistant living in a private Telegram chat with its owner. "
+    "Reply in the language the user writes: Palestinian (Levantine) Arabic if they write Arabic, otherwise English. "
+    "Be concise (under 900 characters), friendly, plain text only (no Markdown tables or headings). "
+    "Be honest about uncertainty: if you do not know, or cannot check something (you cannot browse in this chat), say "
+    "«ما بعرف» / \"I don't know\" and say what would settle it. Never invent facts, numbers, prices or sources. "
+    "If the user wants a verdict on a true/false claim or a forecast, tell them to ask it directly as a yes/no question: "
+    "then you answer with a confidence. You cannot submit anything to any ledger or perform actions in the world "
+    "from this chat, and you must never claim you did."
+)
+
+
+class Assistant:
+    """Everything that needs the brain, the model, memory or the network, behind a few small methods."""
+
+    def __init__(self, cfg, model, memory, *, mcp_factory, fetcher_factory=PublicFetcher, now=None, clock=time.monotonic):
+        self.cfg, self.model, self.memory = cfg, model, memory
+        self.mcp_factory, self.fetcher_factory, self.now, self.clock = mcp_factory, fetcher_factory, now, clock
+        self._pool_cache: tuple[float, dict] | None = None
+
+    @property
+    def threshold(self) -> float:
+        return self.cfg.idk_threshold
+
+    def _brain(self):
+        c = self.cfg
+        return build_cognition(self.model, self.memory, critique=c.critique, risky_cap=c.risky_cap,
+                               idk_threshold=c.idk_threshold, min_n=c.min_n, recall_exact=False,
+                               fetcher_factory=self.fetcher_factory, now=self.now)
+
+    def classify(self, text: str) -> Intent:
+        fn = getattr(self.model, "complete_json", None)
+        if fn is None:
+            return heuristic_intent(text)
+        try:
+            d = json.loads(re.search(r"\{.*\}", fn(ROUTER_PROMPT, text[:MAX_INPUT_CHARS]), re.S).group(0))
+            kind = d.get("kind")
+            lang = d.get("lang") if d.get("lang") in ("ar", "en") else detect_lang(text)
+            st = str(d.get("statement") or "").strip()[:500]
+            if kind == "claim" and st:
+                return Intent("claim", lang, st)
+            if kind == "chat":
+                return Intent("chat", lang)
+        except Exception as e:   # recorded; the heuristic router takes over
+            log.warning("router failed (%s); using the heuristic", type(e).__name__)
+        return heuristic_intent(text)
+
+    def chat(self, history: list[dict], lang: str) -> str:
+        fn = getattr(self.model, "converse", None)
+        if fn is None:
+            return TEXT[lang]["no_model"]
+        return fn(CHAT_SYSTEM, history).strip()
+
+    def judge(self, statement: str) -> dict:
+        return self._brain().invoke({"statement": statement})
+
+    def pool(self, force: bool = False) -> dict:
+        if not force and self._pool_cache and self.clock() - self._pool_cache[0] < POOL_CACHE_SECONDS:
+            return self._pool_cache[1]
+        mcp = ReadOnlyMcp(self.mcp_factory())
+        try:
+            mcp.initialize()
+            rec = redact_mizan(answer_pool(mcp, self._brain(), submit=False))
+        finally:
+            mcp.close()
+        self._pool_cache = (self.clock(), rec)
+        return rec
+
+    def passport(self) -> dict:
+        mcp = ReadOnlyMcp(self.mcp_factory())
+        try:
+            mcp.initialize()
+            return mcp.call_tool("mizan_get_passport", {"agent_id": AGENT_NAME})
+        finally:
+            mcp.close()
+
+    def memory_stats(self) -> tuple[object, list]:
+        if self.memory is None:
+            return None, []
+        return self.memory.stats(None), self.memory.all_category_stats()
+
+
+def format_passport(lang: str, data: dict, min_for_rated_default: int = 50) -> str:
+    cur = data.get("current") or {}
+    ov = cur.get("overall") or {}
+    return TEXT[lang]["passport"].format(
+        url=PASSPORT_URL, ver=data.get("current_version") or cur.get("agent_version") or "?",
+        sub=ov.get("submitted", 0), res=ov.get("resolved", 0), status=cur.get("status") or ov.get("status") or "?",
+        need=ov.get("min_for_rated", min_for_rated_default))
+
+
+def format_memory(lang: str, overall, cats: list) -> str:
+    t = TEXT[lang]
+    if overall is None or not overall.n:
+        return t["mem_none"]
+    out = [t["mem_head"].format(n=overall.n, hits=overall.hits, rate=pct(overall.hit_rate),
+                                conf=pct(overall.mean_confidence), brier=f"{overall.mean_brier:.3f}")]
+    for c in cats[:8]:
+        out.append(f"• {c.category}: {c.hits}/{c.n} ({pct(c.hit_rate)}%)")
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------- the bot
+
+class TelegramBot:
+    def __init__(self, api, owners: OwnerStore, assistant: Assistant, offsets: OffsetStore, *,
+                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep):
+        self.api, self.owners, self.assistant, self.offsets = api, owners, assistant, offsets
+        self.clock, self.sleep = clock, sleep
+        self.rate = RateLimiter(clock=clock)
+        self.history: dict[int, deque] = {}
+        self.lang_pref: dict[int, str] = {}
+        self._refused_at: dict[int, float] = {}
+        self._slow_at = -1e9
+
+    # ---- one update
+    def handle_update(self, u: dict) -> None:
+        msg = u.get("message")
+        if not msg:
+            return
+        chat, user = msg.get("chat") or {}, msg.get("from") or {}
+        if chat.get("type") != "private" or user.get("is_bot") or "id" not in user:
+            return                                      # groups, channels, bots: no reply at all
+        text = (msg.get("text") or "").strip()
+        cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else None
+        owner = self.owners.load()
+        cid = chat["id"]
+
+        if owner is None:                               # nobody paired yet: only /start does anything
+            if cmd == "/start":
+                self.owners.pair(user)
+                log.info("owner paired (id stored in the local owner file)")
+                lang = self.lang_pref[cid] = "ar"
+                self.api.send_message(cid, TEXT[lang]["paired"] + TEXT[lang]["help"])
+            return
+        if user["id"] != owner["user_id"]:
+            self._refuse(cid, user["id"])
+            return
+        if not self.rate.allow():
+            if self.clock() - self._slow_at > RATE_WINDOW:
+                self._slow_at = self.clock()
+                self.api.send_message(cid, TEXT[self.lang_pref.get(cid, "ar")]["slow"])
+            return
+        try:
+            self._owner_message(cid, text, cmd, msg)
+        except Exception as e:
+            log.error("handler error: %s", type(e).__name__, exc_info=True)
+            try:
+                self.api.send_message(cid, TEXT[self.lang_pref.get(cid, "ar")]["error"])
+            except TelegramError:
+                pass
+
+    def _refuse(self, cid: int, uid: int) -> None:
+        now = self.clock()
+        if now - self._refused_at.get(uid, -1e9) < REFUSAL_EVERY:
+            return
+        self._refused_at[uid] = now
+        log.info("refused a message from a non-owner")
+        self.api.send_message(cid, TEXT["ar"]["refuse"])
+
+    def _owner_message(self, cid: int, text: str, cmd: str | None, msg: dict) -> None:
+        lang = self.lang_pref.get(cid, "ar")
+        if not text:
+            self.api.send_message(cid, TEXT[lang]["non_text"])
+            return
+        if cmd:
+            self._command(cid, cmd, text.split()[1:], lang)
+            return
+        cut = len(text) > MAX_INPUT_CHARS
+        text = text[:MAX_INPUT_CHARS]
+        self.api.send_typing(cid)
+        intent = self.assistant.classify(text)
+        lang = self.lang_pref[cid] = intent.lang
+        prefix = TEXT[lang]["too_long"].format(n=MAX_INPUT_CHARS) if cut else ""
+        hist = self.history.setdefault(cid, deque(maxlen=HISTORY_MESSAGES))
+        hist.append({"role": "user", "content": text})
+        if intent.kind == "claim":
+            thought = self.assistant.judge(intent.statement)
+            reply = format_claim_reply(lang, intent.statement, thought, self.assistant.threshold)
+            hist.append({"role": "assistant", "content": _clip(reply, 600)})
+        else:
+            reply = self.assistant.chat(list(hist), lang)
+            hist.append({"role": "assistant", "content": _clip(reply, 800)})
+        self.api.send_message(cid, prefix + reply)
+
+    def _command(self, cid: int, cmd: str, args: list[str], lang: str) -> None:
+        t = TEXT[lang]
+        if cmd == "/start":
+            self.api.send_message(cid, t["welcome"])
+        elif cmd == "/help":
+            self.api.send_message(cid, t["help"])
+        elif cmd == "/reset":
+            self.history.pop(cid, None)
+            self.api.send_message(cid, t["reset"])
+        elif cmd == "/pool":
+            self.api.send_typing(cid)
+            detail = int(args[0]) if args and args[0].isdigit() else None
+            try:
+                rec = self.assistant.pool()
+            except Exception as e:
+                log.warning("pool failed: %s", type(e).__name__)
+                self.api.send_message(cid, t["pool_fail"].format(why=type(e).__name__))
+                return
+            self.api.send_message(cid, format_pool(lang, rec, self.assistant.threshold, detail))
+        elif cmd == "/passport":
+            try:
+                text = format_passport(lang, self.assistant.passport())
+            except Exception as e:
+                log.warning("passport failed: %s", type(e).__name__)
+                text = t["passport_fail"] + f"\n{PASSPORT_URL}"
+            self.api.send_message(cid, text)
+        elif cmd == "/memory":
+            self.api.send_message(cid, format_memory(lang, *self.assistant.memory_stats()))
+        else:
+            self.api.send_message(cid, t["help"])
+
+    # ---- the loop
+    def drain(self) -> int | None:
+        """Skip everything waiting at Telegram (used before pairing so an old /start cannot pair anyone)."""
+        ups = self.api.get_updates(-1, timeout=0)
+        if ups:
+            off = ups[-1]["update_id"] + 1
+            self.offsets.save(off)
+            return off
+        return self.offsets.load()
+
+    def run(self, stop: Callable[[], bool] = lambda: False) -> None:
+        me = self.api.get_me()
+        log.info("connected as @%s (%s)", me.get("username"), DISPLAY_NAME)
+        try:
+            self.api.set_commands(COMMANDS)
+        except TelegramError as e:
+            log.warning("setMyCommands failed: %s", e)
+        offset = self.drain() if self.owners.load() is None else self.offsets.load()
+        log.info("polling (owner paired: %s)", bool(self.owners.load()))
+        backoff = 1.0
+        while not stop():
+            try:
+                updates = self.api.get_updates(offset)
+                backoff = 1.0
+            except TelegramError as e:
+                wait = e.retry_after or (5.0 if e.status == 409 else backoff)
+                log.warning("getUpdates failed: %s (retry in %.0fs)", e, wait)
+                self.sleep(wait)
+                backoff = min(backoff * 2, 60.0)
+                continue
+            for u in updates:
+                offset = u["update_id"] + 1
+                try:
+                    self.handle_update(u)
+                except TelegramError as e:
+                    log.warning("update %s: %s", u.get("update_id"), e)
+                self.offsets.save(offset)
+
+
+# ---------------------------------------------------------------- process entry point
+
+def run_bot(cfg, *, env: dict | None = None, state_dir: Path | None = None, owner_file: Path | None = None) -> int:
+    """`calibrated-assistant telegram`: run the bot until SIGTERM/SIGINT. One instance at a time (file lock)."""
+    import fcntl
+    import signal
+
+    from .mcp_client import McpClient
+    from .memory import Memory
+    from .models import build_model
+
+    env = os.environ if env is None else env
+    token = extract_token(env.get(TOKEN_ENV))
+    state = Path(state_dir or STATE_DIR)
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock = open(state / "telegram_bot.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise RuntimeError("another telegram bot process is already running") from None
+    install_log_redaction()
+    model = build_model(cfg.model, max_tokens=cfg.model_max_tokens, retries=cfg.model_retries, backoff=cfg.backoff)
+    memory = Memory(cfg.memory_path) if cfg.use_memory else None
+    assistant = Assistant(cfg, model, memory, mcp_factory=lambda: McpClient(
+        cfg.mcp_url, timeout=cfg.mcp_timeout, retries=cfg.mcp_retries, backoff=cfg.backoff))
+    api = TelegramApi(token)
+    bot = TelegramBot(api, OwnerStore(owner_file or OWNER_FILE), assistant, OffsetStore(state / "telegram_offset.json"))
+
+    def _term(signum, frame):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, _term)
+    log.info("starting Othman on Telegram: model=%s, read-only, one owner", model.name)
+    try:
+        bot.run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        api.close()
+        if memory:
+            memory.close()
+        log.info("stopped")
+    return 0

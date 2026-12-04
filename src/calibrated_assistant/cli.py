@@ -7,6 +7,7 @@
   calibrated-assistant ingest RUN_DIR             reflect: write a saved, scored run into long-term memory
   calibrated-assistant report RUN_DIR             render a markdown report from a saved run
   calibrated-assistant ui                         local web UI on 127.0.0.1 (no ledger buttons)
+  calibrated-assistant telegram                   Telegram chat bot (read-only; token from OTHMAN_TELEGRAM_BOT_TOKEN; scripts/telegram_bot.sh)
 """
 from __future__ import annotations
 
@@ -158,6 +159,14 @@ def cmd_ui(cfg, a) -> int:
     return 0
 
 
+def cmd_telegram(cfg, a) -> int:
+    from .telegram_bot import TokenError, run_bot
+    try:
+        return run_bot(cfg)
+    except TokenError as e:
+        raise RuntimeError(str(e)) from None
+
+
 def cmd_report(cfg, a) -> int:
     print(practice_report(json.loads((Path(a.run_dir) / "run.json").read_text())))
     return 0
@@ -189,6 +198,7 @@ def main(argv: list[str] | None = None) -> int:
     ui.add_argument("--host", default="127.0.0.1")
     ui.add_argument("--port", type=int, default=8765)
     ui.set_defaults(fn=cmd_ui)
+    sub.add_parser("telegram", help="Othman as a Telegram bot (long polling, read-only, one paired owner)").set_defaults(fn=cmd_telegram)
     a = p.parse_args(argv)
     _setup_logging(a.verbose)
     try:

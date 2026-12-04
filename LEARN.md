@@ -184,3 +184,9 @@ metacognition like any other answer - so the cap, the memory shrink and the IDK 
 **Try it:** `.venv/bin/python scripts/register_and_check.py dry-run-pool` and open `runs/<latest>-pool-dryrun-llm/REPORT.md` to see every URL that was fetched.
 **Exercise:** change `idk_threshold` in `config.toml` (or `CALIBRATED_ASSISTANT_IDK_THRESHOLD=0.7`) and watch which answers turn into IDK.
 
+## Module 7 - a chat front-end (`telegram_bot.py`)
+
+The brain does not care where a question comes from. The Telegram bot is a thin shell around it: *route* the message
+(claim or chat?), *authorise* the sender (one paired user), call the brain or the model, *format* the reply. Notice what is
+**not** there: any way to write to the ledger. The MCP client is wrapped so those tools do not exist, which is stronger than
+"we promise not to call them". Exercise: add a `/ask` command that forces the claim path, and write the test first.

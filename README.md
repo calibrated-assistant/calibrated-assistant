@@ -102,6 +102,36 @@ Without eyes the assistant could only answer "I don't know". Othman now has a sm
 Honest limits: these estimators are simple and untested against resolved outcomes; the first pool answers will show how calibrated they are.
 Pool submission itself is unchanged and still needs the guarded script and the owner's written approval.
 
+## Telegram chat (read-only, one owner)
+
+`calibrated-assistant telegram` runs Othman as a Telegram bot with **long polling** (`getUpdates`): the process asks
+Telegram for new messages and replies. No webhook, no hosting, no open port.
+
+- Free-form messages get a normal reply in the user's language (Palestinian Arabic or English).
+- Yes/no or forecast claims go through the same cognition graph as everything else (planner, critique, risk cap, memory
+  shrink, IDK threshold): the reply shows the answer, the confidence, a short evidence line and the confidence trace,
+  or "ما بعرف" / "I don't know" when the final confidence is below the threshold.
+- Commands: `/start`, `/help`, `/pool` (today's pool and what Othman *would* answer; `/pool 3` for the evidence of
+  question 3), `/passport`, `/memory`, `/reset`. Live public-data forecasting applies to `/pool` questions only.
+
+Safety, all enforced in code (`src/calibrated_assistant/telegram_bot.py`, tests in `tests/test_telegram.py`):
+
+- **Read-only.** The MCP client the bot uses is wrapped so only `mizan_pool`, `mizan_get_passport` and `mizan_status`
+  exist. It cannot submit to the ledger, run the practice test or issue a key. It never reads the Mizan key.
+- **One owner.** The first *private-chat* `/start` received after the bot starts pairs that Telegram user id; it is stored in
+  `~/.config/calibrated-assistant/telegram_owner.json` (mode 0600, outside git). Updates that were waiting before start-up are
+  skipped when nobody is paired yet. Everyone else gets one polite refusal per minute and nothing else; groups are ignored.
+  To re-pair: stop the bot, delete that file, start it, send `/start` from the new account.
+- **Token hygiene.** The token comes only from `OTHMAN_TELEGRAM_BOT_TOKEN` (a whole pasted BotFather message is fine; exactly one
+  token must be in it). It is never logged: API errors are re-raised without URLs and a log filter masks token-shaped strings.
+  Message *contents* are not logged either.
+- **Sane limits.** At most 12 messages a minute, input cut at 1500 characters, replies split under Telegram's limit, short
+  per-chat context (6 turns) kept in memory only.
+
+Run it in the background with `scripts/telegram_bot.sh start|stop|status|restart` (needs `OTHMAN_TELEGRAM_BOT_TOKEN` and
+`GROQ_API_KEY` in the environment; pid, log and update offset live in `~/.local/state/calibrated-assistant/`). If the machine
+is replaced, the process is gone: set those two variables again and run `start`.
+
 ## Safety design
 * Only read-only tools and the practice test (`mizan_try`) are callable. `mizan_check` (live public ledger) and `mizan_issue_key` are blocked by an allowlist in code.
   The guarded path for using the ledger later is `scripts/register_and_check.py` + [`docs/REGISTRATION_PLAN.md`](docs/REGISTRATION_PLAN.md); it does nothing without explicit owner approval.
