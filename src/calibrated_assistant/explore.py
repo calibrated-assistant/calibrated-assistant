@@ -16,6 +16,9 @@ from .books import Hit, Library
 from .webtool import FetchError, PublicFetcher, check_url
 
 THRESHOLD_DEFAULT, CAP_DEFAULT = 0.55, 0.95
+# A claim backed only by the model's own reasoning (no local source, no fetched page) can never be
+# as confident as a sourced one. The conclusion is capped by its weakest supporting basis.
+REASONING_CAP = 0.70
 MAX_TOPIC_CHARS = 4000
 MAX_EXCERPT_CHARS = 5000
 MAX_FETCH_CHARS = 1800
@@ -213,7 +216,8 @@ ANALYZE_PROMPT = (
     "Use the provided excerpts and public fetches when they apply. You may also reason carefully, "
     "but you must NEVER invent a source, book title, page, or URL that is not in the excerpts. "
     "If a point is only your reasoning, set source_kind to \"reasoning\" and leave source_id empty. "
-    "confidence is the probability the point is correct (0.5 to 1.0). Be conservative. "
+    "confidence is the probability the point is correct (0.5 to 1.0). Be conservative: a reasoning-only point "
+    "is capped at 0.70, and the conclusion cannot be more confident than its weakest supporting point. "
     "Reply with ONLY a JSON object: "
     '{"points":[{"text":"<one point>","confidence":0.0,"source_kind":"local|public|reasoning",'
     '"source_id":"<id or empty>","locator":"<page/section or empty>"}],'
@@ -232,6 +236,55 @@ INSPIRE_PROMPT = (
     '{"ideas":[{"text":"<the idea>","novelty":"familiar|fresh|bold","feasibility":"easy|medium|hard",'
     '"source_id":"<id or empty>","locator":"<or empty>"}]}.'
 )
+
+
+LANG_RULE = {
+    "ar": ("LANGUAGE: the user wrote in Arabic. Write EVERY text value in the JSON (points, conclusion, "
+           "open_questions, what_would_change, ideas) in Arabic, in clear simple Arabic that a Palestinian reader "
+           "understands. Do not answer in English. Keep JSON keys, enum values, ids, numbers and URLs as they are. "),
+    "en": "LANGUAGE: write every text value in English. ",
+}
+
+TRANSLATE_PROMPT = (
+    "Translate ONLY the human-readable string values of this JSON object into {language}. "
+    "Keep every key, number, enum value (local/public/reasoning, familiar/fresh/bold, easy/medium/hard), "
+    "source_id, locator and URL exactly unchanged. Keep the same number of items in the same order. "
+    "Reply with ONLY the JSON object."
+)
+
+
+def _arabic_share(texts: list[str]) -> float:
+    ar = la = 0
+    for t in texts:
+        for c in str(t or ""):
+            if "\u0600" <= c <= "\u06ff":
+                ar += 1
+            elif c.isascii() and c.isalpha():
+                la += 1
+    return ar / (ar + la) if (ar + la) else 1.0
+
+
+def _wrong_language(texts: list[str], lang: str) -> bool:
+    texts = [t for t in texts if str(t or "").strip()]
+    if not texts:
+        return False
+    share = _arabic_share(texts)
+    return share < 0.5 if lang == "ar" else share > 0.5
+
+
+def _ensure_lang(model, obj: dict, texts_of, lang: str, merge) -> dict:
+    """If the model ignored the language rule, ask it once to translate the text fields (numbers kept from the original)."""
+    if not _wrong_language(texts_of(obj), lang):
+        return obj
+    language = "Arabic (clear, simple, understandable to a Palestinian reader)" if lang == "ar" else "English"
+    try:
+        fixed = _complete(model, TRANSLATE_PROMPT.format(language=language),
+                          json.dumps(obj, ensure_ascii=False), max_tokens=1600, temperature=0)
+    except Exception:
+        return obj
+    if _wrong_language(texts_of(fixed), lang):
+        return obj
+    return merge(obj, fixed)
 
 
 def _complete(model, system: str, user: str, *, max_tokens: int, temperature: float = 0) -> dict:
@@ -282,6 +335,54 @@ def _source_of(kind: str, sid: str, locator: str, labels: dict[str, str], allowe
     return "reasoning", "", locator if False else ""
 
 
+def basis_cap(kind: str, cap: float = CAP_DEFAULT) -> float:
+    """Highest confidence a claim with this kind of basis may carry."""
+    return min(cap, REASONING_CAP) if kind == "reasoning" else cap
+
+
+def _analysis_texts(obj: dict) -> list[str]:
+    out = [p.get("text", "") for p in (obj.get("points") or []) if isinstance(p, dict)]
+    out += [obj.get("conclusion", "")] + [str(q) for q in (obj.get("open_questions") or [])]
+    out.append(obj.get("what_would_change", ""))
+    return [str(t or "") for t in out]
+
+
+def _merge_analysis(orig: dict, fixed: dict) -> dict:
+    """Take translated wording, keep the original confidences, sources and structure."""
+    out = dict(orig)
+    op, fp = orig.get("points") or [], fixed.get("points") or []
+    pts = []
+    for i, p in enumerate(op):
+        p = dict(p) if isinstance(p, dict) else p
+        if isinstance(p, dict) and i < len(fp) and isinstance(fp[i], dict) and str(fp[i].get("text") or "").strip():
+            p["text"] = fp[i]["text"]
+        pts.append(p)
+    out["points"] = pts
+    for k in ("conclusion", "what_would_change"):
+        if str(fixed.get(k) or "").strip():
+            out[k] = fixed[k]
+    if isinstance(fixed.get("open_questions"), list) and fixed["open_questions"]:
+        out["open_questions"] = fixed["open_questions"]
+    return out
+
+
+def _idea_texts(obj: dict) -> list[str]:
+    return [str(i.get("text") or "") for i in (obj.get("ideas") or []) if isinstance(i, dict)]
+
+
+def _merge_ideas(orig: dict, fixed: dict) -> dict:
+    out = dict(orig)
+    oi, fi = orig.get("ideas") or [], fixed.get("ideas") or []
+    ideas = []
+    for i, idea in enumerate(oi):
+        idea = dict(idea) if isinstance(idea, dict) else idea
+        if isinstance(idea, dict) and i < len(fi) and isinstance(fi[i], dict) and str(fi[i].get("text") or "").strip():
+            idea["text"] = fi[i]["text"]
+        ideas.append(idea)
+    out["ideas"] = ideas
+    return out
+
+
 def analyze(model, topic: str, *, library: Library | None = None, notes=None,
             fetcher_factory=None, threshold: float = THRESHOLD_DEFAULT, cap: float = CAP_DEFAULT,
             lang: str | None = None) -> Analysis:
@@ -294,9 +395,10 @@ def analyze(model, topic: str, *, library: Library | None = None, notes=None,
         msg = "ما عندي نموذج لغوي شغّال، فما بقدر أحلّل هلأ." if lang == "ar" else "I have no language model, so I cannot analyse this right now."
         return Analysis(topic, lang, [], msg, 0.5, True, [], "", fetches=fetches, stub=True)
     excerpts = _blocks(hits, labels)
-    user = f"Topic:\n{topic}\n\nExcerpts:\n{excerpts or '(none)'}"
+    user = f"Topic:\n{topic}\n\nExcerpts:\n{excerpts or '(none)'}\n\n{LANG_RULE[lang]}"
     try:
-        obj = _complete(model, ANALYZE_PROMPT, user, max_tokens=1200, temperature=0)
+        obj = _complete(model, LANG_RULE[lang] + ANALYZE_PROMPT, user, max_tokens=1200, temperature=0)
+        obj = _ensure_lang(model, obj, _analysis_texts, lang, _merge_analysis)
     except Exception:
         msg = "ما قدرت أكمّل التحليل هلأ. جرّب كمان شوي." if lang == "ar" else "I could not finish the analysis right now. Please try again shortly."
         return Analysis(topic, lang, [], msg, 0.5, True, [], "", fetches=fetches, stub=False)
@@ -308,12 +410,15 @@ def analyze(model, topic: str, *, library: Library | None = None, notes=None,
         text = _clip(raw.get("text") or "", 400)
         if not text:
             continue
-        conf, uncertain = clamp_conf(raw.get("confidence"), threshold=threshold, cap=cap)
         kind, display, loc = _source_of(raw.get("source_kind"), raw.get("source_id") or raw.get("source"),
                                         raw.get("locator") or "", labels, allowed, hits)
+        conf, uncertain = clamp_conf(raw.get("confidence"), threshold=threshold, cap=basis_cap(kind, cap))
         source = display if kind != "reasoning" else ("استدلال فقط" if lang == "ar" else "reasoning only")
         points.append(Point(text, conf, uncertain, kind, source, loc))
-    cconf, cunc = clamp_conf(obj.get("conclusion_confidence"), threshold=threshold, cap=cap)
+    # the conclusion rests on the points: it cannot beat the cap of the weakest basis among them
+    # (no points at all = nothing but reasoning)
+    ccap = min([basis_cap(p.source_kind, cap) for p in points] or [basis_cap("reasoning", cap)])
+    cconf, cunc = clamp_conf(obj.get("conclusion_confidence"), threshold=threshold, cap=ccap)
     conclusion = _clip(obj.get("conclusion") or "", 500)
     if not conclusion and not points:
         conclusion = "ما قدرت أستخرج نقاط كافية." if lang == "ar" else "I could not extract enough points."
@@ -337,9 +442,12 @@ def inspire(model, topic: str, *, n: int = DEFAULT_IDEAS, library: Library | Non
     if getattr(model, "complete_json", None) is None and getattr(model, "is_stub", False):
         return Inspiration(topic, lang, [], stub=True)
     excerpts = _blocks(hits, labels)
-    user = f"Topic:\n{topic}\nNumber of ideas wanted: {n}\n\nExcerpts (optional sparks):\n{excerpts or '(none)'}"
+    user = (f"Topic:\n{topic}\nNumber of ideas wanted: {n}\n\nExcerpts (optional sparks):\n{excerpts or '(none)'}"
+            f"\n\n{LANG_RULE[lang]}")
     try:
-        obj = _complete(model, INSPIRE_PROMPT + f" Give exactly {n} ideas.", user, max_tokens=1200, temperature=0.7)
+        obj = _complete(model, LANG_RULE[lang] + INSPIRE_PROMPT + f" Give exactly {n} ideas.", user,
+                        max_tokens=1200, temperature=0.7)
+        obj = _ensure_lang(model, obj, _idea_texts, lang, _merge_ideas)
     except Exception:
         return Inspiration(topic, lang, [])
     allowed = {h.book_id for h in hits}
@@ -414,6 +522,13 @@ def format_analysis(result: Analysis) -> str:
         lines.append("")
         label = "شو ممكن يغيّر الخلاصة:" if lang == "ar" else "What evidence would change this:"
         lines.append(f"{label} {result.what_would_change}")
+    if any(p.source_kind == "reasoning" for p in result.points):
+        lines.append("")
+        cap = _pct(REASONING_CAP)
+        lines.append(f"ملاحظة: النقاط اللي مصدرها «استدلال فقط» سقف ثقتها {cap}%، والخلاصة ما بتتعدّى أضعف أساس إلها. "
+                     "ضيف مصدر (كتاب أو رابط) لترتفع الثقة." if lang == "ar" else
+                     f"Note: reasoning-only points are capped at {cap}%, and the conclusion cannot exceed its weakest basis. "
+                     "Add a source (a book or a link) to raise confidence.")
     return "\n".join(lines).strip()
 
 

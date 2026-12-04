@@ -9,7 +9,7 @@ Othman is an MCP **server**; Claude is the client and keeps its own brain.
 | `othman_passport` | his public Mizan passport, summarised |
 | `othman_memory` | remembered facts (`othman_remember`) plus calibration stats from resolved yes/no answers |
 | `othman_about` | version, model, thresholds, sources folder, whether writes are enabled, public hosts, what he cannot do |
-| `othman_analyze` | break a topic or text into points; each has a capped confidence (below 0.55 is uncertain) and a real source, or reasoning only |
+| `othman_analyze` | break a topic or text into points; each has a capped confidence (below 0.55 is uncertain; reasoning-only points max 0.70, the conclusion max its weakest basis; global cap 0.95) and a real source, or reasoning only. Replies in the topic's language |
 | `othman_inspire` | labelled IDEAS (not facts) about a topic, with novelty/feasibility tags; never saved as memory |
 | `othman_add_source` | teach him a field: ingest inline text (with a title) or a PDF/TXT/MD/EPUB from the allowed sources folder |
 | `othman_list_sources` | list the local sources |

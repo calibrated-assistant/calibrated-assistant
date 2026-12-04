@@ -128,7 +128,9 @@ TOOLS = [
      "description": (
          "Break a topic, text or problem into key points. Each point has a calibrated confidence (capped at 0.95; "
          "below 0.55 is marked uncertain) and a source: a local source with a page/section, an allowlisted public URL "
-         "that was fetched, or 'reasoning only'. Citations are never invented. Also returns a short overall conclusion "
+         "that was fetched, or 'reasoning only'. Reasoning-only points are capped at 0.70, and the conclusion never "
+         "exceeds the cap of its weakest supporting basis. Citations are never invented. The answer is written in the "
+         "language of the topic (Arabic in, Arabic out). Also returns a short overall conclusion "
          "with confidence, open questions, and what evidence would change it. Use this for analysis, not for a yes/no "
          "verdict (that is othman_ask) and not for brainstorming (that is othman_inspire)."),
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
@@ -140,7 +142,7 @@ TOOLS = [
          "Generate fresh ideas or suggestions about a topic. The output is clearly labelled as IDEAS, not facts, and is "
          "never saved to Othman's memory. Each idea has a rough novelty (familiar/fresh/bold) and feasibility "
          "(easy/medium/hard) tag, not a truth-confidence. If a local source sparked an idea, it is cited. "
-         "Default 5 ideas, max 10. Do not treat this as a calibrated answer; use othman_ask or othman_analyze for that."),
+         "Written in the language of the topic. Default 5 ideas, max 10. Do not treat this as a calibrated answer; use othman_ask or othman_analyze for that."),
      "inputSchema": {"type": "object", "additionalProperties": False, "required": ["topic"], "properties": {
          "topic": {"type": "string", "minLength": 3, "maxLength": 4000, "description": "The topic to brainstorm about."},
          "n": {"type": "integer", "minimum": 1, "maximum": 10, "description": "How many ideas (default 5, max 10)."}}},
