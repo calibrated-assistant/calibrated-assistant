@@ -1,0 +1,8 @@
+.venv
+.git
+runs
+memory
+build
+tests
+__pycache__
+*.sqlite3

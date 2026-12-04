@@ -11,6 +11,7 @@ dev = ["pytest>=8"]
 
 [project.scripts]
 calibrated-assistant = "calibrated_assistant.cli:main"
+calibrated-assistant-mcp = "calibrated_assistant.mcp_server:main"
 
 [build-system]
 requires = ["setuptools>=68"]

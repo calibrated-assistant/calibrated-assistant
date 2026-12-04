@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "othman": {
+      "command": "<ABSOLUTE_PATH_TO_UVX>",
+      "args": [
+        "--from",
+        "https://github.com/calibrated-assistant/calibrated-assistant/archive/refs/heads/main.zip",
+        "calibrated-assistant-mcp"
+      ],
+      "env": {
+        "GROQ_API_KEY": "<YOUR_OWN_GROQ_API_KEY_OR_REMOVE_THIS_LINE>"
+      }
+    }
+  }
+}

@@ -132,6 +132,16 @@ Run it in the background with `scripts/telegram_bot.sh start|stop|status|restart
 `GROQ_API_KEY` in the environment; pid, log and update offset live in `~/.local/state/calibrated-assistant/`). If the machine
 is replaced, the process is gone: set those two variables again and run `start`.
 
+## Use Othman from Claude (MCP server)
+
+`calibrated-assistant-mcp` makes Othman an MCP **server** so Claude (Desktop, claude.ai, mobile) can use him as a tool while
+keeping its own brain. Five read-only tools: `othman_ask`, `othman_pool_preview`, `othman_passport`, `othman_memory`,
+`othman_about`. No tool writes anywhere: no ledger submission, no practice test, no keys (the Mizan client is wrapped so only
+`mizan_pool`, `mizan_get_passport` and `mizan_status` exist). Two transports share one dispatcher: stdio for Claude Desktop, and
+Streamable HTTP (`--http`, token in the URL path or a Bearer header, rate limits, loopback by default) for a claude.ai custom
+connector. Setup steps and the hardening list are in [`docs/CLAUDE.md`](docs/CLAUDE.md); a config template is in
+`docs/claude_desktop_config.example.json`. This repo never deploys anything.
+
 ## Safety design
 * Only read-only tools and the practice test (`mizan_try`) are callable. `mizan_check` (live public ledger) and `mizan_issue_key` are blocked by an allowlist in code.
   The guarded path for using the ledger later is `scripts/register_and_check.py` + [`docs/REGISTRATION_PLAN.md`](docs/REGISTRATION_PLAN.md); it does nothing without explicit owner approval.

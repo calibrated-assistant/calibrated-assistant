@@ -190,3 +190,10 @@ The brain does not care where a question comes from. The Telegram bot is a thin 
 (claim or chat?), *authorise* the sender (one paired user), call the brain or the model, *format* the reply. Notice what is
 **not** there: any way to write to the ledger. The MCP client is wrapped so those tools do not exist, which is stronger than
 "we promise not to call them". Exercise: add a `/ask` command that forces the claim path, and write the test first.
+
+## Module 8 - Othman as a tool for other AIs (`mcp_server.py`)
+
+Everything so far had Othman as an MCP *client* (talking to Mizan). Flip it: as an MCP *server* he can be one tool inside
+Claude. The protocol is the same JSON-RPC, so one small `McpDispatcher` serves two transports: newline-delimited stdio (Claude
+Desktop launches the process) and Streamable HTTP (a URL). Notice the design rule again: the write tools simply do not exist
+on this server, and the secret is the URL, so there is no access log. Exercise: add a `resource` that exposes the IDK threshold.
