@@ -49,7 +49,7 @@ from .pool import answer_pool, redact as redact_mizan
 from .explore import analyze as run_analysis, format_analysis, format_inspiration, inspire as run_inspiration, parse_inspire_args
 from .webtool import PublicFetcher
 from .books import (
-    DEFAULT_ROOT as BOOKS_ROOT, TELEGRAM_MAX_BYTES, BookError, Library,
+    DEFAULT_ROOT as BOOKS_ROOT, TELEGRAM_MAX_BYTES, BookError, Hit, Library,
     format_book_answer, grounded_answer,
 )
 from .books import _safe_name as _safe_download_name
@@ -631,10 +631,12 @@ def format_memory(lang: str, overall, cats: list) -> str:
 
 class TelegramBot:
     def __init__(self, api, owners: OwnerStore, assistant: Assistant, offsets: OffsetStore, *,
-                 library: Library | None = None,
+                 library: Library | None = None, notes=None, sync=None,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep):
         self.api, self.owners, self.assistant, self.offsets = api, owners, assistant, offsets
         self.library = library
+        self.notes = notes   # facts taught from Claude (othman_remember), shared through sync
+        self.sync = sync     # optional shared store (OTHMAN_SYNC); None = local only
         self.clock, self.sleep = clock, sleep
         self.rate = RateLimiter(clock=clock)
         self.history: dict[int, deque] = {}
@@ -786,15 +788,22 @@ class TelegramBot:
 
     def _format_books(self, lang: str) -> str:
         t = TEXT[lang]
+        self._sync_pull()
         if self.library is None:
             return t["book_none"]
         books = self.library.list()
+        n_facts = self.notes.count() if self.notes is not None else 0
         if not books:
+            if n_facts:
+                return (f"ما في كتب، بس عندي {n_facts} معلومة محفوظة من كلود." if lang == "ar"
+                        else f"No books, but I have {n_facts} remembered facts from Claude.")
             return t["book_none"]
         unit = "مقطع" if lang == "ar" else "passages"
         lines = [t["book_list"].format(n=len(books)), ""]
         for b in books:
             lines.append(f"• {b.title} (`{b.id}`) — {b.kind}, {b.chunks} {unit}")
+        if n_facts:
+            lines.append(f"• معلومات محفوظة من كلود: {n_facts}" if lang == "ar" else f"• Remembered facts from Claude: {n_facts}")
         hint = "اسألني سؤال عادي، أو /book السؤال." if lang == "ar" else "Ask a question, or /book QUESTION."
         return "\n".join(lines) + "\n\n" + hint
 
@@ -808,35 +817,65 @@ class TelegramBot:
             key = self.BOOK_ERR.get(str(e), "book_need_id")
             msg = t[key]
             return msg.format(id=book_id, why=str(e), title="") if "{" in msg else msg
+        self._sync_call("source_del", meta.id)
         return t["book_deleted"].format(title=meta.title, id=meta.id)
 
+    # sync (optional; imported lazily because notes/sync import this module)
+    def _sync_pull(self) -> None:
+        if self.sync is not None:
+            from .sync import safe_pull
+            safe_pull(self.sync)
+
+    def _sync_call(self, method: str, *args) -> None:
+        if self.sync is not None:
+            from .sync import safe_call
+            safe_call(self.sync, method, *args)
+
+    def _note_hits(self, question: str, *, min_overlap: int) -> list:
+        if self.notes is None or not self.notes.count():
+            return []
+        return [Hit(book_id=f"note:{n.id}", title=n.topic or ("معلومة محفوظة" if re.search(r"[\u0600-\u06ff]", n.fact) else "remembered fact"),
+                    locator="note", text=n.fact, score=1.0, ordinal=i)
+                for i, n in enumerate(self.notes.search(question, min_overlap=min_overlap))]
+
     def _try_book_answer(self, question: str, lang: str) -> str | None:
-        if self.library is None or not self.library.list():
+        self._sync_pull()
+        hits = []
+        if self.library is not None and self.library.list():
+            hits = self.library.search(question)
+        strong = bool(hits and hits[0].score >= 2.0)
+        facts = self._note_hits(question, min_overlap=2)   # stricter than /book: normal chat must not be hijacked
+        if not strong and not facts:
             return None
-        hits = self.library.search(question)
-        if not hits or hits[0].score < 2.0:
-            return None
-        return self._answer_from_hits(question, hits, lang)
+        return self._answer_from_hits(question, (list(hits) if strong else []) + facts, lang)
 
     def _ask_book(self, question: str, lang: str) -> str:
         t = TEXT[lang]
-        if self.library is None or not self.library.list():
+        self._sync_pull()
+        facts = self._note_hits(question, min_overlap=1)
+        if (self.library is None or not self.library.list()) and not facts:
             return t["book_none"]
-        return self._answer_from_hits(question, self.library.search(question), lang)
+        hits = self.library.search(question) if self.library is not None else []
+        return self._answer_from_hits(question, list(hits) + facts, lang)
 
     def _analyze(self, topic: str, lang: str) -> str:
-        result = run_analysis(self.assistant.model, topic, library=self.library,
+        self._sync_pull()
+        result = run_analysis(self.assistant.model, topic, library=self.library, notes=self.notes,
                               fetcher_factory=self.assistant.fetcher_factory,
                               threshold=self.assistant.threshold, cap=self.assistant.cfg.risky_cap, lang=lang)
         return format_analysis(result)
 
     def _inspire(self, topic: str, lang: str, n: int = 5) -> str:
-        result = run_inspiration(self.assistant.model, topic, n=n, library=self.library, lang=lang)
+        self._sync_pull()
+        result = run_inspiration(self.assistant.model, topic, n=n, library=self.library, notes=self.notes, lang=lang)
         return format_inspiration(result)
 
 
     def _answer_from_hits(self, question: str, hits, lang: str) -> str:
         titles = {b.id: b.title for b in (self.library.list() if self.library else [])}
+        for h in hits:
+            if str(h.book_id).startswith("note:"):
+                titles[h.book_id] = h.title
         result = grounded_answer(self.assistant.model, question, hits,
                                  threshold=self.assistant.threshold, cap=self.assistant.cfg.risky_cap, lang=lang)
         return format_book_answer(lang, result, titles)
@@ -866,6 +905,7 @@ class TelegramBot:
                 self.api.download_file(path, dest, max_bytes=TELEGRAM_MAX_BYTES)
                 title = (msg.get("caption") or "").strip() or Path(name).stem
                 meta = self.library.add(dest, name, title=title)
+            self._sync_call("source_put", meta)
             self.api.send_message(cid, t["book_ok"].format(title=meta.title, kind=meta.kind, chunks=meta.chunks, id=meta.id))
         except BookError as e:
             key = self.BOOK_ERR.get(str(e), "book_bad")
@@ -940,8 +980,13 @@ def run_bot(cfg, *, env: dict | None = None, state_dir: Path | None = None, owne
         cfg.mcp_url, timeout=cfg.mcp_timeout, retries=cfg.mcp_retries, backoff=cfg.backoff))
     api = TelegramApi(token)
     library = Library(Path(env["OTHMAN_BOOKS"]) if env.get("OTHMAN_BOOKS") else BOOKS_ROOT)
+    from .notes import Notes
+    from .paths import notes_path
+    from .sync import build_sync
+    notes = Notes(notes_path(env))
+    sync = build_sync(env, library=library, notes=notes, state_dir=state / "sync")   # None unless OTHMAN_SYNC is set
     bot = TelegramBot(api, OwnerStore(owner_file or OWNER_FILE), assistant, OffsetStore(state / "telegram_offset.json"),
-                      library=library)
+                      library=library, notes=notes, sync=sync)
 
     def _term(signum, frame):
         raise SystemExit(0)

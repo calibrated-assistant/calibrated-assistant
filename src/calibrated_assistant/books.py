@@ -480,6 +480,32 @@ class Library:
         self._reload()
         return meta
 
+    # ---- used by sync: export a source as chunks, and materialize one that arrived from another device
+    def chunks_of(self, book_id: str) -> list[tuple[str, str]]:
+        rows = self._run("SELECT locator, text FROM chunks WHERE book_id=? ORDER BY ordinal", (book_id,), fetch="all") or []
+        return [(r["locator"], r["text"]) for r in rows]
+
+    def put_remote(self, meta: BookMeta, chunks: list[tuple[str, str]]) -> bool:
+        """Insert a source exactly as another device stored it. False if it (or its content) is already here."""
+        if self.get(meta.id) is not None:
+            return False
+        if self._run("SELECT id FROM books WHERE sha256=?", (meta.sha256,), fetch="one"):
+            return False
+        if not chunks:
+            return False
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO books(id,title,filename,kind,sha256,bytes,chars,pages,chunks,added_at,origin) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (meta.id, meta.title, meta.filename, meta.kind, meta.sha256, meta.bytes, meta.chars,
+                 meta.pages, len(chunks), meta.added_at, meta.origin or "local"))
+            self._db.executemany(
+                "INSERT INTO chunks(book_id,ordinal,locator,text) VALUES(?,?,?,?)",
+                [(meta.id, i, str(loc), str(text)) for i, (loc, text) in enumerate(chunks, 1)])
+            self._db.commit()
+        self._reload()
+        return True
+
     def search(self, query: str, *, k: int = TOP_K, book_id: str | None = None) -> list[Hit]:
         q = tokens(query)
         if not q or self._index is None:

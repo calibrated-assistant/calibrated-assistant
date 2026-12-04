@@ -35,6 +35,31 @@ allowed sources folder and give its path:
 * Indexes, notes and the audit log live in the app data dir: Windows `%LOCALAPPDATA%\calibrated-assistant`, Linux `~/.local/share/calibrated-assistant` (or `$XDG_DATA_HOME/calibrated-assistant`).
 * Size limits: 20 MB per file, 200,000 characters of inline text, 40 sources / 8 million characters in the library. Write rate: 20/minute, 200/hour.
 
+## Shared knowledge between Claude and Telegram (optional sync, off by default)
+
+By default each copy of Othman keeps its own local library and notebook. Turn on sync to share what you teach
+(sources, books, remembered facts) between Claude Desktop on a PC and the Telegram bot on a server.
+
+* **Store:** a PRIVATE GitHub repository used only as data (recommended), or any shared folder.
+* **Safe merging:** every change is one new, never-edited event file (`events/<time>-<device>-<id>.json.gz`).
+  Records merge per item, newest wins; deletes are tombstones, so a late, older edit cannot bring a deleted item back.
+  Two devices writing at once never overwrite each other.
+* **Pull before read, push after write.** Offline writes wait in a local outbox and go out on the next pull.
+  If the store is unreachable, Othman keeps answering from the local copy.
+* **Not synced:** calibration memory (scored outcomes). Nothing here talks to Mizan.
+* Othman refuses to run sync against a public repository, and the token is never logged.
+
+| variable | value |
+|---|---|
+| `OTHMAN_SYNC` | `github` (or `dir`; unset/`off` = local only) |
+| `OTHMAN_SYNC_REPO` | `owner/name` of the private repo |
+| `OTHMAN_SYNC_TOKEN` | fine-grained token limited to that one repo, Contents: read and write |
+| `OTHMAN_SYNC_DEVICE` | a short name, e.g. `pc` or `box` (optional) |
+| `OTHMAN_SYNC_DIR` | folder path, for `dir` mode only |
+| `OTHMAN_SYNC_INTERVAL` | seconds between pulls (default 15) |
+
+`othman_about` shows the sync status (device, pending pushes, last error).
+
 ## A. Claude Desktop (local, stdio)
 
 Claude Desktop starts the server on your computer (`claude_desktop_config.json`). It does not use your shell PATH, so give the

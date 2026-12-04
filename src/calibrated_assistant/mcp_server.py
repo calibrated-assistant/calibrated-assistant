@@ -64,6 +64,7 @@ from .pool import answer_pool, redact as redact_mizan
 from .telegram_bot import PASSPORT_URL, ReadOnlyMcp, RedactingFilter, scrub
 from .books import BookError, Hit, Library, format_book_answer, grounded_answer
 from .notes import AuditLog, NoteError, Notes, refuse_secrets
+from .sync import build_sync, safe_call, safe_pull
 from .paths import PathError, app_data_dir, books_dir, ensure_dir, notes_path, resolve_under, sources_dir, audit_path
 from .explore import analyze as run_analysis, inspire as run_inspiration
 from .webtool import ALLOWED_HOSTS, FetchError, PublicFetcher, check_url
@@ -263,12 +264,13 @@ def _fetch_view(log_):
 class OthmanService:
     def __init__(self, cfg: Config, model, memory, *, mcp_factory, fetcher_factory=PublicFetcher, now=None, clock=time.monotonic,
                  library: Library | None = None, notes: Notes | None = None, audit: AuditLog | None = None,
-                 sources_root: Path | None = None, allow_write: bool = True):
+                 sources_root: Path | None = None, allow_write: bool = True, sync=None):
         self.cfg, self.model, self.memory = cfg, model, memory
         self.mcp_factory, self.fetcher_factory, self.now, self.clock = mcp_factory, fetcher_factory, now, clock
         self.library, self.notes, self.audit = library, notes, audit
         self.sources_root = Path(sources_root) if sources_root else None
         self.allow_write = allow_write
+        self.sync = sync   # optional shared store (OTHMAN_SYNC); None = local only
         self._pool_cache: tuple[float, dict] | None = None
         self._pool_lock = threading.Lock()
 
@@ -283,6 +285,7 @@ class OthmanService:
         if not isinstance(st, str) or not (5 <= len(st.strip()) <= MAX_STATEMENT):
             raise ToolError(f"statement must be a string of 5-{MAX_STATEMENT} characters")
         st = st.strip()
+        safe_pull(self.sync)
         sourced = self._from_sources(st)
         if sourced is not None:
             return sourced
@@ -383,6 +386,7 @@ class OthmanService:
             raise
         except (BookError, PathError, NoteError) as e:
             raise ToolError(self._BOOK_ERR.get(str(e), str(e))) from None
+        safe_call(self.sync, "source_put", meta)
         if self.audit:
             self.audit.append("add_source", origin="claude", id=meta.id, title=meta.title, kind=meta.kind, chunks=meta.chunks)
         return {"ok": True, "id": meta.id, "title": meta.title, "kind": meta.kind, "chunks": meta.chunks,
@@ -390,6 +394,7 @@ class OthmanService:
                 "how_to_ask": "Ask with othman_ask; Othman will cite this source when it applies."}
 
     def list_sources(self, args: dict) -> dict:
+        safe_pull(self.sync)
         books = self.library.list() if self.library else []
         return {"count": len(books), "sources_folder": str(self.sources_root) if self.sources_root else None,
                 "sources": [{"id": b.id, "title": b.title, "kind": b.kind, "chunks": b.chunks,
@@ -406,6 +411,7 @@ class OthmanService:
             meta = self.library.delete(sid.strip())
         except BookError:
             raise ToolError("unknown source id") from None
+        safe_call(self.sync, "source_del", meta.id)
         if self.audit:
             self.audit.append("remove_source", origin="claude", id=meta.id, title=meta.title)
         return {"ok": True, "removed": meta.id, "title": meta.title}
@@ -420,6 +426,7 @@ class OthmanService:
             note = self.notes.add(fact, topic=str(topic), origin="claude")
         except NoteError as e:
             raise ToolError(str(e)) from None
+        safe_call(self.sync, "note_put", note)
         if self.audit:
             self.audit.append("remember", origin="claude", id=note.id, topic=note.topic)
         return {"ok": True, **note.to_dict()}
@@ -436,6 +443,7 @@ class OthmanService:
             note = self.notes.update(nid.strip(), fact=args.get("fact"), topic=args.get("topic"))
         except NoteError as e:
             raise ToolError("unknown note id" if str(e) == "unknown_note" else str(e)) from None
+        safe_call(self.sync, "note_put", note)
         if self.audit:
             self.audit.append("update_memory", origin="claude", id=note.id, topic=note.topic)
         return {"ok": True, **note.to_dict()}
@@ -450,6 +458,7 @@ class OthmanService:
             note = self.notes.forget(nid.strip())
         except NoteError:
             raise ToolError("unknown note id") from None
+        safe_call(self.sync, "note_del", note.id)
         if self.audit:
             self.audit.append("forget", origin="claude", id=note.id)
         return {"ok": True, "forgotten": note.id, "fact": note.fact}
@@ -539,6 +548,7 @@ class OthmanService:
 
     # -- othman_memory
     def memory_view(self, args: dict) -> dict:
+        safe_pull(self.sync)
         if self.memory is None:
             out = {"enabled": False, "note": "calibration memory is disabled"}
             if self.notes is not None:
@@ -574,6 +584,7 @@ class OthmanService:
 
     def analyze(self, args: dict) -> dict:
         topic = self._topic(args)
+        safe_pull(self.sync)
         result = run_analysis(self.model, topic, library=self.library, notes=self.notes,
                               fetcher_factory=self.fetcher_factory, threshold=self.cfg.idk_threshold,
                               cap=self.cfg.risky_cap)
@@ -587,6 +598,7 @@ class OthmanService:
         if not isinstance(topic, str) or len(topic.strip()) < 3:
             raise ToolError("topic is required")
         n = args.get("n", 5)
+        safe_pull(self.sync)
         result = run_inspiration(self.model, topic.strip(), n=n, library=self.library, notes=self.notes)
         out = result.to_dict()
         out["agent_version"] = __version__
@@ -600,6 +612,7 @@ class OthmanService:
                 "confidence_cap": self.cfg.risky_cap, "read_only": not bool(getattr(self, "allow_write", True)),
                 "writes_enabled": bool(getattr(self, "allow_write", True)),
                 "sources_folder": str(self.sources_root) if self.sources_root else None,
+                "sync": self.sync.status() if self.sync is not None else {"enabled": False},
                 "data_dir": str(app_data_dir()),
                 "public_hosts_read": sorted(ALLOWED_HOSTS),
                 "tools": sorted(t["name"] for t in visible_tools(bool(getattr(self, "allow_write", True)))),
@@ -812,10 +825,11 @@ def build_service(cfg: Config | None = None, *, env=None) -> OthmanService:
     env = os.environ if env is None else env
     memory = Memory(resolve_memory_path(cfg, env)) if cfg.use_memory else None
     src = ensure_dir(sources_dir(env))
+    library, notes = Library(books_dir(env)), Notes(notes_path(env))
     svc = OthmanService(cfg, model, memory, mcp_factory=lambda: McpClient(
         cfg.mcp_url, timeout=cfg.mcp_timeout, retries=cfg.mcp_retries, backoff=cfg.backoff),
-        library=Library(books_dir(env)), notes=Notes(notes_path(env)), audit=AuditLog(audit_path(env)),
-        sources_root=src)
+        library=library, notes=notes, audit=AuditLog(audit_path(env)),
+        sources_root=src, sync=build_sync(env, library=library, notes=notes))
     return svc
 
 

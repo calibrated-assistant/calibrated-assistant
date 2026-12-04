@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import sqlite3
 import threading
 from dataclasses import asdict, dataclass
@@ -93,7 +94,7 @@ class Notes:
         slug = re.sub(r"[^a-z0-9]+", "-", (topic or "note").casefold())[:16].strip("-") or "note"
         self._seq += 1
         n = int(datetime.now(timezone.utc).timestamp()) + self._seq
-        return f"{slug}-{n}"
+        return f"{slug}-{n}{secrets.token_hex(2)}"
 
     def add(self, fact: str, *, topic: str = "", origin: str = "claude") -> Note:
         fact = refuse_secrets(fact).strip()
@@ -148,7 +149,22 @@ class Notes:
         r = self._run("SELECT COUNT(*) n FROM notes", fetch="one")
         return int(r["n"] if r else 0)
 
-    def search(self, query: str, *, k: int = 5) -> list[Note]:
+    def upsert(self, note: Note) -> Note:
+        """Store a note exactly as another device sent it (sync). Secrets are still refused."""
+        refuse_secrets(note.fact)
+        refuse_secrets(note.topic or "")
+        self._run("INSERT OR REPLACE INTO notes(id,fact,topic,origin,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                  (note.id, note.fact[:MAX_FACT], (note.topic or "")[:MAX_TOPIC], note.origin or "claude",
+                   note.created_at, note.updated_at))
+        return note
+
+    def delete_if_present(self, note_id: str) -> bool:
+        if self.get(note_id) is None:
+            return False
+        self._run("DELETE FROM notes WHERE id=?", (note_id,))
+        return True
+
+    def search(self, query: str, *, k: int = 5, min_overlap: int = 1) -> list[Note]:
         """Tiny lexical overlap; enough for a handful of facts. Empty query -> []."""
         from .books import tokens
         q = set(tokens(query))
@@ -158,7 +174,7 @@ class Notes:
         for n in self.list(limit=MAX_NOTES):
             words = set(tokens(n.fact + " " + (n.topic or "")))
             overlap = len(q & words)
-            if overlap:
+            if overlap >= max(1, min_overlap):
                 scored.append((overlap, n))
         scored.sort(key=lambda x: -x[0])
         return [n for _, n in scored[:k]]

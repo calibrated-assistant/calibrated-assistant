@@ -150,6 +150,31 @@ Streamable HTTP (`--http`, token in the URL path or a Bearer header, rate limits
 connector. Setup steps and the hardening list are in [`docs/CLAUDE.md`](docs/CLAUDE.md); a config template is in
 `docs/claude_desktop_config.example.json`. This repo never deploys anything.
 
+## Shared knowledge between Claude and Telegram (optional sync, off by default)
+
+By default each copy of Othman keeps its own local library and notebook. Turn on sync to share what you teach
+(sources, books, remembered facts) between Claude Desktop on a PC and the Telegram bot on a server.
+
+* **Store:** a PRIVATE GitHub repository used only as data (recommended), or any shared folder.
+* **Safe merging:** every change is one new, never-edited event file (`events/<time>-<device>-<id>.json.gz`).
+  Records merge per item, newest wins; deletes are tombstones, so a late, older edit cannot bring a deleted item back.
+  Two devices writing at once never overwrite each other.
+* **Pull before read, push after write.** Offline writes wait in a local outbox and go out on the next pull.
+  If the store is unreachable, Othman keeps answering from the local copy.
+* **Not synced:** calibration memory (scored outcomes). Nothing here talks to Mizan.
+* Othman refuses to run sync against a public repository, and the token is never logged.
+
+| variable | value |
+|---|---|
+| `OTHMAN_SYNC` | `github` (or `dir`; unset/`off` = local only) |
+| `OTHMAN_SYNC_REPO` | `owner/name` of the private repo |
+| `OTHMAN_SYNC_TOKEN` | fine-grained token limited to that one repo, Contents: read and write |
+| `OTHMAN_SYNC_DEVICE` | a short name, e.g. `pc` or `box` (optional) |
+| `OTHMAN_SYNC_DIR` | folder path, for `dir` mode only |
+| `OTHMAN_SYNC_INTERVAL` | seconds between pulls (default 15) |
+
+`othman_about` shows the sync status (device, pending pushes, last error).
+
 ## Safety design
 * Only read-only tools and the practice test (`mizan_try`) are callable. `mizan_check` (live public ledger) and `mizan_issue_key` are blocked by an allowlist in code.
   The guarded path for using the ledger later is `scripts/register_and_check.py` + [`docs/REGISTRATION_PLAN.md`](docs/REGISTRATION_PLAN.md); it does nothing without explicit owner approval.
