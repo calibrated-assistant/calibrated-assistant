@@ -69,7 +69,7 @@ def test_graph_submits_once_and_never_calls_ledger():
     c = McpClient(transport=fake_server(calls))
     out = build_graph(c, StubModel()).invoke({"dry_run": False})
     submits = [a for m, n, a in calls if n == "mizan_try" and a]
-    assert len(submits) == 1 and submits[0]["agent_name"] == "calibrated-assistant"
+    assert len(submits) == 1 and submits[0]["agent_name"] == "Othman"
     assert not any(n in ("mizan_check", "mizan_issue_key") for m, n, a in calls)
     assert out["result"]["score"]["brier"] == 0.25
 

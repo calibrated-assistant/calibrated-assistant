@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import AGENT_NAME, __version__
+from . import AGENT_NAME, DISPLAY_NAME, DISPLAY_NAME_AR, __version__
 from .brain import build_cognition
 from .config import Config, load_config
 from .graph import to_probability
@@ -159,7 +159,7 @@ def create_app(cfg: Config | None = None, model: Model | None = None,
     brain_kw = dict(critique=cfg.critique, risky_cap=cfg.risky_cap,
                     idk_threshold=cfg.idk_threshold, min_n=cfg.min_n, recall_exact=cfg.recall_exact)
     # cognition graph is cheap to rebuild; model/memory are shared
-    app = FastAPI(title="calibrated-assistant", version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title=f"{DISPLAY_NAME} — a calibrated personal assistant", version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.cfg = cfg
     app.state.model = model
     app.state.memory = memory
@@ -178,7 +178,8 @@ def create_app(cfg: Config | None = None, model: Model | None = None,
     @app.get("/api/meta")
     def meta():
         return sanitize({
-            "agent": AGENT_NAME, "version": __version__,
+            "agent": AGENT_NAME, "display_name": DISPLAY_NAME,
+            "display_name_ar": DISPLAY_NAME_AR, "version": __version__,
             "model": model.name, "model_is_stub": model.is_stub,
             "bind": "127.0.0.1", "ledger_submission": False,
         })

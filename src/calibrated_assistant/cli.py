@@ -18,7 +18,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from . import AGENT_NAME, __version__
+from . import AGENT_NAME, DISPLAY_NAME, DISPLAY_NAME_AR, __version__
 from .config import ConfigError, load_config
 from .evaluate import learning_experiment, run_items
 from .graph import build_graph
@@ -84,7 +84,8 @@ def cmd_run(cfg, a) -> int:
         mcp.close()
         if memory:
             memory.close()
-    record = {"agent": AGENT_NAME, "agent_version": __version__, "model": model.name,
+    record = {"agent": AGENT_NAME, "display_name": DISPLAY_NAME, "display_name_ar": DISPLAY_NAME_AR,
+              "agent_version": __version__, "model": model.name,
               "model_is_stub": model.is_stub, "dry_run": a.dry_run, "mcp_url": cfg.mcp_url,
               "config": cfg.__dict__, "error": error, **state}
     _dump(out / "run.json", record)

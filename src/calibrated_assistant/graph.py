@@ -24,7 +24,7 @@ from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from . import AGENT_NAME
+from . import DISPLAY_NAME
 from .brain import build_cognition
 from .mcp_client import McpClient
 from .memory import Memory
@@ -97,7 +97,7 @@ def build_graph(mcp: McpClient, model: Model, memory: Memory | None = None, *,
     def submit(s: State) -> State:
         if s.get("dry_run"):
             return {"result": None}
-        res = mcp.call_tool("mizan_try", {"probabilities": s["probs"], "agent_name": AGENT_NAME},
+        res = mcp.call_tool("mizan_try", {"probabilities": s["probs"], "agent_name": DISPLAY_NAME},
                             retry=False)  # stores data: never auto-retry
         return {"result": res}
 

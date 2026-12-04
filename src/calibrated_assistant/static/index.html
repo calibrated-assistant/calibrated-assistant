@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>calibrated-assistant</title>
+  <title>عثمان — مساعد شخصي بيعرف إمتى يقول ما بعرف</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@300;400;500;600;700&family=IBM+Plex+Sans:ital,wght@0,300;0,400;0,500;0,600;1,400&family=Fraunces:opsz,wght@9..144,500;9..144,600&display=swap" rel="stylesheet">
@@ -130,7 +130,7 @@
 </head>
 <body>
   <header>
-    <a class="brand" href="#ask"><strong dir="ltr">calibrated.</strong><span data-i="tagline">معايرة صادقة</span></a>
+    <a class="brand" href="#ask"><strong data-i="brand">عثمان</strong><span data-i="tagline">معايرة صادقة</span></a>
     <nav>
       <button data-go="ask" aria-current="page" data-i="nav_ask">اسأل</button>
       <button data-go="memory" data-i="nav_memory">الذاكرة</button>
@@ -142,8 +142,8 @@
   <main>
     <section id="ask" class="view on">
       <div class="hero">
-        <h1 data-i="ask_title">اسأل المساعد</h1>
-        <p class="lede" data-i="ask_lede">اكتب جملة صحيحة أو خاطئة. المساعد بجاوب بنعم، أو لا، أو لا أعرف، ومع كل جواب نسبة ثقة ومسار واضح عبر أجزاء التفكير السبعة. ما في إرسال لسجل ميزان من هالصفحة.</p>
+        <h1 data-i="ask_title">اسأل عثمان</h1>
+        <p class="lede" data-i="ask_lede">اكتب جملة صحيحة أو خاطئة. عثمان بجاوب بنعم، أو لا، أو ما بعرف، ومع كل جواب نسبة ثقة ومسار واضح عبر أجزاء التفكير السبعة. ما في إرسال لسجل ميزان من هالصفحة.</p>
         <textarea id="statement" maxlength="2000" dir="auto" data-ph="ask_ph">العدد 91 عدد أولي.</textarea>
         <div class="row">
           <button class="ask" id="askBtn" data-i="ask_btn">اسأل</button>
@@ -179,9 +179,10 @@
 <script>
 const T = {
   ar: {
+    brand: "عثمان", page_title: "عثمان — مساعد شخصي بيعرف إمتى يقول ما بعرف",
     tagline: "معايرة صادقة", nav_ask: "اسأل", nav_memory: "الذاكرة", nav_results: "النتائج", nav_passport: "الجواز",
-    ask_title: "اسأل المساعد",
-    ask_lede: "اكتب جملة صحيحة أو خاطئة. المساعد بجاوب بنعم، أو لا، أو لا أعرف، ومع كل جواب نسبة ثقة ومسار واضح عبر أجزاء التفكير السبعة. ما في إرسال لسجل ميزان من هالصفحة.",
+    ask_title: "اسأل عثمان",
+    ask_lede: "اكتب جملة صحيحة أو خاطئة. عثمان بجاوب بنعم، أو لا، أو ما بعرف، ومع كل جواب نسبة ثقة ومسار واضح عبر أجزاء التفكير السبعة. ما في إرسال لسجل ميزان من هالصفحة.",
     ask_ph: "العدد 91 عدد أولي.", ask_btn: "اسأل", asking: "عم يفكّر…",
     mem_title: "الذاكرة الطويلة", mem_lede: "كيف بتتقلّص الثقة حسب الفئة، من النتائج السابقة. الإجابات اللي أثبتتها الأداة مش محسوبة، حتى ما يتزيّن التقييم.",
     res_title: "النتائج", res_lede: "تجارب التدريب المحفوظة محلياً، ومخزون أسئلة اليوم (قراءة فقط).",
@@ -198,9 +199,10 @@ const T = {
     statement: "الجملة", answer: "الجواب", truth: "الحقيقة", wait_reflect: "التأمل بستنى النتيجة."
   },
   en: {
+    brand: "Othman", page_title: "Othman — a calibrated personal assistant",
     tagline: "honest calibration", nav_ask: "Ask", nav_memory: "Memory", nav_results: "Results", nav_passport: "Passport",
-    ask_title: "Ask the assistant",
-    ask_lede: "Write a true-or-false statement. The assistant answers yes, no, or I don't know, with a confidence and a clear path through the seven thinking modules. This page never submits to the Mizan ledger.",
+    ask_title: "Ask Othman",
+    ask_lede: "Write a true-or-false statement. Othman answers yes, no, or I don't know, with a confidence and a clear path through the seven thinking modules. This page never submits to the Mizan ledger.",
     ask_ph: "The number 91 is prime.", ask_btn: "Ask", asking: "Thinking…",
     mem_title: "Long-term memory", mem_lede: "How confidence is shrunk by category, from past outcomes. Tool-proved answers are excluded, so the picture is not flattered.",
     res_title: "Results", res_lede: "Practice runs saved on this machine, and today's question pool (read-only).",
@@ -225,6 +227,7 @@ function t(k){ return (T[lang]||T.ar)[k] || k; }
 function applyLang(){
   document.documentElement.lang = lang;
   document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
+  document.title = t("page_title");
   $$("[data-i]").forEach(el => el.textContent = t(el.dataset.i));
   $$("[data-ph]").forEach(el => el.placeholder = t(el.dataset.ph));
   $("#langBtn").textContent = lang === "ar" ? "EN" : "ع";
@@ -259,7 +262,8 @@ async function loadMeta(){
   try {
     const m = await jget("/api/meta");
     $("#modelHint").textContent = m.model_is_stub ? t("stub") : (t("model") + ": " + m.model);
-    $("#metaLine").textContent = " · " + m.agent + " v" + m.version;
+    const shown = (lang === "ar" ? (m.display_name_ar || m.display_name) : (m.display_name || m.agent)) || m.agent;
+    $("#metaLine").textContent = " · " + shown + " v" + m.version;
   } catch(e) { $("#modelHint").textContent = e.message; }
 }
 function renderAsk(data){

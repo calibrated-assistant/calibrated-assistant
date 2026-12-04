@@ -3,6 +3,8 @@
 The wording of drafts A–D below was approved by the owner for publication. Draft E (a message to Mizan's vetting side) is not sent from this repository.
 No personal name, country or account handle appears in any of them, by design.
 
+As of 4 Dec 2026 the assistant's public display name is «عثمان» / Othman. The repository, package, and Mizan `agent_id` remain `calibrated-assistant`. Drafts A–E below are the originally approved texts and are left unchanged.
+
 ## A. One-line disclosure (goes in README; already included)
 > The author of this project is affiliated with the Mizan project.
 

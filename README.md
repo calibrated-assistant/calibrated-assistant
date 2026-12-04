@@ -1,8 +1,12 @@
-# calibrated-assistant
+# Othman — a calibrated personal assistant
 
-A small **LangGraph** teaching project: an assistant that answers true/false statements with a confidence, learns from its
+**عثمان — مساعد شخصي بيعرف إمتى يقول ما بعرف**
+
+Othman is a small **LangGraph** teaching project: a personal assistant that answers true/false statements with a confidence, learns from its
 calibration mistakes, and says **"I don't know"** when it should. It uses the public Mizan MCP server's practice test
 (`https://qants.fyi/mcp`) the same way any outside user would.
+
+The repository and package remain [`calibrated-assistant`](https://github.com/calibrated-assistant/calibrated-assistant).
 
 > The author of this project is affiliated with the Mizan project.
 

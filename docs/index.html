@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>calibrated-assistant</title>
-  <meta name="description" content="A small open-source LangGraph assistant that answers yes, no, or I don't know — with a confidence — and publishes every run, including its failures.">
-  <meta property="og:title" content="calibrated-assistant">
-  <meta property="og:description" content="A small open-source assistant that answers yes, no, or I don't know — with a confidence.">
+  <title>Othman — a calibrated personal assistant</title>
+  <meta name="description" content="Othman (عثمان) is a small open-source LangGraph assistant that answers yes, no, or I don't know — with a confidence — and publishes every run, including its failures.">
+  <meta property="og:title" content="Othman — a calibrated personal assistant">
+  <meta property="og:description" content="Othman (عثمان): a calibrated personal assistant that answers yes, no, or I don't know — with a confidence.">
   <meta property="og:image" content="https://calibrated-assistant.github.io/calibrated-assistant/assets/avatar.jpg">
   <meta property="og:type" content="website">
   <meta name="theme-color" content="#071226">
@@ -339,7 +339,7 @@
     <div class="bar">
       <a class="brand" href="#top">
         <img src="assets/avatar.jpg" width="40" height="40" alt="">
-        <span>calibrated-assistant</span>
+        <span data-i18n="brand">Othman</span>
       </a>
       <nav>
         <a class="wide" href="#about" data-i18n="nav_about">About</a>
@@ -355,11 +355,11 @@
 
   <main id="main">
     <section id="top" class="hero">
-      <img class="avatar" src="assets/avatar.jpg" width="160" height="160" alt="calibrated-assistant: a geometric brain with a calibration gauge at its centre">
+      <img class="avatar" src="assets/avatar.jpg" width="160" height="160" alt="Othman: a geometric brain with a calibration gauge at its centre" data-i18n-alt="hero_alt">
       <div>
         <p class="kicker" data-i18n="kicker">Open source · MIT · LangGraph</p>
-        <h1>calibrated-assistant</h1>
-        <p class="lede" data-i18n="lede">A small teaching project: an assistant that answers true/false statements with a confidence, learns from its calibration mistakes, and says “I don’t know” when it should.</p>
+        <h1 data-i18n="hero_title">Othman — a calibrated personal assistant</h1>
+        <p class="lede" data-i18n="lede">Othman is a small teaching project: a personal assistant that answers true/false statements with a confidence, learns from its calibration mistakes, and says “I don’t know” when it should.</p>
         <div class="pills">
           <span class="pill" data-i18n="pill_yes">yes</span>
           <span class="pill" data-i18n="pill_no">no</span>
@@ -375,7 +375,7 @@
     <section id="about">
       <p class="kicker" data-i18n="about_kicker">What it is</p>
       <h2 data-i18n="about_title">Honest answers, with a number attached</h2>
-      <p class="lede" data-i18n="about_body">Give it a true/false statement. It returns yes, no, or “I don’t know”, plus a confidence between 0 and 1. It uses the public Mizan practice test the same way any outside user would. This page is a static demo: there is no live model here, and no API key is used.</p>
+      <p class="lede" data-i18n="about_body">Give Othman a true/false statement. He returns yes, no, or “I don’t know”, plus a confidence between 0 and 1. He uses the public Mizan practice test the same way any outside user would. This page is a static demo: there is no live model here, and no API key is used.</p>
     </section>
 
     <section id="architecture">
@@ -546,12 +546,16 @@ export GROQ_API_KEY=...                                                    # you
         nav_about: "About", nav_arch: "Architecture", nav_results: "Results",
         nav_replay: "Replay", nav_ui: "Interface", nav_run: "Run it",
         kicker: "Open source · MIT · LangGraph",
-        lede: "A small teaching project: an assistant that answers true/false statements with a confidence, learns from its calibration mistakes, and says “I don’t know” when it should.",
+        brand: "Othman",
+        page_title: "Othman — a calibrated personal assistant",
+        hero_title: "Othman — a calibrated personal assistant",
+        hero_alt: "Othman: a geometric brain with a calibration gauge at its centre",
+        lede: "Othman is a small teaching project: a personal assistant that answers true/false statements with a confidence, learns from its calibration mistakes, and says “I don’t know” when it should.",
         pill_yes: "yes", pill_no: "no", pill_idk: "I don’t know",
         btn_repo: "View the code",
         about_kicker: "What it is",
         about_title: "Honest answers, with a number attached",
-        about_body: "Give it a true/false statement. It returns yes, no, or “I don’t know”, plus a confidence between 0 and 1. It uses the public Mizan practice test the same way any outside user would. This page is a static demo: there is no live model here, and no API key is used.",
+        about_body: "Give Othman a true/false statement. He returns yes, no, or “I don’t know”, plus a confidence between 0 and 1. He uses the public Mizan practice test the same way any outside user would. This page is a static demo: there is no live model here, and no API key is used.",
         arch_kicker: "Seven modules",
         arch_title: "A brain-inspired path, not a brain simulation",
         arch_note: "The module names borrow from neuroscience as design metaphors. This is ordinary Python plus one language model, organised into specialised steps. It does not simulate a brain, and it makes no claim about intelligence.",
@@ -607,12 +611,16 @@ export GROQ_API_KEY=...                                                    # you
         nav_about: "عنه", nav_arch: "البنية", nav_results: "النتائج",
         nav_replay: "إعادة العرض", nav_ui: "الواجهة", nav_run: "شغّله",
         kicker: "مفتوح المصدر · MIT · LangGraph",
-        lede: "مشروع تعليمي صغير: مساعد يجيب على جمل صحيحة أو خاطئة بنسبة ثقة، يتعلّم من أخطاء المعايرة، ويقول «لا أعرف» حين يلزم.",
+        brand: "عثمان",
+        page_title: "عثمان — مساعد شخصي بيعرف إمتى يقول ما بعرف",
+        hero_title: "عثمان — مساعد شخصي بيعرف إمتى يقول ما بعرف",
+        hero_alt: "عثمان: دماغ هندسي وفي وسطه مقياس معايرة",
+        lede: "عثمان مشروع تعليمي صغير: مساعد شخصي يجيب على جمل صحيحة أو خاطئة بنسبة ثقة، يتعلّم من أخطاء المعايرة، ويقول «ما بعرف» حين يلزم.",
         pill_yes: "نعم", pill_no: "لا", pill_idk: "لا أعرف",
         btn_repo: "شوف الكود",
         about_kicker: "شو هو",
         about_title: "جواب صريح، ومعه رقم",
-        about_body: "تعطيه جملة صحيحة أو خاطئة، فيرجّع نعم أو لا أو «لا أعرف»، مع ثقة بين 0 و 1. بيستخدم اختبار التمرين العلني لميزان بنفس طريقة أي مستخدم خارجي. هالصفحة عرض ثابت: ما في نموذج حي هون، وما بنستخدم أي مفتاح.",
+        about_body: "بتعطي عثمان جملة صحيحة أو خاطئة، فيرجّع نعم أو لا أو «ما بعرف»، مع ثقة بين 0 و 1. بيستخدم اختبار التمرين العلني لميزان بنفس طريقة أي مستخدم خارجي. هالصفحة عرض ثابت: ما في نموذج حي هون، وما بنستخدم أي مفتاح.",
         arch_kicker: "سبع وحدات",
         arch_title: "مسار مستوحى من الدماغ، مش محاكاة لدماغ",
         arch_note: "أسماء الوحدات استعارة تصميمية من علم الأعصاب. هاد بايثون عادي مع نموذج لغة واحد، مقسوم على خطوات متخصصة. ما بيحاكي دماغ، وما بيدّعي ذكاء.",
@@ -677,9 +685,14 @@ export GROQ_API_KEY=...                                                    # you
       langBtn.setAttribute("aria-label", next === "ar" ? "Switch to English" : "التبديل إلى العربية");
       disclosureAr.hidden = next !== "ar";
       const pack = I18N[next];
+      if (pack.page_title) document.title = pack.page_title;
       document.querySelectorAll("[data-i18n]").forEach((el) => {
         const k = el.getAttribute("data-i18n");
         if (pack[k] != null) el.textContent = pack[k];
+      });
+      document.querySelectorAll("[data-i18n-alt]").forEach((el) => {
+        const k = el.getAttribute("data-i18n-alt");
+        if (pack[k] != null) el.alt = pack[k];
       });
       document.querySelectorAll(".shot").forEach((a) => {
         const k = a.getAttribute("data-caption-key");

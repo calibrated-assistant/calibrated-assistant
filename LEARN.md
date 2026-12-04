@@ -1,5 +1,7 @@
 # LEARN.md - LangGraph from zero, using this project
 
+This project is **Othman** (عثمان), a calibrated personal assistant. The package and CLI remain `calibrated-assistant`.
+
 You do not need to know LangGraph, agents or MCP. Read in order, run the commands, change one thing at a time.
 Everything runs locally. Nothing here publishes anything.
 
