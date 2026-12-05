@@ -32,7 +32,7 @@ def with_retries(fn: Callable[[], T], *, retries: int, backoff: float = 1.0, max
         try:
             return fn()
         except RetryableError as e:
-            if attempt >= retries:
+            if attempt >= retries or getattr(e, "no_retry", False):
                 raise
             delay = e.retry_after if e.retry_after is not None else backoff * (2 ** attempt)
             delay = min(max_sleep, delay) + random.uniform(0, 0.25 * backoff)

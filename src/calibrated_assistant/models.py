@@ -102,13 +102,28 @@ def parse_answer(text: str) -> tuple[str, float, str]:
     return ans, (max(conf, 0.5) if ans != "idk" else 0.5), rationale
 
 
+# Verified against this free key's /models on 2026-12-05. llama-3.3-70b-versatile and llama-3.1-8b-instant are NOT
+# available on it (404), so the chain uses what is: gpt-oss-20b, Qwen, and ALLaM (Arabic) as the last resort.
+GROQ_FALLBACKS = ("openai/gpt-oss-20b", "qwen/qwen3.8-27b", "allam-2-7b")
+
+
+class ModelsBusy(RetryableError):
+    """Every model in the chain is resting (per-minute or daily cap): reported as «busy» at once (no in-call retries);
+    a background task is simply retried later."""
+    no_retry = True
+
+    def __init__(self, message: str):
+        super().__init__(message, None)
+
+
 class OpenAICompatModel:
     is_stub = False
 
     def __init__(self, model: str = "openai/gpt-oss-120b", base_url: str = "https://api.groq.com/openai/v1",
                  api_key_env: str = "GROQ_API_KEY", max_tokens: int = 2000, retries: int = 3,
                  backoff: float = 1.0, parse_retries: int = 1,
-                 transport: httpx.BaseTransport | None = None, sleep=time.sleep):
+                 transport: httpx.BaseTransport | None = None, sleep=time.sleep,
+                 fallbacks: tuple[str, ...] | list[str] = (), clock=time.monotonic):
         key = os.environ.get(api_key_env)
         if not key:
             raise RuntimeError(f"environment variable {api_key_env} is not set")
@@ -116,16 +131,40 @@ class OpenAICompatModel:
         self.model, self.base_url = model, base_url.rstrip("/")
         self.name = f"{base_url.split('//')[1].split('/')[0]}:{model}"
         self.max_tokens, self.retries, self.backoff = max_tokens, retries, backoff
-        self.parse_retries, self._sleep = parse_retries, sleep
+        self.parse_retries, self._sleep, self._clock = parse_retries, sleep, clock
+        # fallback chain: on 429 / 5xx / network errors the next model answers at once (each model has its own
+        # per-minute and per-day token budget on the free tier). A model that said "busy" rests until its retry-after.
+        self.chain = [model] + [m for m in fallbacks if m and m != model]
+        self._rest: dict[str, float] = {}
+        self._remaining: dict[str, tuple[float, float]] = {}      # model -> (remaining tokens, limit) from the last headers
+        self._last_fallback_at = -1e9
+        self.last_model = model                                    # which model answered the last call (never the content)
         self._http = httpx.Client(
             timeout=httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0),
             transport=transport)
 
-    def _call(self, system: str, user: str, raws: list, *, messages: list | None = None, json_mode: bool = True,
-              temperature: float = 0, max_tokens: int | None = None, reasoning_effort: str | None = None) -> str:
-        body = {"model": self.model, "temperature": temperature, "max_tokens": max_tokens or self.max_tokens,
+    # ------------------------------------------------------------------ fallback chain
+    def budget_low(self) -> bool:
+        """True when the free-tier budget is tight: the first model is resting, a fallback answered in the last 10
+        minutes, or the per-minute token allowance is below 30%. Deep/reflect then use fewer samples."""
+        now = self._clock()
+        if self._rest.get(self.model, 0) > now or now - self._last_fallback_at < 600:
+            return True
+        rem = self._remaining.get(self.model)
+        return bool(rem and rem[1] > 0 and rem[0] / rem[1] < 0.30)
+
+    def _note_headers(self, model: str, r) -> None:
+        try:
+            self._remaining[model] = (float(r.headers["x-ratelimit-remaining-tokens"]),
+                                      float(r.headers["x-ratelimit-limit-tokens"]))
+        except (KeyError, ValueError):
+            pass
+
+    def _call_one(self, model: str, system: str, user: str, raws: list, *, messages, json_mode: bool,
+                  temperature: float, max_tokens: int | None, reasoning_effort: str | None) -> str:
+        body = {"model": model, "temperature": temperature, "max_tokens": max_tokens or self.max_tokens,
                 "messages": [{"role": "system", "content": system}] + (messages or [{"role": "user", "content": user}])}
-        if reasoning_effort in ("low", "medium", "high") and "gpt-oss" in self.model:
+        if reasoning_effort in ("low", "medium", "high") and "gpt-oss" in model:
             body["reasoning_effort"] = reasoning_effort   # Groq gpt-oss: how long the model thinks before answering
         if json_mode:
             body["response_format"] = {"type": "json_object"}
@@ -133,8 +172,10 @@ class OpenAICompatModel:
             r = self._http.post(f"{self.base_url}/chat/completions", json=body,
                                 headers={"Authorization": f"Bearer {self._key}"})
         except (httpx.TimeoutException, httpx.TransportError) as e:
-            raise RetryableError(f"{type(e).__name__}: {e}") from e
-        raws.append({"http_status": r.status_code, "body": r.json() if r.content[:1] in (b"{", b"[") else r.text})
+            raise RetryableError(f"{type(e).__name__}: {e}", 20.0) from e
+        raws.append({"http_status": r.status_code, "model": model,
+                     "body": r.json() if r.content[:1] in (b"{", b"[") else r.text})
+        self._note_headers(model, r)
         if r.status_code in (429, 500, 502, 503, 504):
             ra = r.headers.get("retry-after")
             try:
@@ -143,7 +184,35 @@ class OpenAICompatModel:
                 wait = None
             raise RetryableError(f"HTTP {r.status_code}", wait)
         r.raise_for_status()
-        return r.json()["choices"][0]["message"]["content"]
+        text = r.json()["choices"][0]["message"]["content"] or ""
+        return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip() if "<think>" in text else text
+
+    def _call(self, system: str, user: str, raws: list, *, messages: list | None = None, json_mode: bool = True,
+              temperature: float = 0, max_tokens: int | None = None, reasoning_effort: str | None = None) -> str:
+        now = self._clock()
+        awake = [m for m in self.chain if self._rest.get(m, 0) <= now]
+        last: RetryableError | None = None
+        for m in awake:
+            try:
+                out = self._call_one(m, system, user, raws, messages=messages, json_mode=json_mode,
+                                     temperature=temperature, max_tokens=max_tokens, reasoning_effort=reasoning_effort)
+            except RetryableError as e:
+                wait = e.retry_after if e.retry_after is not None else (30.0 if "429" in str(e) else 20.0)
+                self._rest[m] = self._clock() + min(wait, 7200.0)
+                log.warning("model %s busy (%s); resting %.0fs%s", m, e, min(wait, 7200.0),
+                            "; trying the next model" if m != self.chain[-1] else "")
+                last = e
+                continue
+            self.last_model = m
+            if m != self.model:
+                self._last_fallback_at = self._clock()
+            log.info("model answered: %s%s", m, "" if m == self.model else f" (fallback {self.chain.index(m)})")
+            return out
+        # nobody answered. If everything rests for long (e.g. the daily token cap), do not stall the chat: fail at once.
+        soonest = min((self._rest.get(m, 0) - self._clock() for m in self.chain), default=0)
+        if last is None or soonest > 45:
+            raise ModelsBusy(f"all {len(self.chain)} models are rate-limited (next free in ~{max(0, int(soonest))}s)")
+        raise RetryableError("all models busy", max(1.0, soonest))
 
     def _ask(self, system: str, user: str) -> Answer:
         """One model call with network retries, plus a re-ask if the output is malformed."""
@@ -196,7 +265,10 @@ def build_model(spec: str, *, max_tokens: int = 2000, retries: int = 3, backoff:
         return StubModel()
     kw = dict(max_tokens=max_tokens, retries=retries, backoff=backoff)
     if kind == "groq":
-        return OpenAICompatModel(model or "openai/gpt-oss-120b", **kw)
+        chain = os.environ.get("OTHMAN_MODEL_CHAIN")
+        fb = tuple(x.strip() for x in chain.split(",") if x.strip()) if chain is not None else \
+            (GROQ_FALLBACKS if not model or model == "openai/gpt-oss-120b" else ())
+        return OpenAICompatModel(model or "openai/gpt-oss-120b", fallbacks=fb, **kw)
     if kind == "gemini":
         return OpenAICompatModel(model or "gemini-2.5-flash",
                                  base_url="https://generativelanguage.googleapis.com/v1beta/openai",

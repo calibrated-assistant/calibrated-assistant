@@ -268,6 +268,15 @@ def _point_line(p: dict, by_id: dict, lang: str) -> str:
     return f"• {p['text']} ({T[lang]['inf']})"
 
 
+def budget_low(model) -> bool:
+    """True when the model's free-tier budget is tight (it has fallen back, or the per-minute allowance is low)."""
+    fn = getattr(model, "budget_low", None)
+    try:
+        return bool(fn()) if callable(fn) else False
+    except Exception:
+        return False
+
+
 def think(model, question: str, *, library=None, notes=None, lang: str = "ar", threshold: float = IDK_THRESHOLD,
           cap: float = GLOBAL_CAP, samples: int = 2, budget_s: float = DEEP_BUDGET_S, effort: str = "high",
           step: Callable[[str], None] | None = None, clock=time.monotonic) -> Thought:
@@ -276,6 +285,11 @@ def think(model, question: str, *, library=None, notes=None, lang: str = "ar", t
     tt = T[lang]
     cap = min(cap, GLOBAL_CAP)
     budget = _Budget(budget_s, clock)
+    low = budget_low(model)
+    if low:                       # near the limit: one pass, lighter thinking, smaller replies; normal chat keeps its budget
+        samples, effort = 1, ("low" if effort == "medium" else "medium" if effort == "high" else effort)
+        log.info("deep: free-tier budget is tight, using %d sample at effort=%s", samples, effort)
+    mt = 2500 if low else 5000
 
     step("framing the question")
     try:
@@ -347,7 +361,7 @@ def think(model, question: str, *, library=None, notes=None, lang: str = "ar", t
             break
         step(f"reasoning pass {i}/{len(temps)} (steelman, pre-mortem, self-critique)")
         try:
-            passes.append(_json(model, REASON + " " + LANG[lang], user, max_tokens=5000, temperature=temp,
+            passes.append(_json(model, REASON + " " + LANG[lang], user, max_tokens=mt, temperature=temp,
                                 effort=effort))
         except ValueError:
             continue
@@ -498,11 +512,14 @@ def contemplate(model, question: str, *, library=None, notes=None, lang: str = "
     lang = lang if lang in RT else "en"
     rt = RT[lang]
     budget = _Budget(budget_s, clock)
+    low = budget_low(model)
+    if low:
+        log.info("reflect: free-tier budget is tight, skipping the incubation wave")
     step("observing slowly, without judging")
     obs = _json(model, OBSERVE + " " + LANG[lang], question, max_tokens=3000, temperature=0.9, effort="medium")
     waves = []
     persona = PERSONAS[sum(map(ord, question)) % len(PERSONAS)]
-    if budget.left() > 60:
+    if budget.left() > 60 and not low:
         step("incubating: a second look with fresh eyes")
         try:
             inc = _json(model, INCUBATE.format(persona=persona) + " " + LANG[lang],
