@@ -180,6 +180,13 @@ and on for incoming voice. Voice notes longer than two minutes are refused.
 
 The bot process is supervised by `scripts/telegram_bot.sh`: a small restart loop brings it back if the poll watchdog exits (no successful `getUpdates` for 3 minutes). Every Telegram HTTP call has a hard connect timeout (10s) and a read timeout; `getUpdates` long-polls at most 25s and does not reuse keep-alive connections, so a proxy that drops an idle socket cannot hang the bot forever.
 
+### Easy buttons and always answering (box + PC standby)
+
+The bot shows a persistent Arabic keyboard (🧠 فكّر بعمق, ✨ تأمل, 📋 مهامي, ⏰ ذكّرني, 📚 مصادري, 🔊 الصوت, ❓ مساعدة);
+tapping a button asks one short question and the next message is the input. Answers carry inline buttons (التفاصيل / فكّر أعمق /
+اسمعها بالصوت) and tasks carry «ألغِ». All old commands still work. To keep answering when the box sleeps, a second host (the
+Windows PC) can stand by with a leader lease: see [docs/STANDBY.md](docs/STANDBY.md).
+
 ## Use Othman from Claude (MCP server)
 
 `calibrated-assistant-mcp` makes Othman an MCP **server** so Claude (Desktop, claude.ai, mobile) can use him as a tool while

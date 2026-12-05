@@ -26,15 +26,22 @@ REASONING_CAP = 0.70
 PROGRESS_AFTER = 20.0     # seconds: a long task sends one "still working" note
 
 
+class LostLeader(Exception):
+    """This host stopped being the leader mid-task: abandon it silently; the new leader re-runs it."""
+
+
 class Ctx:
     """What a runner may touch. Every step goes through ctx.step(), which also enforces cancel and max runtime."""
 
-    def __init__(self, task: Task, store: TaskStore, *, clock=time.monotonic, on_progress=None, publish=None):
+    def __init__(self, task: Task, store: TaskStore, *, clock=time.monotonic, on_progress=None, publish=None, gate=None):
         self.task, self.store, self.clock = task, store, clock
+        self.gate = gate
         self.t0 = clock()
         self.on_progress, self.publish = on_progress, publish
 
     def check(self) -> None:
+        if self.gate is not None and not self.gate():
+            raise LostLeader("not the leader any more")
         cur = self.store.get(self.task.id)
         if cur is not None and cur.cancel_requested:
             raise TaskCanceled("canceled")
@@ -373,7 +380,7 @@ class TaskWorker:
                  send: Callable[[Task, str, bool], None] | None = None, executor: str = "box",
                  threshold: float = 0.55, cap: float = 0.95, workers: int = 1, poll: float = 5.0,
                  fetcher=None, daily_cap: int = DAILY_CAP, clock=time.monotonic, sleep=time.sleep,
-                 analyze_fn=None, inspire_fn=None, think_fn=None, reflect_fn=None, fetch=safe_fetch):
+                 analyze_fn=None, inspire_fn=None, think_fn=None, reflect_fn=None, fetch=safe_fetch, gate=None):
         self.store, self.model, self.library, self.notes = store, model, library, notes
         self.sync, self.audit, self.send, self.executor = sync, audit, send, executor
         self.threshold, self.cap, self.poll = threshold, cap, poll
@@ -381,6 +388,8 @@ class TaskWorker:
         self.fetcher, self.daily_cap, self.clock, self.sleep = fetcher, daily_cap, clock, sleep
         self.analyze_fn, self.inspire_fn, self.think_fn, self.reflect_fn = analyze_fn, inspire_fn, think_fn, reflect_fn
         self.fetch = fetch
+        self.gate = gate                 # callable -> bool: only the leader host runs tasks (None = always)
+        self._active = 0
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._claim = threading.Lock()
@@ -404,10 +413,22 @@ class TaskWorker:
                 pass
 
     # -- lifecycle
-    def start(self) -> None:
+    def adopt(self, previous: str | None = None) -> int:
+        """This host just became the leader: tasks another host left running are queued again for us."""
+        if self._active:
+            return 0
+        n = 0
         for t in self.store.recover(self.executor):
-            self._audit("task_recovered", t, status=t.status)
+            self._audit("task_recovered", t, status=t.status, previous=previous or "")
             self.publish(t)
+            n += 1
+        if n:
+            log.info("took over %d task(s) from %s", n, previous or "another host")
+        return n
+
+    def start(self) -> None:
+        if self.gate is None or self.gate():
+            self.adopt()
         for i in range(self.workers):
             th = threading.Thread(target=self._loop, name=f"othman-task-{i}", daemon=True)
             th.start()
@@ -429,6 +450,8 @@ class TaskWorker:
 
     def tick(self, now: datetime | None = None) -> bool:
         """One round: pull, settle cancels, run at most one due task. True if a task ran."""
+        if self.gate is not None and not self.gate():
+            return False                 # standby: the leader host runs the tasks
         self._pull()
         now = now or utc_now()
         for t in self.store.list(status="queued", limit=200):
@@ -443,7 +466,11 @@ class TaskWorker:
         self.store.bump("runs", now=now)
         self.publish(t)
         self._audit("task_start", t, attempt=t.attempts)
-        self.run_task(t)
+        self._active += 1
+        try:
+            self.run_task(t)
+        finally:
+            self._active -= 1
         return True
 
     def _finish_cancel(self, t: Task) -> None:
@@ -461,7 +488,7 @@ class TaskWorker:
             self.send(t, T[t.lang]["progress"].format(id=t.id, step=msg), False)
 
     def run_task(self, t: Task) -> None:
-        ctx = Ctx(t, self.store, clock=self.clock, on_progress=self._progress, publish=self.publish)
+        ctx = Ctx(t, self.store, clock=self.clock, on_progress=self._progress, publish=self.publish, gate=self.gate)
         try:
             text, conf, data = self._dispatch(t, ctx)
             cur = self.store.get(t.id) or t
@@ -482,6 +509,8 @@ class TaskWorker:
             self.publish(cur)
             self._audit("task_done", cur, confidence=conf)
             self._deliver(cur)
+        except LostLeader:
+            log.info("task %s abandoned: this host is no longer the leader", t.id)
         except TaskCanceled:
             cur = self.store.get(t.id) or t
             self._finish_cancel(cur)

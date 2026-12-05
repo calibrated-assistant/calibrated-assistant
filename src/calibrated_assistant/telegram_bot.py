@@ -62,6 +62,8 @@ from .voice import (LEVANTINE_VOICES, MAX_AUDIO_SECONDS, VoiceError, parse_voice
                     resolve_voice_name, speakable, spoken_command, spoken_version, synthesize, transcribe)
 from . import tasks as taskmod
 from .reasoning import force_mode, route
+from . import ui
+from .ui import MAIN_KEYBOARD
 
 log = logging.getLogger(__name__)
 
@@ -204,7 +206,7 @@ class TelegramApi:
 
     def get_updates(self, offset: int | None, timeout: int = POLL_SECONDS) -> list[dict]:
         poll = max(0, min(int(timeout), POLL_SECONDS))
-        p: dict = {"timeout": poll, "allowed_updates": ["message"]}
+        p: dict = {"timeout": poll, "allowed_updates": ["message", "callback_query"]}
         if offset is not None:
             p["offset"] = offset
         # One-off client, no keep-alive: a proxy that drops an idle long-poll cannot leave a half-open socket.
@@ -219,9 +221,16 @@ class TelegramApi:
         finally:
             http.close()
 
-    def send_message(self, chat_id: int, text: str) -> None:
-        for chunk in split_message(text):
-            self.call("sendMessage", {"chat_id": chat_id, "text": chunk, "disable_web_page_preview": True})
+    def send_message(self, chat_id: int, text: str, reply_markup: dict | None = None) -> None:
+        chunks = split_message(text)
+        for i, chunk in enumerate(chunks):
+            p = {"chat_id": chat_id, "text": chunk, "disable_web_page_preview": True}
+            if reply_markup is not None and i == len(chunks) - 1:      # buttons go under the last part
+                p["reply_markup"] = reply_markup
+            self.call("sendMessage", p)
+
+    def answer_callback(self, callback_id: str, text: str = "") -> None:
+        self.call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:180]})
 
     def send_typing(self, chat_id: int) -> None:
         try:
@@ -256,8 +265,14 @@ class TelegramApi:
         if r.status_code != 200 or not body.get("ok"):
             raise TelegramError("sendVoice", r.status_code, str(body.get("description", "")))
 
-    def set_commands(self, commands: list[tuple[str, str]]) -> None:
-        self.call("setMyCommands", {"commands": [{"command": c, "description": d} for c, d in commands]})
+    def set_commands(self, commands: list[tuple[str, str]], language_code: str | None = None) -> None:
+        p: dict = {"commands": [{"command": c, "description": d} for c, d in commands]}
+        if language_code:
+            p["language_code"] = language_code
+        self.call("setMyCommands", p)
+
+    def get_commands(self) -> list[dict]:
+        return self.call("getMyCommands", {}) or []
 
     def get_file(self, file_id: str) -> dict:
         return self.call("getFile", {"file_id": file_id}) or {}
@@ -348,6 +363,13 @@ class OwnerStore:
         except (OSError, ValueError, AttributeError):
             return None
 
+    def adopt_id(self, user_id: int) -> dict | None:
+        """A second host (the Windows PC) is told the owner's Telegram id once, so nobody can pair it by /start."""
+        if self.load():
+            return self.load()
+        self.pair({"id": int(user_id), "username": None, "first_name": None})
+        return self.load()
+
     def pair(self, user: dict) -> dict:
         if self.load():
             raise RuntimeError("an owner is already paired")
@@ -356,7 +378,8 @@ class OwnerStore:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".owner-")
         try:
-            os.fchmod(fd, 0o600)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w") as f:
                 json.dump(rec, f)
             os.replace(tmp, self.path)
@@ -423,9 +446,10 @@ def reply_lang(text: str, hint: str | None = None) -> str:
 
 TEXT = {
     "ar": {
-        "welcome": "أهلين، أنا عثمان. بجاوب على أي سؤال، ولما تسألني سؤال صح أو خطأ (أو توقّع) بعطيك الجواب مع نسبة ثقة ودليل قصير، وإذا ما بكون متأكد بقولك «ما بعرف».\n\nاكتب /help لتشوف الأوامر.",
+        "welcome": ui.MENU_AR,
         "paired": "تمام، انربطت فيك. هاد البوت الك لحالك من هلأ، وأي حدا تاني برفضه.\n\n",
-        "help": ("الأوامر:\n"
+        "help": ui.MENU_AR,
+        "help_full": ("الأوامر:\n"
                  "/pool: أسئلة بركة اليوم وشو كنت رح أجاوب (تجربة بس، ما بنبعت إشي)\n"
                  "/pool 3: تفاصيل ودليل السؤال رقم 3\n"
                  "/passport: رابط جواز السفر العام وملخّصه\n"
@@ -498,9 +522,10 @@ TEXT = {
         "book_fail": "فشل تنزيل أو تخزين الملف. جرّب كمان شوي.",
     },
     "en": {
-        "welcome": "Hi, I'm Othman. I answer questions. When you ask a true/false (or forecast) question I give a verdict with a confidence and short evidence, and if I'm not sure I say \"I don't know\".\n\nType /help for the commands.",
+        "welcome": ui.MENU_EN,
         "paired": "Done, I'm paired with you. This bot is yours alone from now on; anyone else is refused.\n\n",
-        "help": ("Commands:\n"
+        "help": ui.MENU_EN,
+        "help_full": ("Commands:\n"
                  "/pool: today's pool questions and what I would answer (a dry run; nothing is sent)\n"
                  "/pool 3: details and evidence for question 3\n"
                  "/passport: my public passport link and a summary\n"
@@ -823,6 +848,7 @@ def format_memory(lang: str, overall, cats: list) -> str:
 class TelegramBot:
     def __init__(self, api, owners: OwnerStore, assistant: Assistant, offsets: OffsetStore, *,
                  library: Library | None = None, notes=None, sync=None, tasks=None, audit=None, threaded: bool = False,
+                 lease=None, announce: bool = False,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep):
         self.api, self.owners, self.assistant, self.offsets = api, owners, assistant, offsets
         self.library = library
@@ -842,13 +868,45 @@ class TelegramBot:
         self._slow_at = -1e9
         # threaded=True: polling never waits for a model call. Updates go into an ordered inbox and one handler thread.
         self.threaded = threaded
+        self.announce = announce                # run_bot: show the keyboard / menu once on start
+        self.lease = lease                      # optional leader lease (several hosts, one answers)
+        self._was_leader = False
+        self.pending: dict[int, tuple[str, float]] = {}   # chat -> (button mode, when): the next message is the input
+        self._ctx: dict[str, dict] = {}                   # chat answers the inline buttons can refer to
+        self._ctx_n = 0
         self._inbox: queue.Queue = queue.Queue()
         self._handler: threading.Thread | None = None
         self._busy_since: float | None = None   # monotonic start of the update being handled
         self._late_at = -1e9
 
     # ---- one update
+    def _lease_allows(self, u: dict) -> bool:
+        """With a lease, only the leader handles updates, and never one the previous leader already answered."""
+        if self.lease is None:
+            return True
+        if not self.lease.is_leader():
+            log.info("dropped update=%s: not the leader", u.get("update_id"))
+            return False
+        uid = u.get("update_id")
+        if uid is not None and not u.get("_retried") and uid < self.lease.shared_offset():
+            log.info("dropped update=%s: already handled by the previous leader", uid)
+            return False
+        return True
+
+    def _mark_handled(self, u: dict) -> None:
+        uid = u.get("update_id")
+        if uid is None or u.get("_retried"):
+            return
+        self.offsets.save(max(self.offsets.load() or 0, uid + 1))
+        if self.lease is not None:
+            self.lease.set_offset(uid + 1)
+
     def handle_update(self, u: dict) -> None:
+        if not self._lease_allows(u):
+            return
+        if u.get("callback_query"):
+            self._handle_callback(u["callback_query"])
+            return
         msg = u.get("message")
         if not msg:
             return
@@ -865,7 +923,7 @@ class TelegramBot:
                 self.owners.pair(user)
                 log.info("owner paired (id stored in the local owner file)")
                 lang = self.lang_pref[cid] = "ar"
-                self.api.send_message(cid, TEXT[lang]["paired"] + TEXT[lang]["help"])
+                self.api.send_message(cid, TEXT[lang]["paired"] + TEXT[lang]["help"], reply_markup=MAIN_KEYBOARD)
             return
         if user["id"] != owner["user_id"]:
             self._refuse(cid, user["id"])
@@ -934,8 +992,7 @@ class TelegramBot:
                 log.error("handler crashed: %s", type(e).__name__, exc_info=True)
             finally:
                 self._busy_since = None
-                if u.get("update_id") is not None and not u.get("_retried"):
-                    self.offsets.save(max(self.offsets.load() or 0, u["update_id"] + 1))
+                self._mark_handled(u)
 
     def _check_handler(self) -> None:
         """Called from the poll loop: «polls succeed but the handler is stuck» is a failure too."""
@@ -973,7 +1030,15 @@ class TelegramBot:
             self.api.send_message(cid, TEXT[lang]["non_text"])
             return
         if cmd:
+            self.pending.pop(cid, None)
             self._command(cid, cmd, text.split()[1:], lang)
+            return
+        if text.strip() in ui.BUTTON_MODES:
+            self._button(cid, ui.BUTTON_MODES[text.strip()], lang)
+            return
+        pend = self.pending.pop(cid, None)
+        if pend and self.clock() - pend[1] < 600:
+            self._pending_input(cid, pend[0], text, lang, lang_hint)
             return
         if self.tasks is not None and _TASK_PHRASE.search(text):
             self._create_task(cid, _TASK_PHRASE.sub("", text, count=1).strip(" :،,-") or text,
@@ -1007,16 +1072,16 @@ class TelegramBot:
         else:
             reply = self.assistant.chat(list(hist), lang)
         hist.append({"role": "assistant", "content": _clip(reply, 800)})
-        self.api.send_message(cid, prefix + reply)
+        self._send_answer(cid, prefix + reply, lang, text)
         if self.voice_on.get(cid):
             self._speak_reply(cid, reply, lang)
 
     def _command(self, cid: int, cmd: str, args: list[str], lang: str) -> None:
         t = TEXT[lang]
         if cmd == "/start":
-            self.api.send_message(cid, t["welcome"])
+            self.api.send_message(cid, t["welcome"], reply_markup=MAIN_KEYBOARD)
         elif cmd == "/help":
-            self.api.send_message(cid, t["help"])
+            self.api.send_message(cid, t["help"], reply_markup=MAIN_KEYBOARD)
         elif cmd == "/reset":
             self.history.pop(cid, None)
             self.api.send_message(cid, t["reset"])
@@ -1104,7 +1169,10 @@ class TelegramBot:
                 self.api.send_message(cid, taskmod.T[lang]["none"])
                 return
             self._sync_pull()
-            self.api.send_message(cid, taskmod.format_task_list(self.tasks.list(limit=15), lang))
+            listed = self.tasks.list(limit=15)
+            active = [x for x in listed if x.status in ("queued", "running")][:5]
+            self.api.send_message(cid, taskmod.format_task_list(listed, lang),
+                                  reply_markup=ui.inline([[(f"ألغِ #{x.id} ✖️", f"c|{x.id}")] for x in active]) if active else None)
         elif cmd == "/task_status":
             t = self.tasks.get(args[0]) if (self.tasks is not None and args) else None
             if t is None:
@@ -1115,17 +1183,13 @@ class TelegramBot:
             if self.tasks is None or not args:
                 self.api.send_message(cid, taskmod.T[lang]["unknown"])
                 return
-            try:
-                t = self.tasks.request_cancel(args[0])
-            except taskmod.TaskError:
-                self.api.send_message(cid, taskmod.T[lang]["unknown"])
-                return
-            self._sync_call("task_put", t)
-            if self.audit:
-                self.audit.append("task_cancel_request", origin="telegram", task=t.id)
-            msg_t = ("تمام، طلبت إلغاء المهمة #{id}. إذا كانت شغّالة بتوقف عند الخطوة الجاية." if lang == "ar"
-                     else "Okay, cancel requested for task #{id}. If it's running it stops at the next step.")
-            self.api.send_message(cid, msg_t.format(id=t.id))
+            self._cancel_task(cid, args[0], lang)
+        elif cmd == "/remind":
+            body = " ".join(args).strip()
+            if body:
+                self._pending_input(cid, "remind", body, lang, None)
+            else:
+                self._button(cid, "remind", lang)
         elif cmd == "/voice":
             arg = parse_voice_args(args)
             if arg is None and not args:
@@ -1414,7 +1478,8 @@ class TelegramBot:
                               scheduled=bool(task.schedule))
         when = (t_["ack_sched"].format(when=taskmod.describe_schedule(task.schedule, lang)) if task.schedule
                 else t_["ack_now"])
-        self.api.send_message(cid, t_["ack"].format(id=task.id, kind=taskmod.kind_label(task.kind, lang), when=when))
+        self.api.send_message(cid, t_["ack"].format(id=task.id, kind=taskmod.kind_label(task.kind, lang), when=when),
+                              reply_markup=ui.task_cancel_markup(task.id))
 
     def _queue_thinking(self, cid: int, mode: str, question: str, lang: str) -> None:
         """Deep thinking and تأمل run in the background worker; the owner gets an ack now and the answer later."""
@@ -1429,7 +1494,8 @@ class TelegramBot:
         self._sync_call("task_put", task)
         if self.audit:
             self.audit.append("task_add", origin="telegram", task=task.id, kind=kind, scheduled=False)
-        self.api.send_message(cid, THINK_TEXT[lang]["ack_" + mode].format(id=task.id))
+        self.api.send_message(cid, THINK_TEXT[lang]["ack_" + mode].format(id=task.id),
+                              reply_markup=ui.task_cancel_markup(task.id))
 
     def _details(self, args: list[str], lang: str) -> str:
         t = None
@@ -1444,14 +1510,158 @@ class TelegramBot:
             return THINK_TEXT[lang]["no_details"]
         return t.result_data["details"]
 
+    # ---- easy buttons
+    def _remember(self, question: str, answer: str, lang: str) -> str:
+        self._ctx_n += 1
+        key = f"m{self._ctx_n}"
+        self._ctx[key] = {"q": question, "a": answer, "lang": lang}
+        for old in list(self._ctx)[:-100]:
+            self._ctx.pop(old, None)
+        return key
+
+    def _send_answer(self, cid: int, text: str, lang: str, question: str) -> None:
+        """A normal answer, with «فكّر أعمق» and «اسمعها بالصوت» under it."""
+        key = self._remember(question, text, lang)
+        self.api.send_message(cid, text, reply_markup=ui.answer_markup(key=key))
+
+    def _button(self, cid: int, mode: str, lang: str) -> None:
+        self.pending.pop(cid, None)
+        self.lang_pref[cid] = lang = "ar"          # the buttons are Arabic
+        if mode in ("think", "reflect", "remind"):
+            if mode != "remind" and self.tasks is None:
+                self.api.send_message(cid, taskmod.T[lang]["none"])
+                return
+            self.pending[cid] = (mode, self.clock())
+            self.api.send_message(cid, ui.FOLLOW_UP[mode])
+        elif mode == "tasks":
+            self._command(cid, "/tasks", [], lang)
+        elif mode == "books":
+            self._command(cid, "/books", [], lang)
+        elif mode == "voice":
+            on = not self.voice_on.get(cid, False)
+            self.voice_on[cid] = on
+            self.api.send_message(cid, TEXT[lang]["voice_on" if on else "voice_off"])
+        else:
+            self.api.send_message(cid, TEXT[lang]["help"], reply_markup=MAIN_KEYBOARD)
+
+    def _pending_input(self, cid: int, mode: str, text: str, lang: str, lang_hint: str | None) -> None:
+        if mode == "remind":
+            if self.tasks is None:
+                self.api.send_message(cid, taskmod.T[lang]["none"])
+                return
+            raw = text if _TASK_PHRASE.search(text) else "ذكّرني " + text
+            self._create_task(cid, raw, reply_lang(text, hint=lang_hint or lang), raw=raw)
+        else:
+            self._queue_thinking(cid, "deep" if mode == "think" else "reflect", text, reply_lang(text, hint=lang_hint or lang))
+
+    def _cancel_task(self, cid: int, task_id: str, lang: str) -> None:
+        try:
+            t = self.tasks.request_cancel(task_id) if self.tasks is not None else None
+        except taskmod.TaskError:
+            t = None
+        if t is None:
+            self.api.send_message(cid, taskmod.T[lang]["unknown"])
+            return
+        self._sync_call("task_put", t)
+        if self.audit:
+            self.audit.append("task_cancel_request", origin="telegram", task=t.id)
+        msg_t = ("تمام، طلبت إلغاء المهمة #{id}. إذا كانت شغّالة بتوقف عند الخطوة الجاية." if lang == "ar"
+                 else "Okay, cancel requested for task #{id}. If it's running it stops at the next step.")
+        self.api.send_message(cid, msg_t.format(id=t.id))
+
+    def _handle_callback(self, cq: dict) -> None:
+        user, msg = cq.get("from") or {}, cq.get("message") or {}
+        chat = msg.get("chat") or {}
+        owner = self.owners.load()
+        if owner is None or user.get("id") != owner["user_id"] or chat.get("type") != "private":
+            return
+        cid = chat["id"]
+        try:
+            self.api.answer_callback(str(cq.get("id") or ""))
+        except TelegramError:
+            pass
+        parsed = ui.parse_callback(cq.get("data") or "")
+        if not parsed or not self.rate.allow():
+            return
+        lang = self.lang_pref.get(cid, "ar")
+        try:
+            self._callback_action(cid, parsed[0], parsed[1], lang)
+        except Exception as e:
+            busy = isinstance(e, RetryableError) or isinstance(e.__cause__, RetryableError)
+            log.error("callback error: %s", type(e).__name__, exc_info=not busy)
+            try:
+                self.api.send_message(cid, TEXT[lang]["busy" if busy else "error"])
+            except TelegramError:
+                pass
+
+    def _callback_action(self, cid: int, act: str, key: str, lang: str) -> None:
+        gone = "الزر هاد انتهت صلاحيته. ابعتلي سؤالك من جديد 🙏" if lang == "ar" else "That button expired. Send your question again 🙏"
+        if act == "c":
+            self._cancel_task(cid, key, lang)
+            return
+        question = answer = ""
+        if key.startswith("m"):
+            c = self._ctx.get(key)
+            if c is None:
+                self.api.send_message(cid, gone)
+                return
+            question, answer, lang = c["q"], c["a"], c["lang"]
+        else:
+            t = self.tasks.get(key) if self.tasks is not None else None
+            if t is None:
+                self.api.send_message(cid, gone)
+                return
+            question, answer, lang = (t.params.get("topic") or t.request), t.result, t.lang
+        if act == "d":
+            self.api.send_message(cid, self._details([key], lang) if not key.startswith("m")
+                                  else THINK_TEXT[lang]["no_details"])
+        elif act == "k":
+            if self.tasks is None:
+                self.api.send_message(cid, taskmod.T[lang]["none"])
+                return
+            self._queue_thinking(cid, "deep", question, lang)
+        elif act == "v":
+            if not answer:
+                self.api.send_message(cid, gone)
+                return
+            self._speak_reply(cid, answer, lang)
+
+    def _announce_keyboard(self) -> None:
+        """Once: show the big buttons in the owner's chat (a keyboard only appears with a message). Also the menu."""
+        owner = self.owners.load()
+        if owner is None or not self.announce:
+            return
+        marker = Path(self.offsets.path).parent / "keyboard_v1"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.api.set_commands(ui.COMMANDS_AR)
+            self.api.set_commands(COMMANDS, "en")
+        except TelegramError as e:
+            log.warning("setMyCommands failed: %s", e)
+        if marker.exists() or (self.lease is not None and self.lease.extra.get("kb1")):
+            return
+        try:
+            self.api.send_message(owner["user_id"], "تمام ✅ رتّبتلك أزرار سهلة تحت 👇\nاضغط أي زر وأنا بسألك شو بدك.",
+                                  reply_markup=MAIN_KEYBOARD)
+            marker.write_text("1")
+            if self.lease is not None:
+                self.lease.set_extra("kb1", 1)
+            log.info("keyboard announced to the owner (once)")
+        except TelegramError as e:
+            log.warning("keyboard announce failed: %s", e)
+
     def push_task_message(self, task, text: str, voice: bool) -> None:
         """Called from the worker thread: only ever to the owner's own chat."""
         owner = self.owners.load()
         if owner is None:
             return
         cid = owner["user_id"]   # private chat id == user id; tasks never message anyone else
+        markup = None
+        if task.status == "done" and task.kind != "reminder" and task.result and task.result[:40] in text:
+            markup = ui.answer_markup(key=task.id, details=bool((task.result_data or {}).get("details")),
+                                      deeper=task.kind != "think")
         try:
-            self.api.send_message(cid, text)
+            self.api.send_message(cid, text, reply_markup=markup)
             if voice or self.voice_on.get(cid):
                 self._speak_reply(cid, text, task.lang)
         except TelegramError as e:
@@ -1469,13 +1679,13 @@ class TelegramBot:
     def run(self, stop: Callable[[], bool] = lambda: False) -> None:
         me = self.api.get_me()
         log.info("connected as @%s (%s)", me.get("username"), DISPLAY_NAME)
-        try:
-            self.api.set_commands(COMMANDS)
-        except TelegramError as e:
-            log.warning("setMyCommands failed: %s", e)
+        if self.lease is not None:
+            self.lease.start()
         offset = self.drain() if self.owners.load() is None else self.offsets.load()
         if self.worker is not None:
             self.worker.start()
+        if self.lease is None:
+            self._announce_keyboard()
         log.info("polling (owner paired: %s)%s", bool(self.owners.load()), ", threaded handler" if self.threaded else "")
         if self.threaded:
             self._handler = threading.Thread(target=self._handler_loop, name="othman-handler", daemon=True)
@@ -1493,6 +1703,19 @@ class TelegramBot:
                 last_ok = now
             last_wall = wall
             self._check_handler()
+            if self.lease is not None:
+                if not self.lease.is_leader():
+                    if self._was_leader:
+                        log.info("standby: another host is answering now (%s)", self.lease.holder)
+                    self._was_leader = False
+                    last_ok = self.clock()          # standing by is not a stall
+                    self.sleep(3.0)
+                    continue
+                if not self._was_leader:
+                    self._was_leader = True
+                    offset = max(self.offsets.load() or 0, self.lease.shared_offset()) or offset
+                    log.info("leader: polling from offset %s", offset)
+                    self._announce_keyboard()
             if now - last_ok > WATCHDOG_STUCK:
                 log.error("watchdog: no successful getUpdates for %.0fs; exiting so the supervisor can restart",
                           now - last_ok)
@@ -1522,13 +1745,56 @@ class TelegramBot:
                 except TelegramError as e:
                     log.warning("update %s: %s", u.get("update_id"), e)
                 self.offsets.save(offset)
+                if self.lease is not None:
+                    self.lease.set_offset(offset)
 
 
 # ---------------------------------------------------------------- process entry point
 
+def _lock_exclusive(f) -> bool:
+    """One bot process per state dir (Linux flock; Windows msvcrt)."""
+    try:
+        import fcntl
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+    except ImportError:
+        import msvcrt
+        try:
+            f.write(" ")
+            f.flush()
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+
+
+def build_lease(env, sync, owner_id: int | None):
+    """A leader lease when sync is on (so a second host can stand by); None = this host is always the leader."""
+    if sync is None or str(env.get("OTHMAN_LEASE", "1")).lower() in ("0", "off", "false", "no"):
+        return None
+    from .lease import DirLeaseStore, GitHubLeaseStore, Lease
+    mode = str(env.get("OTHMAN_SYNC", "")).strip().lower()
+    try:
+        if mode == "github":
+            store = GitHubLeaseStore(env.get("OTHMAN_SYNC_REPO", ""), env.get("OTHMAN_SYNC_TOKEN", ""),
+                                     base_branch=env.get("OTHMAN_SYNC_BRANCH") or "main")
+        elif mode == "dir":
+            store = DirLeaseStore(Path(env["OTHMAN_SYNC_DIR"]).expanduser() / "_lease")
+        else:
+            return None
+    except Exception as e:
+        log.warning("lease disabled (%s): this host will always answer", type(e).__name__)
+        return None
+    return Lease(store, sync.device, ttl=float(env.get("OTHMAN_LEASE_TTL") or 60),
+                 renew=float(env.get("OTHMAN_LEASE_RENEW") or 20), owner_id=owner_id)
+
+
 def run_bot(cfg, *, env: dict | None = None, state_dir: Path | None = None, owner_file: Path | None = None) -> int:
     """`calibrated-assistant telegram`: run the bot until SIGTERM/SIGINT. One instance at a time (file lock)."""
-    import fcntl
     import signal
 
     from .mcp_client import McpClient
@@ -1540,10 +1806,8 @@ def run_bot(cfg, *, env: dict | None = None, state_dir: Path | None = None, owne
     state = Path(state_dir or STATE_DIR)
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock = open(state / "telegram_bot.lock", "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        raise RuntimeError("another telegram bot process is already running") from None
+    if not _lock_exclusive(lock):
+        raise RuntimeError("another telegram bot process is already running")
     install_log_redaction()
     model = build_model(cfg.model, max_tokens=cfg.model_max_tokens, retries=cfg.model_retries, backoff=cfg.backoff)
     memory = Memory(cfg.memory_path) if cfg.use_memory else None
@@ -1561,24 +1825,35 @@ def run_bot(cfg, *, env: dict | None = None, state_dir: Path | None = None, owne
     tasks = taskmod.TaskStore(tasks_path(env))
     audit = AuditLog(audit_path(env))
     sync = build_sync(env, library=library, notes=notes, state_dir=state / "sync", tasks=tasks)   # None unless OTHMAN_SYNC is set
-    bot = TelegramBot(api, OwnerStore(owner_file or OWNER_FILE), assistant, OffsetStore(state / "telegram_offset.json"),
-                      library=library, notes=notes, sync=sync, tasks=tasks, audit=audit, threaded=True)
+    owners = OwnerStore(owner_file or OWNER_FILE)
+    if env.get("OTHMAN_OWNER_ID", "").strip().isdigit():
+        owners.adopt_id(int(env["OTHMAN_OWNER_ID"]))      # a second host learns the owner without /start
+    lease = build_lease(env, sync, (owners.load() or {}).get("user_id"))
+    bot = TelegramBot(api, owners, assistant, OffsetStore(state / "telegram_offset.json"),
+                      library=library, notes=notes, sync=sync, tasks=tasks, audit=audit, threaded=True, announce=True,
+                      lease=lease)
     if str(env.get("OTHMAN_TASK_EXECUTOR", "1")).lower() not in ("0", "off", "false", "no"):
         bot.worker = TaskWorker(
             tasks, model=model, library=library, notes=notes, sync=sync, audit=audit, send=bot.push_task_message,
             executor=(sync.device if sync is not None else "box"), threshold=cfg.idk_threshold, cap=cfg.risky_cap,
             workers=int(env.get("OTHMAN_TASK_WORKERS") or 1),
+            gate=(lease.is_leader if lease is not None else None),
             daily_cap=int(env.get("OTHMAN_TASK_DAILY_CAP") or taskmod.DAILY_CAP))
 
     def _term(signum, frame):
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, _term)
-    log.info("starting Othman on Telegram: model=%s, read-only, one owner", model.name)
+    if lease is not None and bot.worker is not None:
+        lease.on_acquire = bot.worker.adopt
+    log.info("starting Othman on Telegram: model=%s, read-only, one owner%s", model.name,
+             f", leader lease via {type(lease.store).__name__}" if lease is not None else "")
     try:
         bot.run()
     except KeyboardInterrupt:
         pass
     finally:
+        if lease is not None:
+            lease.stop()
         api.close()
         if memory:
             memory.close()

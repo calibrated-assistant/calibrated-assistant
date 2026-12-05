@@ -29,6 +29,7 @@ def upd(i, user, text, chat_type="private", chat_id=None):
 class FakeApi:
     def __init__(self, batches=()):
         self.sent, self.batches, self.polled, self.commands, self.typing = [], list(batches), [], None, 0
+        self.markups, self.answered, self.command_sets = [], [], []
 
     def get_me(self):
         return {"username": "othman_calibrated_bot"}
@@ -42,8 +43,12 @@ class FakeApi:
             raise b
         return b
 
-    def send_message(self, chat_id, text):
+    def send_message(self, chat_id, text, reply_markup=None):
         self.sent.append((chat_id, text))
+        self.markups.append(reply_markup)
+
+    def answer_callback(self, callback_id, text=""):
+        self.answered.append(callback_id)
 
     def send_typing(self, chat_id):
         self.typing += 1
@@ -54,8 +59,9 @@ class FakeApi:
     def send_voice(self, chat_id, path, caption=""):
         self.sent.append((chat_id, f"<voice:{path}>"))
 
-    def set_commands(self, commands):
+    def set_commands(self, commands, language_code=None):
         self.commands = commands
+        self.command_sets.append((language_code, commands))
 
     def texts(self):
         return [t for _, t in self.sent]
@@ -177,7 +183,7 @@ def test_api_posts_to_the_bot_url_and_returns_result():
     api = TelegramApi(FAKE_TOKEN, transport=httpx.MockTransport(handler))
     assert api.get_updates(7, timeout=0) == [{"update_id": 5}]
     assert seen["path"] == f"/bot{FAKE_TOKEN}/getUpdates"
-    assert seen["body"]["offset"] == 7 and seen["body"]["allowed_updates"] == ["message"]
+    assert seen["body"]["offset"] == 7 and seen["body"]["allowed_updates"] == ["message", "callback_query"]
 
 
 def test_api_429_carries_retry_after():
@@ -376,7 +382,7 @@ def test_loop_handles_updates_saves_offset_and_survives_api_errors(tmp_path):
     except StopIteration:
         pass
     assert slept == [2] and bot.offsets.load() == 12
-    assert api.polled[-1] == 12 and len(api.sent) == 2 and api.commands
+    assert api.polled[-1] == 12 and len(api.sent) == 2
 
 
 def test_unpaired_start_drains_old_updates_so_an_old_start_cannot_pair(tmp_path):
