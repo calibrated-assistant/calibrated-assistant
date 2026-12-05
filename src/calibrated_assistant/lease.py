@@ -305,17 +305,22 @@ class Lease:
         self.last_error = msg
 
     def release(self) -> None:
-        """Graceful stop: hand the lease over at once."""
+        """Graceful stop: hand the lease over at once (a lost race with our own renewal is simply retried)."""
         if not self._leader:
             return
-        try:
-            data, token = self.store.read()
-            if data and data.get("holder") == self.device:
-                data = {**data, "expires": 0, "offset": max(self._offset, int(data.get("offset") or 0))}
-                self.store.write(data, token)
-                log.info("lease: released")
-        except Exception as e:
-            log.warning("lease release failed (%s)", type(e).__name__)
+        for _ in range(3):
+            try:
+                data, token = self.store.read()
+                if data and data.get("holder") == self.device:
+                    data = {**data, "expires": 0, "offset": max(self._offset, int(data.get("offset") or 0))}
+                    self.store.write(data, token)
+                    log.info("lease: released")
+                break
+            except _CasLost:
+                continue
+            except Exception as e:
+                log.warning("lease release failed (%s)", type(e).__name__)
+                break
         self._leader = False
 
     # -- thread
