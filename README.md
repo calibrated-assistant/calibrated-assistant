@@ -186,6 +186,12 @@ whose `source_kind` is `file` or `url`. The link is stored on the fact (`cites`)
 * Existing facts are linked automatically the first time `othman_memory` is called (and after each sync pull).
   `othman_memory` shows `cited_source`, `facts_linked` and `facts_capped`.
 
+On the Telegram host, non-secret settings (`OTHMAN_SYNC`, `OTHMAN_SYNC_REPO`, `OTHMAN_SYNC_DEVICE`, …) can live in
+`~/.config/calibrated-assistant/sync.env` so a restart keeps sync on. `scripts/telegram_bot.sh` loads that file on
+start. The token stays in the environment as `OTHMAN_SYNC_TOKEN` and is never written to that file.
+The first pull and the initial upload run in the background: MCP `initialize` and `tools/list` do not wait on them.
+Pushes to GitHub go in one commit per batch (Git Data API); a restart never rewrites an event that is already in the repo.
+
 ## Provenance and PDFs
 
 * Every source records **who added it** (`added_by`: claude, telegram, cli) separately from **where the content came

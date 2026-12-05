@@ -177,33 +177,102 @@ def test_bad_event_is_skipped_not_fatal(tmp_path):
 # ------------------------------------------------------------------ GitHub backend (mock transport)
 
 class FakeGitHub:
+    """A tiny GitHub: git refs/trees/blobs/commits, plus the repo metadata and contents fallback."""
+
     def __init__(self, *, private=True):
-        self.files, self.private, self.requests, self.conflicts = {}, private, [], 0
+        self.private, self.requests, self.conflicts = private, [], 0
+        self.files: dict[str, bytes] = {}          # path -> content (the tip)
+        self.blobs: dict[str, bytes] = {}          # sha -> content
+        self.trees: dict[str, list] = {}           # sha -> tree entries
+        self.commits: dict[str, dict] = {}         # sha -> {tree, parents}
+        self.head: str | None = None               # tip commit sha
+        self._n = 0
+
+    def _sha(self, blob: bytes | str) -> str:
+        self._n += 1
+        import hashlib
+        return hashlib.sha1(f"{self._n}:".encode() + (blob if isinstance(blob, bytes) else blob.encode())).hexdigest()
+
+    def _tree_sha(self) -> str | None:
+        if self.head:
+            return self.commits[self.head]["tree"]
+        return None
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         assert request.headers["Authorization"] == f"Bearer {FAKE_TOKEN}"
-        path = request.url.path
+        path, method = request.url.path, request.method
+        body = json.loads(request.content) if request.content else {}
         if path == "/repos/me/othman-knowledge":
             return httpx.Response(200, json={"private": self.private, "permissions": {"push": True}, "default_branch": "main"})
-        if path.endswith("/git/trees/main"):
-            if not self.files:
+        # ---- Git Data API
+        if path.endswith("/git/ref/heads/main") and method == "GET":
+            if not self.head:
+                return httpx.Response(404, json={"message": "Not Found"})
+            return httpx.Response(200, json={"object": {"sha": self.head, "type": "commit"}})
+        if "/git/commits/" in path and method == "GET":
+            sha = path.rsplit("/", 1)[-1]
+            c = self.commits.get(sha)
+            return httpx.Response(200, json=c) if c else httpx.Response(404)
+        if path.endswith("/git/blobs") and method == "POST":
+            content = base64.b64decode(body["content"]) if body.get("encoding") == "base64" else body.get("content", "").encode()
+            sha = self._sha(content)
+            self.blobs[sha] = content
+            return httpx.Response(201, json={"sha": sha})
+        if "/git/blobs/" in path and method == "GET":
+            sha = path.rsplit("/", 1)[-1]
+            if sha not in self.blobs:
+                return httpx.Response(404)
+            return httpx.Response(200, content=self.blobs[sha])
+        if path.endswith("/git/trees") and method == "POST":
+            entries = list(body.get("tree") or [])
+            if body.get("base_tree") and body["base_tree"] in self.trees:
+                by = {e["path"]: e for e in self.trees[body["base_tree"]]}
+                for e in entries:
+                    by[e["path"]] = e
+                entries = list(by.values())
+            sha = self._sha(json.dumps(entries, sort_keys=True))
+            self.trees[sha] = entries
+            return httpx.Response(201, json={"sha": sha})
+        if path.endswith("/git/trees/main") and method == "GET":
+            if not self.head:
                 return httpx.Response(409, json={"message": "Git Repository is empty."})
-            return httpx.Response(200, json={"truncated": False, "tree": [{"path": p, "type": "blob"} for p in self.files]
-                                             + [{"path": "events", "type": "tree"}]})
-        if "/contents/" in path:
+            tree = self.trees[self.commits[self.head]["tree"]]
+            return httpx.Response(200, json={"truncated": False, "tree": tree + [{"path": "events", "type": "tree"}]})
+        if path.endswith("/git/commits") and method == "POST":
+            sha = self._sha(body["message"] + body["tree"])
+            self.commits[sha] = {"sha": sha, "tree": body["tree"], "parents": body.get("parents") or [],
+                                  "message": body["message"]}
+            return httpx.Response(201, json={"sha": sha})
+        if path.endswith("/git/refs/heads/main") and method == "PATCH":
+            if self.conflicts:
+                self.conflicts -= 1
+                return httpx.Response(409, json={"message": "Update is not a fast forward"})
+            wanted, current = body.get("sha"), self.head
+            if current and body.get("force") is False and current not in (self.commits.get(wanted) or {}).get("parents", []):
+                return httpx.Response(409, json={"message": "Update is not a fast forward"})
+            self.head = wanted
+            self._rebuild_files()
+            return httpx.Response(200, json={"object": {"sha": wanted}})
+        if path.endswith("/git/refs") and method == "POST":
+            if self.head:
+                return httpx.Response(422, json={"message": "Reference already exists"})
+            self.head = body["sha"]
+            self._rebuild_files()
+            return httpx.Response(201, json={"object": {"sha": self.head}})
+        # contents API fallback (raw GET)
+        if "/contents/" in path and method == "GET":
             name = path.split("/contents/", 1)[1]
-            if request.method == "GET":
-                return httpx.Response(200, content=self.files[name]) if name in self.files else httpx.Response(404)
-            if request.method == "PUT":
-                if self.conflicts:
-                    self.conflicts -= 1
-                    return httpx.Response(409, json={"message": "is at x but expected y"})
-                if name in self.files:
-                    return httpx.Response(422, json={"message": "sha wasn't supplied"})
-                self.files[name] = base64.b64decode(json.loads(request.content)["content"])
-                return httpx.Response(201, json={})
+            return httpx.Response(200, content=self.files[name]) if name in self.files else httpx.Response(404)
         return httpx.Response(404)
+
+    def _rebuild_files(self):
+        self.files = {}
+        if not self.head:
+            return
+        for e in self.trees[self.commits[self.head]["tree"]]:
+            if e.get("type") == "blob":
+                self.files[e["path"]] = self.blobs[e["sha"]]
 
 
 def gh(fake, **kw):
@@ -220,8 +289,14 @@ def test_github_backend_append_only_roundtrip(tmp_path):
     fake.conflicts = 2                                         # another writer moved the branch twice
     a.note_put(a_notes.add("second fact"))
     assert len(fake.files) == 2 and all(n.startswith("events/") for n in fake.files)
+    commits = [r for r in fake.requests if r.url.path.endswith("/git/commits") and r.method == "POST"]
+    assert len(commits) >= 1
     assert backend.put_new(next(iter(fake.files)), b"overwrite?") is False   # never overwrites
     assert not any(r.method == "DELETE" for r in fake.requests)
+    # a second start with the same outbox does not add a third file
+    n_before = len(fake.files)
+    a.flush()
+    assert len(fake.files) == n_before
     b, _, b_notes = device(tmp_path, "box", gh(fake))
     b.pull(force=True)
     assert sorted(n.fact for n in b_notes.list()) == ["second fact", "shared through a private repo"]
@@ -299,3 +374,117 @@ def test_an_edit_after_seeing_a_newer_version_wins_even_with_a_slow_clock(tmp_pa
     a.note_put(a_notes.update(n.id, fact="corrected on the PC afterwards"))
     b.pull(force=True)
     assert b_notes.get(n.id).fact == "corrected on the PC afterwards"
+
+
+def test_many_events_go_in_one_commit_and_a_restart_does_not_duplicate(tmp_path):
+    fake = FakeGitHub()
+    backend = gh(fake)
+    a, _, a_notes = device(tmp_path, "pc", backend)
+    for i in range(8):
+        a._publish("note.put", f"note:n-{i}", a_notes.add(f"fact number {i} about agents").to_dict(), flush=False)
+    n_commits = lambda: sum(1 for r in fake.requests if r.url.path.endswith("/git/commits") and r.method == "POST")
+    assert a.status()["pending_push"] == 8
+    assert a.flush() == 8 and n_commits() == 1 and len(fake.files) == 8
+    # outbox already empty: a second flush is a no-op
+    assert a.flush() == 0 and n_commits() == 1
+    # simulate a crash that left the files in the outbox *and* already on the remote
+    # (copy the event bytes back into the outbox under the same names)
+    for name, data in list(fake.files.items()):
+        (a.outbox / name.rsplit("/", 1)[-1]).write_bytes(data)
+    assert a.flush() == 8 and n_commits() == 1 and len(fake.files) == 8   # no new commit, no new files
+    b, _, b_notes = device(tmp_path, "box", gh(fake))
+    b.pull(force=True)
+    assert b_notes.count() == 8
+
+
+def test_batch_push_retries_on_non_fast_forward(tmp_path):
+    fake = FakeGitHub()
+    backend = gh(fake)
+    a, _, a_notes = device(tmp_path, "pc", backend)
+    fake.conflicts = 2
+    a.note_put(a_notes.add("one"))
+    a.note_put(a_notes.add("two"))
+    # both facts made it, even though the first batch (or two) was told the tip had moved
+    assert sorted(n.fact for n in a_notes.list()) == ["one", "two"]
+    assert len(fake.files) == 2
+    patches = [r for r in fake.requests if r.method == "PATCH" and r.url.path.endswith("/git/refs/heads/main")]
+    # at least one 409 was retried (conflicts were consumed)
+    assert fake.conflicts == 0 and patches
+
+
+def test_build_sync_does_not_block_on_the_first_pull(tmp_path):
+    """MCP initialize has ~10s. The first pull must not run on the calling thread."""
+    import threading, time
+    released = threading.Event()
+
+    class Slow(DirBackend):
+        def list(self):
+            released.wait(timeout=5)
+            return super().list()
+
+        def put_many(self, items):
+            released.wait(timeout=5)
+            return super().put_many(items)
+
+    shared = Slow(tmp_path / "shared")
+    lib, notes = Library(tmp_path / "b"), Notes(tmp_path / "n.sqlite3")
+    notes.add("already here")
+    t0 = time.monotonic()
+    store = SyncedStore(shared, library=lib, notes=notes, state_dir=tmp_path / "s", device="pc", min_interval=0)
+    store.start()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0 and store.status()["starting"] is True and store.status()["pending_push"] in (0, 1)
+    # initialize / tools/list must not wait
+    assert store.pull() == 0
+    released.set()
+    store._join_start(3)
+    store.pull(force=True)
+    assert store.status()["starting"] is False
+    # the local fact was published once the background pull ran
+    assert any(shared.list())
+
+
+
+def test_mcp_initialize_does_not_wait_for_sync(tmp_path, monkeypatch):
+    import os, threading, time
+    from tests.test_mcp_server import make, rpc
+    from calibrated_assistant.books import Library
+    from calibrated_assistant.notes import Notes
+    from calibrated_assistant.sync import DirBackend, SyncedStore
+
+    released = threading.Event()
+
+    class Slow(DirBackend):
+        def list(self):
+            released.wait(timeout=5)
+            return super().list()
+
+        def put_many(self, items):
+            released.wait(timeout=5)
+            return super().put_many(items)
+
+    env = {"OTHMAN_SYNC": "dir", "OTHMAN_SYNC_DIR": str(tmp_path / "shared"),
+           "OTHMAN_SYNC_DEVICE": "pc", "OTHMAN_DATA_DIR": str(tmp_path / "data")}
+    # build_sync will construct a real DirBackend; wrap start so the first pull is slow
+    import calibrated_assistant.sync as syn
+    real_start = syn.SyncedStore.start
+    def start(self, *a, **k):
+        self.backend = Slow(tmp_path / "shared")
+        return real_start(self, *a, **k)
+    monkeypatch.setattr(syn.SyncedStore, "start", start)
+    monkeypatch.setenv("OTHMAN_SYNC", "dir")
+    monkeypatch.setenv("OTHMAN_SYNC_DIR", str(tmp_path / "shared"))
+    monkeypatch.setenv("OTHMAN_SYNC_DEVICE", "pc")
+    monkeypatch.setenv("OTHMAN_DATA_DIR", str(tmp_path / "data"))
+    lib, notes = Library(tmp_path / "b"), Notes(tmp_path / "n.sqlite3")
+    store = syn.build_sync(env, library=lib, notes=notes, state_dir=tmp_path / "s")
+    from tests.test_mcp_server import make
+    d, svc = make(library=lib, notes=notes)
+    svc.sync = store
+    t0 = time.monotonic()
+    r = rpc(d, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude"}})
+    elapsed = time.monotonic() - t0
+    assert "result" in r and elapsed < 1.0
+    listed = rpc(d, "tools/list")
+    assert "result" in listed and elapsed < 1.0
+    released.set()

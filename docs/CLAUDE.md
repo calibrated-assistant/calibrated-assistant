@@ -84,6 +84,12 @@ whose `source_kind` is `file` or `url`. The link is stored on the fact (`cites`)
 * The same text under another file (for example `paper.pdf` and the `paper.txt` extracted from it) is refused as a
   duplicate with the id of the copy already in the library. To swap one for the other, remove that id first.
 
+On the Telegram host, non-secret settings (`OTHMAN_SYNC`, `OTHMAN_SYNC_REPO`, `OTHMAN_SYNC_DEVICE`, …) can live in
+`~/.config/calibrated-assistant/sync.env` so a restart keeps sync on. `scripts/telegram_bot.sh` loads that file on
+start. The token stays in the environment as `OTHMAN_SYNC_TOKEN` and is never written to that file.
+The first pull and the initial upload run in the background: MCP `initialize` and `tools/list` do not wait on them.
+Pushes to GitHub go in one commit per batch (Git Data API); a restart never rewrites an event that is already in the repo.
+
 ## A. Claude Desktop (local, stdio)
 
 Claude Desktop starts the server on your computer (`claude_desktop_config.json`). It does not use your shell PATH, so give the

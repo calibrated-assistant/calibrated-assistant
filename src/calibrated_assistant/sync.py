@@ -59,6 +59,10 @@ class SyncError(RuntimeError):
     pass
 
 
+class _Retry(SyncError):
+    """The tip moved; the caller should reload the tree and try the batch again."""
+
+
 def _scrub(text) -> str:
     return _TOKEN_SHAPE.sub("[redacted]", str(text))
 
@@ -81,6 +85,8 @@ class Backend(Protocol):
     def list(self) -> list[str]: ...
     def get(self, name: str) -> bytes: ...
     def put_new(self, name: str, data: bytes) -> bool: ...   # False if the name already exists
+    def put_many(self, items: list[tuple[str, bytes]]) -> list[str]: ...  # names that are now on the store
+    def get_many(self, names: list[str]) -> dict[str, bytes]: ...
 
 
 class DirBackend:
@@ -107,6 +113,21 @@ class DirBackend:
             f.write(data)
         return True
 
+    def put_many(self, items: list[tuple[str, bytes]]) -> list[str]:
+        done = []
+        for name, data in items:
+            self.put_new(name, data)   # False = already there: also done
+            done.append(name)
+        return done
+
+    def get_many(self, names: list[str]) -> dict[str, bytes]:
+        out = {}
+        for n in names:
+            path = self.root / n
+            if path.is_file():
+                out[n] = path.read_bytes()
+        return out
+
 
 class GitHubBackend:
     """A private repo as an append-only store. GET to list/read, PUT (create-only) to write. No deletes, no force."""
@@ -120,6 +141,8 @@ class GitHubBackend:
             raise SyncError("OTHMAN_SYNC_TOKEN is not set")
         self.repo, self.branch, self.api = repo, branch, api.rstrip("/")
         self.retries, self._sleep = retries, sleep
+        self._tree: dict[str, dict] | None = None   # path -> {sha, size?} from the last listing
+        self._blobs: dict[str, bytes] = {}          # sha -> content, filled by get_many
         self._http = httpx.Client(timeout=timeout, transport=transport, follow_redirects=False, headers={
             "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "othman-sync"})
@@ -146,43 +169,158 @@ class GitHubBackend:
             raise SyncError("the sync token cannot write to the repository")
         return {"private": True, "default_branch": d.get("default_branch")}
 
-    def list(self) -> list[str]:
+    def _load_tree(self) -> dict[str, dict]:
         r = self._req("GET", f"{self.api}/repos/{self.repo}/git/trees/{self.branch}", params={"recursive": "1"})
         if r.status_code in (404, 409):          # empty repository or no branch yet
-            return []
+            self._tree = {}
+            return self._tree
         if r.status_code != 200:
             raise SyncError(f"listing failed (HTTP {r.status_code})")
         d = r.json()
         if d.get("truncated"):
             log.warning("sync: tree listing truncated by GitHub; some events may be read on a later pull")
-        return sorted(t["path"] for t in d.get("tree") or []
-                      if t.get("type") == "blob" and str(t.get("path", "")).startswith(EVENT_DIR + "/"))
+        self._tree = {t["path"]: t for t in d.get("tree") or [] if t.get("type") == "blob"}
+        return self._tree
+
+    def list(self) -> list[str]:
+        tree = self._load_tree()
+        return sorted(p for p in tree if p.startswith(EVENT_DIR + "/"))
 
     def get(self, name: str) -> bytes:
-        r = self._req("GET", f"{self.api}/repos/{self.repo}/contents/{name}", params={"ref": self.branch},
-                      headers={"Accept": "application/vnd.github.raw"})
-        if r.status_code != 200:
-            raise SyncError(f"read failed (HTTP {r.status_code})")
-        return r.content
+        got = self.get_many([name])
+        if name not in got:
+            raise SyncError(f"read failed (missing {name})")
+        return got[name]
+
+    def get_many(self, names: list[str]) -> dict[str, bytes]:
+        """Fetch many event files. Uses the cached tree's blob SHAs so each file is one blob GET, not a contents GET."""
+        if not names:
+            return {}
+        tree = self._tree if self._tree is not None else self._load_tree()
+        out: dict[str, bytes] = {}
+        for name in names:
+            info = tree.get(name)
+            sha = (info or {}).get("sha")
+            if sha and sha in self._blobs:
+                out[name] = self._blobs[sha]
+                continue
+            if sha:
+                r = self._req("GET", f"{self.api}/repos/{self.repo}/git/blobs/{sha}",
+                              headers={"Accept": "application/vnd.github.raw"})
+                if r.status_code == 200:
+                    self._blobs[sha] = r.content
+                    out[name] = r.content
+                    continue
+            # fallback: contents API (raw). Used when the tree has no sha for this path.
+            r = self._req("GET", f"{self.api}/repos/{self.repo}/contents/{name}", params={"ref": self.branch},
+                          headers={"Accept": "application/vnd.github.raw"})
+            if r.status_code == 200:
+                out[name] = r.content
+        return out
 
     def put_new(self, name: str, data: bytes) -> bool:
-        body = {"message": f"othman sync: {name.rsplit('/', 1)[-1]}", "branch": self.branch,
-                "content": base64.b64encode(data).decode()}
+        """True if this call created the file; False if the name was already on the store."""
+        try:
+            present = set((self._tree if self._tree is not None else self._load_tree()).keys())
+        except SyncError:
+            present = set()
+        if name in present:
+            return False
+        return name in self.put_many([(name, data)])
+
+    def put_many(self, items: list[tuple[str, bytes]]) -> list[str]:
+        """One git commit for the whole batch. Existing paths are left alone (create-only). Empty input -> []."""
+        if not items:
+            return []
+        # drop names already on the tip so a restart never rewrites an event
+        try:
+            present = set((self._tree if self._tree is not None else self._load_tree()).keys())
+        except SyncError:
+            present = set()
+        fresh = [(n, d) for n, d in items if n not in present]
+        already = [n for n, _ in items if n in present]
+        if not fresh:
+            return already
+        last_err = "write failed"
         for attempt in range(self.retries + 1):
-            r = self._req("PUT", f"{self.api}/repos/{self.repo}/contents/{name}", json=body)
+            try:
+                self._commit_batch(fresh)
+                self._tree = None   # tip moved
+                self._blobs.clear()
+                return already + [n for n, _ in fresh]
+            except _Retry as e:
+                last_err = str(e)
+                if attempt >= self.retries:
+                    break
+                self._sleep(min(8.0, 0.5 * 2 ** attempt))
+                self._tree = None
+                continue
+        raise SyncError(last_err)
+
+    def _head(self) -> tuple[str | None, str | None]:
+        """(commit sha, tree sha) of the branch, or (None, None) if the branch does not exist yet."""
+        r = self._req("GET", f"{self.api}/repos/{self.repo}/git/ref/heads/{self.branch}")
+        if r.status_code in (404, 409):
+            return None, None
+        if r.status_code != 200:
+            raise SyncError(f"read ref failed (HTTP {r.status_code})")
+        sha = (r.json().get("object") or {}).get("sha")
+        if not sha:
+            return None, None
+        c = self._req("GET", f"{self.api}/repos/{self.repo}/git/commits/{sha}")
+        if c.status_code != 200:
+            raise SyncError(f"read commit failed (HTTP {c.status_code})")
+        tree = c.json().get("tree")
+        tree_sha = tree.get("sha") if isinstance(tree, dict) else tree
+        return sha, tree_sha
+
+    def _commit_batch(self, items: list[tuple[str, bytes]]) -> None:
+        parent, base_tree = self._head()
+        entries = []
+        for name, data in items:
+            r = self._req("POST", f"{self.api}/repos/{self.repo}/git/blobs",
+                          json={"content": base64.b64encode(data).decode(), "encoding": "base64"})
+            if r.status_code not in (200, 201):
+                if r.status_code in (409, 422, 429, 500, 502, 503):
+                    raise _Retry(f"blob failed (HTTP {r.status_code})")
+                raise SyncError(f"blob failed (HTTP {r.status_code})")
+            entries.append({"path": name, "mode": "100644", "type": "blob", "sha": r.json()["sha"]})
+        tree_body: dict = {"tree": entries}
+        if base_tree:
+            tree_body["base_tree"] = base_tree
+        r = self._req("POST", f"{self.api}/repos/{self.repo}/git/trees", json=tree_body)
+        if r.status_code not in (200, 201):
+            if r.status_code in (409, 422, 429, 500, 502, 503):
+                raise _Retry(f"tree failed (HTTP {r.status_code})")
+            raise SyncError(f"tree failed (HTTP {r.status_code})")
+        tree_sha = r.json()["sha"]
+        n = len(items)
+        message = f"othman sync: {n} event{'s' if n != 1 else ''}"
+        commit_body: dict = {"message": message, "tree": tree_sha, "parents": [parent] if parent else []}
+        r = self._req("POST", f"{self.api}/repos/{self.repo}/git/commits", json=commit_body)
+        if r.status_code not in (200, 201):
+            if r.status_code in (409, 422, 429, 500, 502, 503):
+                raise _Retry(f"commit failed (HTTP {r.status_code})")
+            raise SyncError(f"commit failed (HTTP {r.status_code})")
+        new_sha = r.json()["sha"]
+        if parent:
+            r = self._req("PATCH", f"{self.api}/repos/{self.repo}/git/refs/heads/{self.branch}",
+                          json={"sha": new_sha, "force": False})
             if r.status_code in (200, 201):
-                return True
-            if r.status_code == 422:             # a file with that name exists: never overwrite it
-                return False
-            if r.status_code == 404 and attempt == 0:
-                # an empty repo has no branch yet; create the first file without a branch
-                body.pop("branch", None)
-                continue
-            if r.status_code in (409, 429, 500, 502, 503) and attempt < self.retries:
-                self._sleep(min(8.0, 0.5 * 2 ** attempt))   # another writer moved the branch: retry
-                continue
-            raise SyncError(f"write failed (HTTP {r.status_code})")
-        raise SyncError("write failed after retries")
+                return
+            if r.status_code in (409, 422):      # non-fast-forward: another writer moved the tip
+                raise _Retry(f"ref update not fast-forward (HTTP {r.status_code})")
+            if r.status_code in (429, 500, 502, 503):
+                raise _Retry(f"ref update failed (HTTP {r.status_code})")
+            raise SyncError(f"ref update failed (HTTP {r.status_code})")
+        # first commit on an empty repo: create the branch
+        r = self._req("POST", f"{self.api}/repos/{self.repo}/git/refs",
+                      json={"ref": f"refs/heads/{self.branch}", "sha": new_sha})
+        if r.status_code in (200, 201):
+            return
+        if r.status_code in (409, 422):          # someone else created the branch first
+            raise _Retry(f"ref create not fast-forward (HTTP {r.status_code})")
+        raise SyncError(f"ref create failed (HTTP {r.status_code})")
 
 
 # ---------------------------------------------------------------- the synced store
@@ -220,6 +358,36 @@ class SyncedStore:
             self.state["device"] = _slug(f"{socket.gethostname()}-{secrets.token_hex(2)}")
         self._save()
         self.last_error: str | None = None
+        self._bg: threading.Thread | None = None
+        self._started = False
+
+    def start(self, *, check=None) -> None:
+        """Kick the first pull (and an optional backend.check) in a background thread.
+
+        MCP initialize and tools/list must not wait on this. Later pull()/flush() join the
+        in-flight start briefly; they never run a second bootstrap in parallel.
+        """
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+
+        def run():
+            try:
+                if callable(check):
+                    check()
+                self.pull(force=True)
+            except Exception as e:
+                self.last_error = _scrub(e)
+                log.warning("sync: first pull failed (%s); will retry on the next read", self.last_error)
+
+        self._bg = threading.Thread(target=run, name="othman-sync", daemon=True)
+        self._bg.start()
+
+    def _join_start(self, timeout: float = 1.5) -> None:
+        t = self._bg
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
 
     # ---- state
     def _load(self) -> dict:
@@ -251,7 +419,7 @@ class SyncedStore:
         return cur is None or list(ver) > list(cur)
 
     # ---- writes (local first, then publish)
-    def _publish(self, kind: str, key: str, data: dict) -> dict:
+    def _publish(self, kind: str, key: str, data: dict, *, flush: bool = True) -> dict:
         with self._lock:
             dt = self.now()
             # hybrid clock: an edit made after seeing a version is always newer than it, even if this
@@ -268,7 +436,8 @@ class SyncedStore:
             self.state["versions"][key] = _version(ev)
             (self.outbox / name.rsplit("/", 1)[-1]).write_bytes(encode_event(ev))
             self._save()
-            self.flush()
+            if flush:
+                self.flush()
             return ev
 
     def source_put(self, meta: BookMeta) -> dict | None:
@@ -287,39 +456,59 @@ class SyncedStore:
         return self._publish("note.del", f"note:{note_id}", {})
 
     def flush(self) -> int:
-        """Push everything waiting in the outbox. Returns how many were sent."""
-        sent = 0
+        """Push everything waiting in the outbox in one batch. Returns how many were sent.
+
+        A name that is already on the remote is treated as done (a restart never duplicates an event).
+        A failed batch leaves every remaining file in the outbox.
+        """
         with self._lock:
-            for path in sorted(self.outbox.glob("*.json.gz")):
-                name = f"{EVENT_DIR}/{path.name}"
-                try:
-                    self.backend.put_new(name, path.read_bytes())   # False = already there: also done
-                except SyncError as e:
-                    self.last_error = _scrub(e)
-                    log.warning("sync: push postponed (%s)", self.last_error)
-                    break
-                except Exception as e:  # never lose the event: it stays in the outbox
-                    self.last_error = type(e).__name__
-                    log.warning("sync: push postponed (%s)", self.last_error)
-                    break
-                path.unlink(missing_ok=True)
+            paths = sorted(self.outbox.glob("*.json.gz"))
+            if not paths:
+                return 0
+            items = [(f"{EVENT_DIR}/{p.name}", p.read_bytes()) for p in paths]
+            by_name = {n: p for n, p in zip((n for n, _ in items), paths)}
+            try:
+                if hasattr(self.backend, "put_many"):
+                    done = list(self.backend.put_many(items))
+                else:
+                    done = []
+                    for name, data in items:
+                        self.backend.put_new(name, data)
+                        done.append(name)
+            except SyncError as e:
+                self.last_error = _scrub(e)
+                log.warning("sync: push postponed (%s)", self.last_error)
+                return 0
+            except Exception as e:  # never lose the event: it stays in the outbox
+                self.last_error = type(e).__name__
+                log.warning("sync: push postponed (%s)", self.last_error)
+                return 0
+            sent = 0
+            for name in done:
+                path = by_name.get(name)
+                if path is not None:
+                    path.unlink(missing_ok=True)
                 if name not in self.state["applied"]:
                     self.state["applied"].append(name)
                 sent += 1
             if sent:
                 self._save()
-        return sent
+            return sent
 
     # ---- reads
     def pull(self, *, force: bool = False) -> int:
         """Apply remote events not seen yet. Throttled to one listing per min_interval seconds."""
+        if threading.current_thread() is not self._bg:
+            self._join_start(1.5 if force else 0.2)
+            if self._bg is not None and self._bg.is_alive():
+                return 0          # first pull still running; answer from the local copy
         with self._lock:
             if not force and self.clock() - self._last_pull < self.min_interval:
                 return 0
             self._last_pull = self.clock()
-            self.flush()
             if not self.state.get("bootstrapped"):
                 self.bootstrap()
+            self.flush()
             try:
                 names = self.backend.list()
             except Exception as e:
@@ -329,9 +518,28 @@ class SyncedStore:
             applied = set(self.state["applied"])
             todo = [n for n in names if n not in applied and _NAME.match(n)]
             n_applied = 0
-            for name in todo:
+            blobs: dict[str, bytes] = {}
+            if todo:
                 try:
-                    ev = decode_event(self.backend.get(name))
+                    if hasattr(self.backend, "get_many"):
+                        blobs = self.backend.get_many(todo)
+                    else:
+                        blobs = {n: self.backend.get(n) for n in todo}
+                except Exception as e:
+                    self.last_error = _scrub(e)
+                    log.warning("sync: pull skipped (%s)", self.last_error)
+                    return 0
+            for name in todo:
+                raw = blobs.get(name)
+                if raw is None:
+                    try:
+                        raw = self.backend.get(name)
+                    except Exception as e:
+                        self.last_error = _scrub(e)
+                        log.warning("sync: could not read an event (%s); will retry", self.last_error)
+                        continue
+                try:
+                    ev = decode_event(raw)
                 except Exception as e:
                     self.last_error = _scrub(e)
                     log.warning("sync: could not read an event (%s); will retry", self.last_error)
@@ -386,19 +594,22 @@ class SyncedStore:
             if self.library is not None:
                 for b in self.library.list():
                     if f"source:{b.id}" not in self.state["versions"]:
-                        self.source_put(b)
+                        self._publish("source.put", f"source:{b.id}",
+                                      {"meta": asdict(b), "chunks": [list(c) for c in self.library.chunks_of(b.id)]},
+                                      flush=False)
                         n += 1
             if self.notes is not None:
                 for note in self.notes.list(limit=5000):
                     if f"note:{note.id}" not in self.state["versions"]:
-                        self.note_put(note)
+                        self._publish("note.put", f"note:{note.id}", note.to_dict(), flush=False)
                         n += 1
         return n
 
     def status(self) -> dict:
+        starting = bool(self._bg is not None and self._bg.is_alive())
         return {"enabled": True, "device": self.device, "applied_events": len(self.state["applied"]),
                 "pending_push": len(list(self.outbox.glob("*.json.gz"))), "last_error": self.last_error,
-                "backend": type(self.backend).__name__}
+                "backend": type(self.backend).__name__, "starting": starting}
 
 
 # ---------------------------------------------------------------- wiring
@@ -423,12 +634,12 @@ def build_sync(env=None, *, library: Library | None, notes: Notes | None,
         elif mode == "github":
             backend = GitHubBackend(env.get("OTHMAN_SYNC_REPO", ""), env.get("OTHMAN_SYNC_TOKEN", ""),
                                     branch=env.get("OTHMAN_SYNC_BRANCH") or "main")
-            backend.check()
+            # check() and the first pull run in the background so MCP initialize is not blocked
         else:
             raise SyncError(f"unknown OTHMAN_SYNC mode: {mode}")
         store = SyncedStore(backend, library=library, notes=notes, state_dir=state_dir,
                             device=env.get("OTHMAN_SYNC_DEVICE"), min_interval=interval)
-        store.pull(force=True)
+        store.start(check=getattr(backend, "check", None))
         log.info("sync on (%s, device %s)", type(backend).__name__, store.device)
         return store
     except Exception as e:
