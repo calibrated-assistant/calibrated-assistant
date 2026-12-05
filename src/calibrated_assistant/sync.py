@@ -143,7 +143,9 @@ class GitHubBackend:
         self.retries, self._sleep = retries, sleep
         self._tree: dict[str, dict] | None = None   # path -> {sha, size?} from the last listing
         self._blobs: dict[str, bytes] = {}          # sha -> content, filled by get_many
-        self._http = httpx.Client(timeout=timeout, transport=transport, follow_redirects=False, headers={
+        self._http = httpx.Client(timeout=httpx.Timeout(connect=min(10.0, float(timeout)), read=float(timeout),
+                                                      write=min(10.0, float(timeout)), pool=10.0),
+                            transport=transport, follow_redirects=False, headers={
             "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "othman-sync"})
 

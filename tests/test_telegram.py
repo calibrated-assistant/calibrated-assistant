@@ -477,3 +477,92 @@ def test_analyze_english_and_http_read_tools_include_them(tmp_path):
     from calibrated_assistant.mcp_server import visible_tools
     http_names = {t["name"] for t in visible_tools(False)}
     assert {"othman_analyze", "othman_inspire"} <= http_names
+
+
+def test_every_telegram_call_has_a_hard_timeout_and_getupdates_disables_keepalive():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"ok": True, "result": {"username": "othman_calibrated_bot"} if request.url.path.endswith("getMe") else []})
+
+    api = TelegramApi(FAKE_TOKEN, transport=httpx.MockTransport(handler))
+    api.get_me()
+    api.get_updates(None, timeout=25)
+    # the getUpdates request asked Telegram to long-poll at most 25s, and used Connection: close
+    poll = [r for r in seen if r.url.path.endswith("getUpdates")][0]
+    assert json.loads(poll.content)["timeout"] == 25
+    assert poll.headers.get("Connection", "").lower() == "close"
+    # the Timeout helper used for every call always caps connect
+    to = tb._http_timeout(35)
+    assert to.connect == 10.0 and to.read == 35.0
+
+
+def test_timeout_or_connection_error_rebuilds_the_http_client():
+    n = {"i": 0}
+
+    def handler(request):
+        n["i"] += 1
+        if n["i"] == 1:
+            raise httpx.ReadTimeout("idle")
+        return httpx.Response(200, json={"ok": True, "result": {"ok": True}})
+
+    api = TelegramApi(FAKE_TOKEN, transport=httpx.MockTransport(handler))
+    first = api._http
+    with pytest.raises(TelegramError) as e:
+        api.get_me()
+    assert "ReadTimeout" in str(e.value) and api.rebuilds == 1 and api._http is not first
+    # a later call uses the new client
+    assert api.get_me() == {"ok": True}
+
+
+def test_watchdog_rebuilds_after_90s_and_exits_after_3_minutes(tmp_path):
+    clock = [0.0]
+    bot, api, _ = make_bot(tmp_path, batches=[
+        TelegramError("getUpdates", None, "ReadTimeout"),
+        TelegramError("getUpdates", None, "ReadTimeout"),
+        TelegramError("getUpdates", None, "ReadTimeout"),
+    ], clock=lambda: clock[0])
+    slept = []
+
+    def sleep(s):
+        slept.append(s)
+        clock[0] += s
+
+    bot.sleep = sleep
+    # FakeApi has no rebuild; give it one
+    api.rebuilds = 0
+    api.rebuild = lambda: setattr(api, "rebuilds", api.rebuilds + 1)
+    # first failure at t=0, retry sleeps backoff starting at 5s? retry_after is None, status is None -> backoff 1 then 2…
+    # jump the clock past 90s on the second loop so the watchdog rebuilds, then past 180s to exit
+    # Drive it: start, first get_updates raises (t=0), sleep 1, t=1; we need last_ok to age.
+    # After first failure last_ok is still 0. Set clock to 91 before the next iteration.
+    original_get = api.get_updates
+    calls = {"n": 0}
+
+    def gated(offset, timeout=25):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            clock[0] = 91
+        elif calls["n"] == 3:
+            clock[0] = 181
+        return original_get(offset, timeout)
+
+    api.get_updates = gated
+    with pytest.raises(SystemExit) as e:
+        bot.run()
+    assert e.value.code == 2
+    assert api.rebuilds >= 1
+
+
+def test_handled_message_is_logged_without_content(tmp_path, caplog):
+    bot, api, _ = make_bot(tmp_path)
+    with caplog.at_level("INFO", logger="calibrated_assistant.telegram_bot"):
+        bot.handle_update(upd(42, OWNER, "secret token ghp_shouldneverappearXXXX"))
+        bot2, _, _ = make_bot(tmp_path / "b")
+        bot2.handle_update({"update_id": 43, "message": {"chat": {"id": 1, "type": "private"}, "from": OWNER,
+                                                         "voice": {"file_id": "AAA", "duration": 200}}})
+    joined = " ".join(r.getMessage() for r in caplog.records)
+    assert "update=42" in joined and "type=text" in joined and "ms=" in joined
+    assert "update=43" in joined and "type=voice" in joined
+    assert "secret token" not in joined and "ghp_" not in joined and "AAA" not in joined

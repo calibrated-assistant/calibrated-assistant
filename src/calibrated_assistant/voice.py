@@ -99,7 +99,7 @@ def transcribe(path: Path, *, api_key: str, timeout: float = 45.0,
         raise VoiceError("too_long")
     last = VoiceError("transcribe_failed")
     headers = {"Authorization": f"Bearer {api_key}"}
-    with httpx.Client(timeout=timeout, transport=transport) as http:
+    with httpx.Client(timeout=httpx.Timeout(connect=10.0, read=timeout, write=10.0, pool=10.0), transport=transport) as http:
         for model in WHISPER_MODELS:
             try:
                 with open(path, "rb") as f:

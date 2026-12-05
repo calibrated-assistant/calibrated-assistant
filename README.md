@@ -142,6 +142,8 @@ for Arabic (Jordanian, the closest official locale to Levantine) and `en-US-Andr
 as OGG/Opus with ffmpeg. `/voice on` also sends a voice note in reply to typed messages; the default is off for text
 and on for incoming voice. Voice notes longer than two minutes are refused.
 
+The bot process is supervised by `scripts/telegram_bot.sh`: a small restart loop brings it back if the poll watchdog exits (no successful `getUpdates` for 3 minutes). Every Telegram HTTP call has a hard connect timeout (10s) and a read timeout; `getUpdates` long-polls at most 25s and does not reuse keep-alive connections, so a proxy that drops an idle socket cannot hang the bot forever.
+
 ## Use Othman from Claude (MCP server)
 
 `calibrated-assistant-mcp` makes Othman an MCP **server** so Claude (Desktop, claude.ai, mobile) can use him as a tool while

@@ -117,7 +117,9 @@ class OpenAICompatModel:
         self.name = f"{base_url.split('//')[1].split('/')[0]}:{model}"
         self.max_tokens, self.retries, self.backoff = max_tokens, retries, backoff
         self.parse_retries, self._sleep = parse_retries, sleep
-        self._http = httpx.Client(timeout=60.0, transport=transport)
+        self._http = httpx.Client(
+            timeout=httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0),
+            transport=transport)
 
     def _call(self, system: str, user: str, raws: list, *, messages: list | None = None, json_mode: bool = True,
               temperature: float = 0, max_tokens: int | None = None) -> str:

@@ -73,6 +73,10 @@ RATE_MAX, RATE_WINDOW = 12, 60.0   # at most 12 messages per minute from the own
 REFUSAL_EVERY = 60.0         # a stranger is answered at most once per minute
 POOL_CACHE_SECONDS = 600
 POLL_SECONDS = 25
+CONNECT_TIMEOUT = 10.0          # a hung proxy must not block connect forever
+CALL_TIMEOUT = 20.0             # ordinary Bot API calls (getMe, sendMessage, …)
+WATCHDOG_STALE = 90.0           # no successful getUpdates for this long -> rebuild the HTTP client
+WATCHDOG_STUCK = 180.0          # the poll loop itself has not returned for this long -> exit, supervisor restarts
 READ_ONLY_TOOLS = frozenset({"mizan_pool", "mizan_get_passport", "mizan_status"})
 
 
@@ -125,11 +129,38 @@ class TelegramError(RuntimeError):
         self.method, self.status, self.retry_after = method, status, retry_after
 
 
+def _http_timeout(read: float) -> httpx.Timeout:
+    """Every call has a connect cap and a read cap. A proxy that goes silent must not hang us forever."""
+    return httpx.Timeout(connect=CONNECT_TIMEOUT, read=read, write=CONNECT_TIMEOUT, pool=CONNECT_TIMEOUT)
+
+
 class TelegramApi:
     def __init__(self, token: str, *, base: str = "https://api.telegram.org",
-                 transport: httpx.BaseTransport | None = None, timeout: float = POLL_SECONDS + 20):
-        self._prefix = f"{base.rstrip('/')}/bot{token}/"
-        self._http = httpx.Client(timeout=timeout, transport=transport)
+                 transport: httpx.BaseTransport | None = None, timeout: float | None = None):
+        self._base = base.rstrip("/")
+        self._token = token
+        self._prefix = f"{self._base}/bot{token}/"
+        self._transport = transport
+        # Default client timeout is for ordinary calls; getUpdates always passes its own (poll + 10s).
+        self._timeout = _http_timeout(float(timeout if timeout is not None else CALL_TIMEOUT))
+        self._http = self._new_client()
+        self.rebuilds = 0
+
+    def _new_client(self) -> httpx.Client:
+        # The default client is used for short calls. getUpdates uses a one-off client with Connection: close
+        # so a proxy cannot keep a dead long-poll socket in the pool.
+        return httpx.Client(timeout=self._timeout, transport=self._transport)
+
+    def rebuild(self) -> None:
+        """Drop pooled connections. Used after a timeout or a stale long poll."""
+        old = self._http
+        self._http = self._new_client()
+        self.rebuilds += 1
+        try:
+            old.close()
+        except Exception:
+            pass
+        log.warning("telegram HTTP client rebuilt (pooled connections dropped)")
 
     def __repr__(self) -> str:
         return "TelegramApi(<token hidden>)"
@@ -137,10 +168,16 @@ class TelegramApi:
     def close(self) -> None:
         self._http.close()
 
-    def call(self, method: str, params: dict | None = None, *, timeout: float | None = None):
+    def call(self, method: str, params: dict | None = None, *, timeout: float | None = None,
+             client: httpx.Client | None = None):
+        http = client or self._http
+        # Always pass an explicit timeout so a call can never inherit an infinite default.
+        to = _http_timeout(float(timeout if timeout is not None else CALL_TIMEOUT))
         try:
-            r = self._http.post(self._prefix + method, json=params or {}, **({"timeout": timeout} if timeout else {}))
+            r = http.post(self._prefix + method, json=params or {}, timeout=to)
         except httpx.HTTPError as e:   # str(e) can contain the URL: keep only the class name
+            if client is None and isinstance(e, (httpx.TimeoutException, httpx.TransportError, httpx.RemoteProtocolError)):
+                self.rebuild()
             raise TelegramError(method, None, type(e).__name__) from None
         try:
             data = r.json()
@@ -152,13 +189,24 @@ class TelegramApi:
         return data.get("result")
 
     def get_me(self) -> dict:
-        return self.call("getMe")
+        return self.call("getMe", timeout=CALL_TIMEOUT)
 
     def get_updates(self, offset: int | None, timeout: int = POLL_SECONDS) -> list[dict]:
-        p: dict = {"timeout": timeout, "allowed_updates": ["message"]}
+        poll = max(0, min(int(timeout), POLL_SECONDS))
+        p: dict = {"timeout": poll, "allowed_updates": ["message"]}
         if offset is not None:
             p["offset"] = offset
-        return self.call("getUpdates", p, timeout=timeout + 20) or []
+        # One-off client, no keep-alive: a proxy that drops an idle long-poll cannot leave a half-open socket.
+        read = poll + 10.0
+        http = httpx.Client(timeout=_http_timeout(read), transport=self._transport,
+                            headers={"Connection": "close"})
+        try:
+            return self.call("getUpdates", p, timeout=read, client=http) or []
+        except TelegramError:
+            self.rebuild()
+            raise
+        finally:
+            http.close()
 
     def send_message(self, chat_id: int, text: str) -> None:
         for chunk in split_message(text):
@@ -184,8 +232,11 @@ class TelegramApi:
         try:
             with open(path, "rb") as f:
                 r = self._http.post(self._prefix + "sendVoice", data=data,
-                                    files={"voice": (path.name or "reply.ogg", f, "audio/ogg")}, timeout=60.0)
+                                    files={"voice": (path.name or "reply.ogg", f, "audio/ogg")},
+                                    timeout=_http_timeout(60.0))
         except httpx.HTTPError as e:
+            if isinstance(e, (httpx.TimeoutException, httpx.TransportError, httpx.RemoteProtocolError)):
+                self.rebuild()
             raise TelegramError("sendVoice", None, type(e).__name__) from None
         try:
             body = r.json()
@@ -205,7 +256,7 @@ class TelegramApi:
         url = self._prefix.replace("/bot", "/file/bot") + file_path.lstrip("/")
         n = 0
         try:
-            with self._http.stream("GET", url, timeout=60.0) as r:
+            with self._http.stream("GET", url, timeout=_http_timeout(60.0)) as r:
                 r.raise_for_status()
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 with open(dest, "wb") as f:
@@ -219,8 +270,24 @@ class TelegramApi:
             raise
         except httpx.HTTPError:
             dest.unlink(missing_ok=True)
+            self.rebuild()
             raise TelegramError("getFile", None, "download failed") from None
         return n
+
+
+def _update_kind(msg: dict, cmd: str | None) -> str:
+    """A short label for the log: text / voice / audio / document / command:/foo. Never the content."""
+    if cmd:
+        return f"command:{cmd}"
+    if msg.get("voice"):
+        return "voice"
+    if msg.get("audio"):
+        return "audio"
+    if msg.get("document"):
+        return "document"
+    if (msg.get("text") or "").strip():
+        return "text"
+    return "other"
 
 
 def split_message(text: str, limit: int = MAX_REPLY_CHARS) -> list[str]:
@@ -725,7 +792,10 @@ class TelegramBot:
                 self.api.send_message(cid, TEXT[self.lang_pref.get(cid, "ar")]["slow"])
             return
         try:
+            t0 = self.clock()
             self._owner_message(cid, text, cmd, msg)
+            log.info("handled update=%s type=%s ms=%.0f", u.get("update_id"), _update_kind(msg, cmd),
+                     (self.clock() - t0) * 1000)
         except Exception as e:
             log.error("handler error: %s", type(e).__name__, exc_info=True)
             try:
@@ -1110,9 +1180,21 @@ class TelegramBot:
         offset = self.drain() if self.owners.load() is None else self.offsets.load()
         log.info("polling (owner paired: %s)", bool(self.owners.load()))
         backoff = 1.0
+        last_ok = self.clock()
         while not stop():
+            now = self.clock()
+            if now - last_ok > WATCHDOG_STUCK:
+                log.error("watchdog: no successful getUpdates for %.0fs; exiting so the supervisor can restart",
+                          now - last_ok)
+                raise SystemExit(2)
+            if now - last_ok > WATCHDOG_STALE and getattr(self.api, "rebuild", None):
+                if now - getattr(self, "_rebuilt_at", -1e18) >= WATCHDOG_STALE:
+                    log.warning("watchdog: getUpdates silent for %.0fs; rebuilding the HTTP client", now - last_ok)
+                    self.api.rebuild()
+                    self._rebuilt_at = now
             try:
                 updates = self.api.get_updates(offset)
+                last_ok = self.clock()
                 backoff = 1.0
             except TelegramError as e:
                 wait = e.retry_after or (5.0 if e.status == 409 else backoff)
