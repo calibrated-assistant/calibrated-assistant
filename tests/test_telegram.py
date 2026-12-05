@@ -72,7 +72,7 @@ class FakeLlm:
     is_stub = False
     name = "fake-llm"
 
-    def __init__(self, route=None, chat="hello from othman", first=("yes", 0.9)):
+    def __init__(self, route=None, chat="أهلين، هاي Othman وأنا هون معك", first=("yes", 0.9)):
         self.route, self.chat_reply, self.first = route, chat, first
         self.routed, self.conversations = [], []
 
@@ -295,7 +295,7 @@ def test_free_form_message_gets_a_normal_reply_with_short_context(tmp_path):
 def test_long_input_is_cut_and_flagged(tmp_path):
     model = FakeLlm(route={"kind": "chat", "lang": "en", "statement": ""})
     bot, api, _ = make_bot(tmp_path, model=model)
-    bot.handle_update(upd(1, OWNER, "x" * 5000))
+    bot.handle_update(upd(1, OWNER, "tell me about this long thing " * 200))
     assert len(model.conversations[0][-1]["content"]) == tb.MAX_INPUT_CHARS
     assert "first 1500 characters" in api.texts()[-1]
 
@@ -305,7 +305,7 @@ def test_claim_gets_answer_confidence_and_evidence(tmp_path):
     bot, api, _ = make_bot(tmp_path, model=model)
     bot.handle_update(upd(1, OWNER, "is Venus hotter than mercury?"))
     out = api.texts()[-1]
-    assert out == "hello from othman"                       # the model's friendly wording, passed through as it is
+    assert out == "أهلين، هاي Othman وأنا هون معك"                       # the model's friendly wording, passed through as it is
     asked = model.conversations[-1][-1]["content"]
     assert "Probably yes" in asked and "because reasons" in asked      # the verdict comes from the code, not the model
     assert "first answer" not in out and "How I got there" not in out

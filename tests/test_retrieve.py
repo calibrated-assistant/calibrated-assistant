@@ -61,8 +61,10 @@ def test_reply_language_follows_the_question_not_a_wrong_hint_or_the_sources():
     assert reply_lang(QUESTION, hint="en") == "ar"
     assert tg_reply_lang(QUESTION, hint="en") == "ar"
     assert reply_lang(QUESTION, hint="ar") == "ar"
-    assert reply_lang("What is MemGPT?", hint="ar") == "ar"  # whisper said Arabic
-    assert reply_lang("What is MemGPT?", hint="en") == "en"
+    assert reply_lang("What is MemGPT?", hint="ar") == "en"   # a full English sentence is the only way to English
+    assert reply_lang("شو MemGPT", hint="en") == "ar"          # a router/speech hint never flips Arabic
+    for short in ("Ai", "ok", "😀", "AI agents", "ReAct"):
+        assert reply_lang(short, hint="en") == "ar"
     assert detect_lang(QUESTION) == "ar"
 
 
@@ -133,7 +135,7 @@ def test_arabic_idk_message_stays_arabic_even_when_excerpts_are_english(tmp_path
     bot.library = L
     bot.handle_update(upd(1, OWNER, QUESTION))
     text = "\n".join(api.texts())
-    assert "hello from othman" in text and "ثقتي" not in text    # the library had nothing solid: a plain friendly reply, no labels
+    assert "أهلين، هاي Othman وأنا هون معك" in text and "ثقتي" not in text    # the library had nothing solid: a plain friendly reply, no labels
     assert "I don't know" not in text
     assert "Closest passages" not in text
 
@@ -157,7 +159,7 @@ def test_voice_uses_arabic_voice_when_whisper_says_english_but_transcript_is_ara
     api.download_file = lambda path, dest, max_bytes=0: Path(dest).write_bytes(b"OggS") or 4
     spoken = []
 
-    def fake_transcribe(path, api_key=""):
+    def fake_transcribe(path, api_key="", **kw):
         # Whisper sometimes labels Levantine audio as English; the transcript is still Arabic
         return QUESTION, "en"
 

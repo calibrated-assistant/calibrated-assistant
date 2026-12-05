@@ -425,25 +425,7 @@ class RateLimiter:
 
 # ---------------------------------------------------------------- language and wording
 
-def detect_lang(text: str) -> str:
-    ar = sum(1 for c in text if "\u0600" <= c <= "\u06ff")
-    la = sum(1 for c in text if c.isascii() and c.isalpha())
-    return "ar" if ar > la else "en"
-
-
-def reply_lang(text: str, hint: str | None = None) -> str:
-    """Language of the reply: the question's language, never the sources'.
-
-    A current-turn hint (Whisper) is used when the text is ambiguous, but a clearly
-    Arabic transcript always wins over a wrong 'en' hint.
-    """
-    if detect_lang(text or "") == "ar":
-        return "ar"
-    if hint and str(hint).lower().startswith("ar"):
-        return "ar"
-    if hint and str(hint).lower().startswith("en"):
-        return "en"
-    return detect_lang(text or "")
+from .friend import detect_lang, reply_lang  # noqa: E402,F401  (Arabic unless a full English sentence)
 
 
 TEXT = {
@@ -876,6 +858,7 @@ class TelegramBot:
         self._handler: threading.Thread | None = None
         self._busy_since: float | None = None   # monotonic start of the update being handled
         self._library_missed = False
+        self._out_lang = "-"                      # language of the last reply (logged per update, never the content)
         self._late_wall = 0.0                    # wall-clock time of the last «sorry I was asleep»
 
     # ---- one update
@@ -961,9 +944,10 @@ class TelegramBot:
                     pass
         try:
             t0 = self.clock()
+            self._out_lang = "-"
             self._owner_message(cid, text, cmd, msg)
-            log.info("handled update=%s type=%s ms=%.0f", u.get("update_id"), _update_kind(msg, cmd),
-                     (self.clock() - t0) * 1000)
+            log.info("handled update=%s type=%s ms=%.0f reply_lang=%s", u.get("update_id"), _update_kind(msg, cmd),
+                     (self.clock() - t0) * 1000, self._out_lang)
         except Exception as e:
             busy = isinstance(e, RetryableError) or isinstance(e.__cause__, RetryableError)
             log.error("handler error: %s%s", type(e).__name__, " (model busy)" if busy else "", exc_info=not busy)
@@ -1072,11 +1056,24 @@ class TelegramBot:
         prefix = TEXT[lang]["too_long"].format(n=MAX_INPUT_CHARS) if cut else ""
         hist = self.history.setdefault(cid, deque(maxlen=HISTORY_MESSAGES))
         hist.append({"role": "user", "content": text})
-        reply = self._talk(text, hist, lang, lang_hint)
+        reply = self._arabic(self._talk(text, hist, lang, lang_hint), lang)
         hist.append({"role": "assistant", "content": _clip(reply, 800)})
         self._send_answer(cid, prefix + reply, lang, text)
         if self.voice_on.get(cid):
             self._speak_reply(cid, reply, lang)
+
+    def _allowed_names(self) -> set[str]:
+        try:
+            return friend.titles_to_allowed([b.title for b in (self.library.list() if self.library else [])])
+        except Exception:
+            return set()
+
+    def _arabic(self, text: str, lang: str) -> str:
+        """The final reply to an Arabic-speaking owner MUST be Arabic: translate once if it came out Latin."""
+        out = friend.enforce_arabic(getattr(self.assistant, "model", None), text, self._allowed_names(), lang=lang)
+        if out is not text:
+            log.info("reply was not Arabic (%s); translated", friend.text_lang(text, self._allowed_names()))
+        return out
 
     def _talk(self, text: str, hist, lang: str, lang_hint: str | None) -> str:
         """One mode: a short friendly reply. Calibration (caps, threshold) still runs underneath; the wording is human."""
@@ -1324,12 +1321,12 @@ class TelegramBot:
         result = run_analysis(self.assistant.model, topic, library=self.library, notes=self.notes,
                               fetcher_factory=self.assistant.fetcher_factory,
                               threshold=self.assistant.threshold, cap=self.assistant.cfg.risky_cap, lang=lang)
-        return format_analysis(result)
+        return self._arabic(format_analysis(result), lang)
 
     def _inspire(self, topic: str, lang: str, n: int = 5) -> str:
         self._sync_pull()
         result = run_inspiration(self.assistant.model, topic, n=n, library=self.library, notes=self.notes, lang=lang)
-        return format_inspiration(result)
+        return self._arabic(format_inspiration(result), lang)
 
 
     def _answer_from_hits(self, question: str, hits, lang: str) -> str:
@@ -1366,7 +1363,7 @@ class TelegramBot:
             with tempfile.TemporaryDirectory() as td:
                 src = Path(td) / "in.ogg"
                 self.api.download_file(path, src, max_bytes=20 * 1024 * 1024)
-                text, heard_lang = transcribe(src, api_key=key)
+                text, heard_lang = transcribe(src, api_key=key, language=os.environ.get("OTHMAN_VOICE_LANG", "ar") or None)
         except VoiceError as e:
             key_err = str(e)
             if key_err == "too_long":
@@ -1553,6 +1550,7 @@ class TelegramBot:
     def _send_answer(self, cid: int, text: str, lang: str, question: str) -> None:
         """A normal answer, with «فكّر أعمق» and «اسمعها بالصوت» under it."""
         key = self._remember(question, text, lang)
+        self._out_lang = friend.text_lang(text, self._allowed_names())
         self.api.send_message(cid, text, reply_markup=ui.answer_markup(key=key))
 
     def _button(self, cid: int, mode: str, lang: str) -> None:
@@ -1661,7 +1659,7 @@ class TelegramBot:
         msgs = [{"role": "user", "content": _clip(question, 600)}, {"role": "assistant", "content": _clip(answer, 1200)},
                 {"role": "user", "content": ask}]
         self.api.send_typing(cid)
-        reply = self.assistant.chat(msgs, lang)
+        reply = self._arabic(self.assistant.chat(msgs, lang), lang)
         self._send_answer(cid, reply, lang, question)
 
     def _announce_keyboard(self) -> None:
@@ -1697,6 +1695,8 @@ class TelegramBot:
         markup = None
         if task.status == "done" and task.kind != "reminder" and task.result and task.result[:40] in text:
             markup = ui.answer_markup(key=task.id)
+        if task.kind != "reminder":
+            text = self._arabic(text, task.lang or "ar")
         try:
             self.api.send_message(cid, text, reply_markup=markup)
             if voice or self.voice_on.get(cid):

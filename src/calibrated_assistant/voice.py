@@ -95,7 +95,7 @@ def _duration_seconds(path: Path) -> float | None:
     return None
 
 
-def transcribe(path: Path, *, api_key: str, timeout: float = 45.0,
+def transcribe(path: Path, *, api_key: str, timeout: float = 45.0, language: str | None = "ar",
                transport: httpx.BaseTransport | None = None) -> tuple[str, str]:
     """Return (text, language). Language is a short code like 'ar' or 'en' when Groq reports one."""
     if not api_key:
@@ -114,12 +114,18 @@ def transcribe(path: Path, *, api_key: str, timeout: float = 45.0,
         for model in WHISPER_MODELS:
             try:
                 with open(path, "rb") as f:
-                    r = http.post(GROQ_AUDIO_URL, headers=headers, data={
+                    form = {
                         "model": model,
                         "response_format": "verbose_json",
-                        # no language= so Whisper auto-detects; prompt biases it toward Levantine Arabic
-                        "prompt": "كلام بالعربي الفلسطيني أو الشامي، أو بالإنجليزي.",
-                    }, files={"file": (path.name or "audio.ogg", f, "application/octet-stream")})
+                        # the owner speaks Arabic: forcing it stops Whisper from guessing English / a romanized transcript.
+                        # OTHMAN_VOICE_LANG=auto (or empty) turns auto-detection back on.
+                        "prompt": "كلام بالعربي الفلسطيني أو الشامي.",
+                    }
+                    if language and language.lower() != "auto":
+                        form["language"] = language
+                    else:
+                        form["prompt"] = "كلام بالعربي الفلسطيني أو الشامي، أو بالإنجليزي."
+                    r = http.post(GROQ_AUDIO_URL, headers=headers, data=form, files={"file": (path.name or "audio.ogg", f, "application/octet-stream")})
             except (httpx.TimeoutException, httpx.TransportError) as e:
                 last = VoiceError(f"network:{type(e).__name__}")
                 continue

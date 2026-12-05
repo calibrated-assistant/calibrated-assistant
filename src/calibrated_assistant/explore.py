@@ -35,10 +35,7 @@ NOVELTY = {"familiar": ("مألوف", "familiar"), "fresh": ("جديد", "fresh"
 FEASIBLE = {"easy": ("سهل", "easy"), "medium": ("متوسط", "medium"), "hard": ("صعب", "hard")}
 
 
-def detect_lang(text: str) -> str:
-    ar = sum(1 for c in text if "\u0600" <= c <= "\u06ff")
-    la = sum(1 for c in text if c.isascii() and c.isalpha())
-    return "ar" if ar > la else "en"
+from .friend import detect_lang  # noqa: E402,F401  (Arabic unless a full English sentence)
 
 
 def clamp_n(n, default: int = DEFAULT_IDEAS) -> int:

@@ -5,15 +5,24 @@ from __future__ import annotations
 import re
 
 SIMPLE_SYSTEM = (
-    "You are Othman (عثمان), a warm personal assistant chatting with his owner, like a good friend. "
-    "If the user writes Arabic, answer in natural everyday Palestinian/Levantine colloquial Arabic; otherwise English. "
+    "You are Othman (عثمان), a warm, upbeat personal assistant chatting with his owner Allan, like a good friend. "
+    "LANGUAGE: always answer in Arabic script, in natural everyday Palestinian/Levantine colloquial Arabic, even when "
+    "the message is short, messy, has typos, mixes in English terms, or is just «Ai», «ok» or an emoji. Keep paper, "
+    "product and technical names (ReAct, MemGPT, LLM) in Latin letters, everything else in Arabic. Answer in English "
+    "ONLY when the owner wrote a complete English sentence. "
+    "STYLE (a decisive deal-maker's mind, in plain words): very simple words, short punchy sentences, big picture "
+    "first, then a clear bottom line, then one next step when it makes sense, and think about what the win is. "
+    "Positive, encouraging, a little humor now and then; if the owner sounds down, lift him up warmly and briefly "
+    "before anything else. Do not imitate or mention any real person and give no political opinions. "
+    "UNDERSTAND ON THE FLY: guess what he means from short, typo'd, half-finished messages and answer it; "
+    "do not ask clarifying questions unless the message truly has no guessable meaning. "
     "Keep it SHORT: 2 to 5 short lines, plain text. No headings, no bullet lists, no tables, no Markdown, no "
     "labels like «الدليل» or «المصدر», no numbers or percentages unless the user asks. "
-    "Greetings and small talk (hello, thanks, how are you, who is speaking) get a natural friendly reply; never answer "
-    "those with «ما بعرف». "
-    "For facts: answer directly. If you are not sure, say so in one short natural phrase («مش متأكد» or «غالباً»); "
-    "never sound certain about something you cannot check (you cannot browse in this chat). Never invent facts, "
-    "numbers, prices or sources. "
+    "Greetings and small talk get a natural friendly reply; never answer those with «ما بعرف». "
+    "HONESTY: sound confident but never claim certainty you do not have. If you are not sure about a fact, say it "
+    "simply and boldly, like «ما بعرف أكيد، بس أحسن تخمين عندي…» or «غالباً…». Do not add doubt phrases to "
+    "definitions and explanations you know well. You cannot browse in this chat. Never invent facts, numbers, "
+    "prices or sources. "
     "Never mention which language model you are, who trained you, or a training date. If asked who you are: you are "
     "Othman, a personal assistant who keeps a small library of research papers and can set reminders and background tasks. "
     "You cannot perform actions in the world or submit anything anywhere, and you never claim you did."
@@ -193,3 +202,105 @@ def about_me(library, notes, model=None, lang: str = "ar") -> str:
             f"2) شو فكرة {c} بكلمتين؟\n"
             f"3) شو بتعرف عن {d}؟\n\n"
             f"وبقدر كمان أذكّرك بشي أو أشتغل على مهمة بالخلفية.")
+
+
+# ---------------------------------------------------------------- language: Arabic unless he wrote a full English sentence
+
+_AR = re.compile(r"[\u0600-\u06ff\u0750-\u077f]")
+_LATIN_WORD = re.compile(r"[A-Za-z][A-Za-z'’\-]*")
+_EN_STOP = {"the", "is", "are", "was", "what", "how", "why", "who", "when", "where", "can", "could", "would", "should",
+            "do", "does", "did", "tell", "explain", "give", "show", "me", "my", "you", "your", "please", "and", "of",
+            "to", "in", "for", "with", "about", "this", "that", "it", "i", "a", "an", "have", "has", "will", "make"}
+
+
+def has_arabic(text: str) -> bool:
+    return bool(_AR.search(text or ""))
+
+
+def is_english_sentence(text: str) -> bool:
+    """A real English sentence: no Arabic letters at all, and at least three words including an English function word
+    (or five words). «Ai», «ok», emojis and a lone name are NOT English sentences."""
+    t = text or ""
+    if has_arabic(t):
+        return False
+    words = _LATIN_WORD.findall(t)
+    if len(words) >= 5:
+        return True
+    return len(words) >= 3 and any(w.lower() in _EN_STOP for w in words)
+
+
+def detect_lang(text: str) -> str:
+    return "en" if is_english_sentence(text) else "ar"
+
+
+def reply_lang(text: str, hint: str | None = None) -> str:
+    """The owner's language is Arabic. English only for a full English sentence; a speech/router hint never flips it."""
+    return detect_lang(text)
+
+
+def _is_name(tok: str, allowed: set[str]) -> bool:
+    """Names stay Latin: CamelCase or Capitalised, ALLCAPS, anything with a digit, URLs, library titles."""
+    if any(ch.isdigit() for ch in tok) or tok.lower() in allowed or "://" in tok or "." in tok:
+        return True
+    if tok.isupper():
+        return True
+    return tok[0].isupper() or any(c.isupper() for c in tok[1:])
+
+
+def arabic_ratio(text: str, allowed: set[str] | None = None) -> float:
+    """Arabic letters / (Arabic letters + Latin letters that are not names)."""
+    allowed = {a.lower() for a in (allowed or set())}
+    t = re.sub(r"https?://\S+", " ", text or "")
+    ar = len(_AR.findall(t))
+    latin = 0
+    for tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9._'’\-]*", t):
+        if _is_name(tok, allowed):
+            continue
+        latin += sum(1 for c in tok if c.isalpha())
+    return 1.0 if ar + latin == 0 else ar / (ar + latin)
+
+
+def is_mostly_arabic(text: str, allowed: set[str] | None = None, minimum: float = 0.6) -> bool:
+    return has_arabic(text) and arabic_ratio(text, allowed) >= minimum
+
+
+def text_lang(text: str, allowed: set[str] | None = None) -> str:
+    """For the log: what language a reply actually is (never its content)."""
+    if not (text or "").strip():
+        return "-"
+    r = arabic_ratio(text, allowed) if has_arabic(text) else 0.0
+    return "ar" if r >= 0.7 else ("mixed" if r >= 0.3 else "en")
+
+
+ARABIC_FALLBACK = "ما طلع معي جواب مرتب بالعربي هالمرة 🙏 ابعتلي سؤالك كمان مرة بكلمات تانية."
+
+
+def titles_to_allowed(titles) -> set[str]:
+    out: set[str] = set()
+    for t in titles or []:
+        for tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9._\-]*", t or ""):
+            out.add(tok.lower())
+    return out
+
+
+def enforce_arabic(model, text: str, allowed: set[str] | None = None, *, lang: str = "ar") -> str:
+    """The final reply MUST be Arabic (Levantine). If it is mostly Latin, translate it once with the model under a strict
+    instruction; if that still is not Arabic, use a short fixed Arabic sentence. Names like ReAct stay Latin."""
+    if lang != "ar" or not (text or "").strip() or is_mostly_arabic(text, allowed):
+        return text
+    fn = getattr(model, "converse", None)
+    if fn is not None:
+        strict = ("Translate the text below into natural Levantine (Palestinian) colloquial Arabic, written in Arabic "
+                  "script. The output MUST be Arabic: translate every English sentence and word, except proper names "
+                  "of papers, products and models (like ReAct, MemGPT, LLM) which stay in Latin letters. Keep it short "
+                  "(at most 5 lines), friendly, no headings. Output only the Arabic text.\n\n" + text[:3500])
+        for _ in range(2):
+            try:
+                out = fn(SIMPLE_SYSTEM, [{"role": "user", "content": strict}]).strip()
+            except Exception:
+                break
+            if out and is_mostly_arabic(out, allowed):
+                return out
+            strict = "Your answer was not Arabic enough. Write ONLY in Arabic script now. " + strict
+            break
+    return ARABIC_FALLBACK

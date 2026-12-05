@@ -32,7 +32,7 @@ def test_talk_button_just_says_go_ahead(tmp_path):
     bot.handle_update(upd(1, OWNER, ui.BTN_TALK))
     assert api.texts()[-1] == ui.FOLLOW_UP["talk"] and 111 not in bot.pending
     bot.handle_update(upd(2, OWNER, "مرحباً عثمان علان بحكي معك"))
-    assert api.texts()[-1] == "hello from othman" and bot.tasks.list() == []      # plain chat, never a task
+    assert api.texts()[-1] == "أهلين، هاي Othman وأنا هون معك" and bot.tasks.list() == []      # plain chat, never a task
 
 
 def test_old_keyboard_buttons_still_work(tmp_path):

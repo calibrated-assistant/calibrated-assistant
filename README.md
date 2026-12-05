@@ -182,6 +182,9 @@ The bot process is supervised by `scripts/telegram_bot.sh`: a small restart loop
 
 ### Talk to him like a friend (one mode, four buttons)
 
+
+**Arabic first, and a sunny deal-maker's head.** Every reply to an Arabic message, a short or ambiguous one («Ai», «ok», an emoji) or a voice note is Arabic Levantine; English only when you write a full English sentence (`friend.detect_lang`). After generation the reply is checked (Arabic letters vs non-name Latin letters); if it came out Latin it is translated once with a strict instruction, else a short fixed Arabic line is sent. Voice is transcribed with `language=ar` (`OTHMAN_VOICE_LANG=auto` re-enables auto-detect). The log records `reply_lang=ar|mixed|en` per handled update, never the content. Persona: understands short, typo'd messages on the fly (best guess, no clarifying questions), warm and encouraging with light humor, simple words, short punchy sentences, big picture, bottom line and a next step, decisive but calibrated («ما بعرف أكيد، بس أحسن تخمين…»); it never imitates anyone and gives no political opinions.
+
 Any message gets a short, friendly Levantine reply (2-5 lines): no headers, no debug lines, no task ids. Calibration still
 runs underneath (caps and the I-don't-know threshold); the wording is human: one short phrase when it matters («متأكد
 تقريباً» / «غالباً» / «مش متأكد») and one short source line at most. Greetings get a natural reply; «شو بتعرف؟» gets a

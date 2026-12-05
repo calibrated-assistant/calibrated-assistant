@@ -52,7 +52,7 @@ def test_meta_question_gets_a_warm_summary_of_the_library(tmp_path):
 def test_chitchat_gets_a_natural_reply_without_routing_or_idk(tmp_path):
     bot, api, model = mk(tmp_path)
     bot.handle_update(upd(1, OWNER, "مرحبا، علان بحكي"))
-    assert api.texts()[-1] == "hello from othman"
+    assert api.texts()[-1] == "أهلين، هاي Othman وأنا هون معك"
     assert model.routed == [] and bot.tasks.list() == []
     assert model.conversations[-1][-1]["content"] == "مرحبا، علان بحكي"
 
@@ -149,7 +149,7 @@ def test_nothing_is_lost_while_the_box_sleeps_the_update_waits_and_one_apology_i
         u["message"]["date"] = int(time.time()) - 1200             # sent 20 minutes ago, read on wake
         bot.handle_update(u)
     sorry = [x for x in api.texts() if "كنت نايم" in x]
-    answers = [x for x in api.texts() if x == "hello from othman"]
+    answers = [x for x in api.texts() if x == "أهلين، هاي Othman وأنا هون معك"]
     assert len(sorry) == 1 and len(answers) == 2                    # every message answered, one apology
 
 
@@ -169,7 +169,7 @@ def test_update_read_right_after_a_pause_is_not_lost_when_the_lease_lapsed_a_mom
     deadline = time.time() + 3
     while time.time() < deadline and not api.texts():
         time.sleep(0.02)
-    assert api.texts() == ["hello from othman"] and bot.offsets.load() == 6
+    assert api.texts() == ["أهلين، هاي Othman وأنا هون معك"] and bot.offsets.load() == 6
     # and when it never becomes leader, the update is left for the leader: the offset does NOT move
     bot.lease.leader = False
     bot._inbox.put(upd(9, OWNER, "مرحبا"))

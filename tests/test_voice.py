@@ -101,7 +101,7 @@ def test_voice_note_is_transcribed_and_answered_with_text_and_voice(tmp_path, mo
     api.get_file = fake_get_file
     api.download_file = fake_download
     spoken = []
-    def fake_transcribe(path, api_key=""):
+    def fake_transcribe(path, api_key="", **kw):
         return "أهلا عثمان", "ar"
     def fake_synth(text, dest, lang="ar", voice=None):
         Path(dest).write_bytes(b"OggSvoice")
@@ -114,7 +114,7 @@ def test_voice_note_is_transcribed_and_answered_with_text_and_voice(tmp_path, mo
                                    "voice": {"file_id": "AAA", "duration": 3, "file_size": 1000}}})
     texts = api.texts()
     # text reply is present, and a voice note was sent
-    assert any("hello from othman" in t or "أهلا" in t or "«" in t for t in texts)
+    assert any("أهلين، هاي Othman وأنا هون معك" in t or "أهلا" in t or "«" in t for t in texts)
     assert any(t.startswith("<voice:") for t in texts)
     assert spoken  # TTS was asked to speak the reply, not the transcript only
 

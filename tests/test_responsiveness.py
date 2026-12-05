@@ -50,7 +50,7 @@ def test_polling_continues_while_a_model_call_is_stuck(tmp_path):
     assert wait_for(lambda: len(polls) >= 4)          # the poller kept polling while message 1 waits on the model
     assert api.texts() == [] or all("مرحباً" not in x for x in api.texts())
     gate.set()
-    assert wait_for(lambda: any("hello from othman" in x for x in api.texts()))
+    assert wait_for(lambda: any("أهلين، هاي Othman وأنا هون معك" in x for x in api.texts()))
     assert wait_for(lambda: bot.offsets.load() == 2)  # offset saved only after the update was handled
     assert polls[1] == 2                              # the poller's own offset moved on at once
 
@@ -124,7 +124,7 @@ def test_slow_reply_gets_a_working_note(tmp_path, monkeypatch):
     assert wait_for(lambda: any("بفكر فيها وبرجعلك" in x for x in api.texts()))
     gate.set()
     t.join(5)
-    assert any("hello from othman" in x for x in api.texts())
+    assert any("أهلين، هاي Othman وأنا هون معك" in x for x in api.texts())
 
 
 def test_late_message_gets_one_apology(tmp_path):

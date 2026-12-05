@@ -13,21 +13,7 @@ import re
 from .books import Hit, Library, tokens
 
 
-def detect_lang(text: str) -> str:
-    ar = sum(1 for c in text or "" if "\u0600" <= c <= "\u06ff")
-    la = sum(1 for c in text or "" if c.isascii() and c.isalpha())
-    return "ar" if ar > la else "en"
-
-
-def reply_lang(text: str, hint: str | None = None) -> str:
-    """Language of the reply: the question's language, never the sources'."""
-    if detect_lang(text or "") == "ar":
-        return "ar"
-    if hint and str(hint).lower().startswith("ar"):
-        return "ar"
-    if hint and str(hint).lower().startswith("en"):
-        return "en"
-    return detect_lang(text or "")
+from .friend import detect_lang, reply_lang  # noqa: E402,F401  (Arabic unless a full English sentence)
 
 log = logging.getLogger(__name__)
 
