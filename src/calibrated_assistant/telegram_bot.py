@@ -56,6 +56,7 @@ from .books import _safe_name as _safe_download_name
 from .voice import (LEVANTINE_VOICES, MAX_AUDIO_SECONDS, VoiceError, parse_voice_args, pick_voice,
                     resolve_voice_name, speakable, spoken_command, spoken_version, synthesize, transcribe)
 from . import tasks as taskmod
+from .reasoning import force_mode, route
 
 log = logging.getLogger(__name__)
 
@@ -429,6 +430,9 @@ TEXT = {
                  "/voice_name: اختار صوتي العربي (taim, laith, rami, sana, amany, layla)\n"
                  "/task المهمة: مهمة بالخلفية (بحث، تلخيص، تحليل، أفكار، استخراج معلومات، جلب رابط، تذكير، ومواعيد زي «كل يوم الساعة 9»)\n"
                  "/tasks: مهامك · /task_status الرقم · /task_cancel الرقم\n"
+                 "/think السؤال: فكّر بعمق (فرضيات، دليل، أقوى اعتراض، مراجعة) بثقة محسوبة\n"
+                 "/تأمل أو /reflect الموضوع: أعلى درجة: تأمل وإلهام بأفكار وتشبيهات، كلها فرضيات\n"
+                 "/details: كيف فكّرت أو تأملت بالتفصيل (آخر مرة، أو /details الرقم)\n"
                  "/reset: امسح سياق المحادثة\n\n"
                  "بقدر أسمع ملاحظة صوتية وأردّ عليك بنص وبصوت. "
                  "ابعتلي ملف PDF أو TXT أو MD أو EPUB (حدّ 20 ميغا) بخزّنه عندي، وبعدين اسألني منه. "
@@ -498,6 +502,9 @@ TEXT = {
                  "/voice_name: pick my Arabic voice (taim, laith, rami, sana, amany, layla)\n"
                  "/task <request>: a background task (research, summarize, analyze, ideas, extract facts, fetch a link, reminders, schedules like 'every day at 9')\n"
                  "/tasks: your tasks · /task_status <id> · /task_cancel <id>\n"
+                 "/think QUESTION: think deeply (hypotheses, evidence, strongest objection, revision) with calibrated confidence\n"
+                 "/reflect TOPIC: the top level: contemplation, ideas with analogies, all labelled hypotheses\n"
+                 "/details: the full chain of the last deep answer or contemplation (or /details <id>)\n"
                  "/reset: clear the chat context\n\n"
                  "I can listen to a voice note and reply with both text and a voice note. "
                  "Send me a PDF, TXT, MD or EPUB (20 MB limit) and I'll store it, then answer questions from it with a page citation. "
@@ -556,6 +563,23 @@ _TASK_PHRASE = re.compile(
     r"^\s*(?:(?:ا?عمل(?:ي|لي|ّلي)|اعمللي|سجّ?ل(?:ي|لي)?|ضيف(?:لي)?)\s+مهم[ةه]|مهم[ةه]\s*[:：]|"
     r"(?:ذ|ف)كّ?رني|remind me|(?:new\s+)?task\s*:|background task\s*:?)", re.I)
 
+THINK_TEXT = {
+    "ar": {"ack_deep": "🧠 سؤال بدو تفكير. عم فكّر فيه بعمق (مهمة #{id}): بقسمه، بدوّر على دليل، بجيب أقوى رأي ضدي، وبراجع حالي. "
+                       "ببعتلك الجواب خلال دقيقة أو دقيقتين.",
+           "ack_reflect": "✨ رح أتأمل فيها على مهل (مهمة #{id}): بتطلّع بهدوء، بربط بأشياء بعيدة، بقلب السؤال، "
+                          "وبعدين بنقد الأفكار. ببعتلك اللي طلع معي خلال دقيقتين تقريباً.",
+           "need_deep": "اكتب السؤال بعد /think، مثلاً: /think شو أحسن طريقة أبني فيها وكيل بيتعلم من أخطائه؟",
+           "need_reflect": "اكتب الموضوع بعد /تأمل أو /reflect، مثلاً: /تأمل كيف ممكن عثمان يصير أذكى كل يوم؟",
+           "no_details": "ما عندي تفاصيل تفكير محفوظة لهلأ. جرّب /think أو /تأمل أولاً، أو /details رقم_المهمة."},
+    "en": {"ack_deep": "🧠 This one needs thinking. Thinking it through (task #{id}): decomposing, gathering evidence, "
+                       "steelmanning the other side and revising. Answer in a minute or two.",
+           "ack_reflect": "✨ Contemplating this slowly (task #{id}): observing, connecting distant things, inverting, "
+                          "then critiquing the ideas. Back in about two minutes.",
+           "need_deep": "Write the question after /think, e.g. /think what's the best way to build an agent that learns from mistakes?",
+           "need_reflect": "Write the topic after /reflect, e.g. /reflect how could Othman get smarter every day?",
+           "no_details": "No saved thinking chain yet. Try /think or /reflect first, or /details <task id>."},
+}
+
 COMMANDS = [("pool", "Today's pool: what I'd answer (dry run)"), ("passport", "My public passport"),
             ("memory", "What my memory learned"), ("books", "Books I have stored"),
             ("book", "Ask a question from the books"), ("book_delete", "Delete a stored book"),
@@ -565,6 +589,8 @@ COMMANDS = [("pool", "Today's pool: what I'd answer (dry run)"), ("passport", "M
             ("voice_name", "Pick my Arabic voice: taim, laith, rami, sana, amany, layla"),
             ("task", "Give me a background task"), ("tasks", "List my tasks"),
             ("task_status", "Status and result of a task"), ("task_cancel", "Cancel a task"),
+            ("think", "Think deeply about a question"), ("reflect", "Contemplate (تأمل): ideas and analogies"),
+            ("details", "How I thought, step by step"),
             ("reset", "Clear chat context"), ("help", "Help")]
 
 
@@ -681,7 +707,9 @@ CHAT_SYSTEM = (
     "«ما بعرف» / \"I don't know\" and say what would settle it. Never invent facts, numbers, prices or sources. "
     "If the user wants a verdict on a true/false claim or a forecast, tell them to ask it directly as a yes/no question: "
     "then you answer with a confidence. You cannot submit anything to any ledger or perform actions in the world "
-    "from this chat, and you must never claim you did."
+    "from this chat, and you must never claim you did. "
+    "Thinking style: honesty first; separate fact from inference; speak in probabilities; say «ما بعرف» when the "
+    "evidence is weak."
 )
 
 
@@ -866,8 +894,18 @@ class TelegramBot:
             return
         cut = len(text) > MAX_INPUT_CHARS
         text = text[:MAX_INPUT_CHARS]
+        forced, body = force_mode(text)
+        if forced in ("deep", "reflect") and self.tasks is not None:
+            self._queue_thinking(cid, forced, body, reply_lang(body, hint=lang_hint))
+            return
+        if forced == "fast":
+            text = body
         self.api.send_typing(cid)
         intent = self.assistant.classify(text)
+        if (forced is None and intent.kind != "claim" and self.tasks is not None
+                and (mode := route(text)) in ("deep", "reflect")):
+            self._queue_thinking(cid, mode, text, reply_lang(text, hint=lang_hint or intent.lang))
+            return
         # reply language follows the question (or Whisper), not the router's guess and not the sources
         lang = self.lang_pref[cid] = reply_lang(text, hint=lang_hint or intent.lang)
         prefix = TEXT[lang]["too_long"].format(n=MAX_INPUT_CHARS) if cut else ""
@@ -945,6 +983,9 @@ class TelegramBot:
                 self.api.send_message(cid, t["inspire_need"])
                 return
             lang = self.lang_pref[cid] = detect_lang(q)
+            if self.tasks is not None:          # inspiration defaults to the تأمل mode
+                self._queue_thinking(cid, "reflect", q, lang)
+                return
             self.api.send_typing(cid)
             reply = self._inspire(q, lang, n=n)
             self.api.send_message(cid, reply)
@@ -953,6 +994,18 @@ class TelegramBot:
             return
         elif cmd == "/voice_name":
             self.api.send_message(cid, self._set_voice_name(cid, args, lang))
+        elif cmd in ("/think", "/reflect", "/تأمل", "/تامل"):
+            q = " ".join(args).strip()
+            mode = "deep" if cmd == "/think" else "reflect"
+            if not q:
+                self.api.send_message(cid, THINK_TEXT[lang]["need_" + mode])
+                return
+            if self.tasks is None:
+                self.api.send_message(cid, taskmod.T[lang]["none"])
+                return
+            self._queue_thinking(cid, mode, q, reply_lang(q, hint=lang))
+        elif cmd == "/details":
+            self.api.send_message(cid, self._details(args, lang))
         elif cmd == "/task":
             body = " ".join(args).strip()
             if not body:
@@ -1275,6 +1328,34 @@ class TelegramBot:
         when = (t_["ack_sched"].format(when=taskmod.describe_schedule(task.schedule, lang)) if task.schedule
                 else t_["ack_now"])
         self.api.send_message(cid, t_["ack"].format(id=task.id, kind=taskmod.kind_label(task.kind, lang), when=when))
+
+    def _queue_thinking(self, cid: int, mode: str, question: str, lang: str) -> None:
+        """Deep thinking and تأمل run in the background worker; the owner gets an ack now and the answer later."""
+        kind = "think" if mode == "deep" else "reflect"
+        try:
+            task = self.tasks.add(kind, question, params={"topic": question}, lang=lang, created_by="telegram",
+                                  voice=self._voice_turn or self.voice_on.get(cid, False), notify=True, chat_id=cid)
+        except taskmod.TaskError as e:
+            self.api.send_message(cid, taskmod.T[lang]["cap"] if str(e) == "daily_cap"
+                                  else taskmod.T[lang]["bad"].format(why=str(e)))
+            return
+        self._sync_call("task_put", task)
+        if self.audit:
+            self.audit.append("task_add", origin="telegram", task=task.id, kind=kind, scheduled=False)
+        self.api.send_message(cid, THINK_TEXT[lang]["ack_" + mode].format(id=task.id))
+
+    def _details(self, args: list[str], lang: str) -> str:
+        t = None
+        if self.tasks is not None:
+            if args:
+                t = self.tasks.get(args[0])
+            else:
+                t = next((x for x in self.tasks.list(limit=50)
+                          if x.kind in ("think", "reflect", "inspire") and x.status == "done"
+                          and (x.result_data or {}).get("details")), None)
+        if t is None or not (t.result_data or {}).get("details"):
+            return THINK_TEXT[lang]["no_details"]
+        return t.result_data["details"]
 
     def push_task_message(self, task, text: str, voice: bool) -> None:
         """Called from the worker thread: only ever to the owner's own chat."""

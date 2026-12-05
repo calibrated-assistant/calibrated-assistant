@@ -358,6 +358,14 @@ def run_fetch_url(task: Task, ctx: Ctx, *, library, sync=None, audit=None, fetch
 
 # ---------------------------------------------------------------- the worker
 
+def thought_result(th, t: Task) -> tuple[str, float | None, dict]:
+    """A Thought as a task result: the short message (+ how to see the full chain) and the chain in result_data."""
+    tail = (f"\n\n(التفاصيل الكاملة: /details {t.id})" if t.lang == "ar" else f"\n\n(Full chain: /details {t.id})")
+    data = dict(th.data)
+    data["details"] = th.details[:12000]
+    return th.text + tail, th.confidence, data
+
+
 class TaskWorker:
     """Background executor. Only the Telegram bot process on the box runs one (avoids double runs)."""
 
@@ -546,23 +554,18 @@ class TaskWorker:
             r = run_analysis(self.model, topic, library=self.library, notes=self.notes, fetcher_factory=self.fetcher,
                              threshold=self.threshold, cap=self.cap, lang=t.lang)
             return format_analysis(r), (None if r.conclusion_uncertain else r.conclusion_confidence), {}
-        if t.kind == "inspire":
+        if t.kind in ("inspire", "reflect"):     # inspiration defaults to the تأمل mode
             if self.reflect_fn is not None:
-                ctx.step("contemplating")
                 return self.reflect_fn(t, ctx)
-            ctx.step("generating ideas")
-            from .explore import format_inspiration, inspire as run_inspiration
-            r = run_inspiration(self.model, topic, library=self.library, notes=self.notes, lang=t.lang)
-            return format_inspiration(r), None, {}
+            from .reasoning import contemplate
+            th = contemplate(self.model, topic, library=self.library, notes=self.notes, lang=t.lang,
+                             threshold=self.threshold, cap=self.cap, step=ctx.step)
+            return thought_result(th, t)
         if t.kind == "think":
             if self.think_fn is not None:
                 return self.think_fn(t, ctx)
-            return run_research(self.model, t, ctx, library=self.library, notes=self.notes,
-                                threshold=self.threshold, cap=self.cap)
-        if t.kind == "reflect":
-            if self.reflect_fn is not None:
-                return self.reflect_fn(t, ctx)
-            from .explore import format_inspiration, inspire as run_inspiration
-            r = run_inspiration(self.model, topic, library=self.library, notes=self.notes, lang=t.lang)
-            return format_inspiration(r), None, {}
+            from .reasoning import think
+            th = think(self.model, topic, library=self.library, notes=self.notes, lang=t.lang,
+                       threshold=self.threshold, cap=self.cap, step=ctx.step)
+            return thought_result(th, t)
         raise TaskError("unknown kind")

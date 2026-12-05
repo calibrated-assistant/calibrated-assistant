@@ -130,6 +130,18 @@ Telegram for new messages and replies. No webhook, no hosting, no open port.
   threads (`OTHMAN_TASK_WORKERS`). Results go only to the owner, in the request's language, with voice when the request
   came by voice. Every task action is in the audit log. Tasks created in Claude (`othman_task_add`) travel through sync
   and run on the box worker only (`OTHMAN_TASK_EXECUTOR=0` turns a worker off).
+- Three levels of thinking (`src/calibrated_assistant/reasoning.py`, tests in `tests/test_reasoning.py`):
+  fast (normal chat), deep (`/think`, task kind `think`, or auto-routed for complex questions: restate and success
+  criteria → sub-questions → first principles, base rate, Fermi → 2–3 competing hypotheses → evidence per
+  sub-question, each claim cited to an excerpt or labelled inference → steelman and pre-mortem → self-critique and
+  revision → two passes at different temperatures, reconciled → answer, what would change my mind, next step), and
+  تأمل, the top level (`/تأمل`, `/reflect`, task kind `reflect`, `/inspire`, or auto-routed for open-ended/creative
+  questions: slow observation → divergent angles → distant analogies → inversion and a constraint → incubation by a
+  second persona at a higher temperature → synthesis → analytic critique). Groq gpt-oss runs with
+  `reasoning_effort` high for framing, reasoning and critique, inside a time budget with 429 backoff. Calibration is
+  code, not prompt: 0.95 global cap, 0.70 for anything not resting on a file/url source (invented excerpt ids do not
+  count), disagreement between passes lowers confidence, below 0.55 the answer opens with «ما بعرف بشكل أكيد»;
+  contemplation ideas are labelled «إلهام/فرضية» and never exceed 0.70. `/details` shows the full chain.
 - Voice: Arabic questions always get an Arabic voice and a short spoken Levantine rewrite (no symbols, numbers in
   words, the exact confidence). Default voice `ar-LB-RamiNeural` at -4% rate; choose with `/voice_name taim|laith|rami|sana|amany|layla`
   or `OTHMAN_TTS_VOICE` (also `OTHMAN_TTS_RATE`, `OTHMAN_TTS_PITCH`).

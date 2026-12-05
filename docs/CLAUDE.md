@@ -16,6 +16,7 @@ Othman is an MCP **server**; Claude is the client and keeps its own brain.
 | `othman_remove_source` | delete one local source by id |
 | `othman_remember` | store a short fact in the local notebook |
 | `othman_task_add` | queue a background task (research, think, reflect, analyze, inspire, summarize, extract_facts, fetch_url, reminder; optional Jerusalem-time schedule). Runs on the box worker after sync. Write tool: off on `--http` unless allowed |
+| (task kinds `think` / `reflect`) | `othman_task_add` with kind `think` runs the deep-reasoning pipeline, `reflect` the تأمل contemplation; the result includes the full chain in `othman_task_status` |
 | `othman_task_list` / `othman_task_status` | list tasks / read one task's step log, result and confidence (read-only) |
 | `othman_task_cancel` | cancel a task (a running one stops at its next step). Write tool |
 | `othman_update_memory` | update a remembered fact by id |
