@@ -343,6 +343,8 @@ class SyncedStore:
                 self.state["applied"].append(name)
                 n_applied += 1
             if n_applied:
+                if self.notes is not None:
+                    self.notes.backfill_cites(self.library)
                 self._save()
             self.last_error = None
             return n_applied
@@ -364,11 +366,11 @@ class SyncedStore:
             if self.library.get(rid) is not None:
                 self.library.delete(rid)
         elif kind == "note.put" and self.notes is not None:
-            n = {k: data.get(k) for k in ("fact", "topic", "origin", "created_at", "updated_at")}
+            n = {k: data.get(k) for k in ("fact", "topic", "origin", "created_at", "updated_at", "cites")}
             try:
                 self.notes.upsert(Note(id=rid, fact=str(n["fact"] or ""), topic=str(n["topic"] or ""),
                                        origin=str(n["origin"] or "claude"), created_at=str(n["created_at"] or ""),
-                                       updated_at=str(n["updated_at"] or "")))
+                                       updated_at=str(n["updated_at"] or ""), cites=str(n["cites"] or "")))
             except NoteError:
                 return
         elif kind == "note.del" and self.notes is not None:

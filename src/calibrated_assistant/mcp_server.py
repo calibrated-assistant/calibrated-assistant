@@ -63,7 +63,7 @@ from .models import StubModel, build_model
 from .pool import answer_pool, redact as redact_mizan
 from .telegram_bot import PASSPORT_URL, ReadOnlyMcp, RedactingFilter, scrub
 from .books import REAL_SOURCE_KINDS, BookError, DuplicateText, Hit, Library, format_book_answer, grounded_answer
-from .notes import AuditLog, NoteError, Notes, refuse_secrets
+from .notes import AuditLog, NoteError, Notes, note_basis, refuse_secrets
 from .sync import build_sync, safe_call, safe_pull
 from .paths import PathError, app_data_dir, books_dir, ensure_dir, notes_path, resolve_under, sources_dir, audit_path
 from .explore import analyze as run_analysis, inspire as run_inspiration
@@ -180,17 +180,25 @@ WRITE_TOOLS = [
          "id": {"type": "string", "minLength": 3, "maxLength": 80, "description": "The source id."}}},
      "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False, "title": "Remove a source"}},
     {"name": "othman_remember", "title": "Remember a fact",
-     "description": "Store a short fact in Othman's local notebook (not the Mizan ledger). Use this for small notes; use othman_add_source for a chapter or article. topic is an optional label.",
+     "description": "Store a short fact in Othman's local notebook (not the Mizan ledger). Use this for small notes; use othman_add_source for a chapter or article. topic is an optional label. "
+         "If the fact cites a paper already in the library (by arXiv id, source id or title), it is linked and counts as "
+         "evidence (confidence may reach 0.95). You may also pass source_id (or cites) explicitly. Facts that cite nothing, "
+         "cite a missing source, or are marked as your own inference (e.g. «استنتاج كلود») stay capped at 0.70.",
      "inputSchema": {"type": "object", "additionalProperties": False, "required": ["fact"], "properties": {
          "fact": {"type": "string", "minLength": 2, "maxLength": 2000},
-         "topic": {"type": "string", "maxLength": 80}}},
+         "topic": {"type": "string", "maxLength": 80},
+         "source_id": {"type": "string", "minLength": 3, "maxLength": 80, "description": "Id of a library source this fact is taken from."},
+         "cites": {"type": "string", "minLength": 3, "maxLength": 80, "description": "Same as source_id."}}},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False, "title": "Remember a fact"}},
     {"name": "othman_update_memory", "title": "Update a remembered fact",
-     "description": "Update a fact previously stored with othman_remember, by its id (see othman_memory).",
+     "description": "Update a fact previously stored with othman_remember, by its id (see othman_memory). "
+         "You may also set or clear the linked source with source_id / cites (empty string clears the link).",
      "inputSchema": {"type": "object", "additionalProperties": False, "required": ["id"], "properties": {
          "id": {"type": "string", "minLength": 3, "maxLength": 80},
          "fact": {"type": "string", "minLength": 2, "maxLength": 2000},
-         "topic": {"type": "string", "maxLength": 80}}},
+         "topic": {"type": "string", "maxLength": 80},
+         "source_id": {"type": "string", "maxLength": 80, "description": "Id of a library source this fact is taken from; empty clears the link."},
+         "cites": {"type": "string", "maxLength": 80, "description": "Same as source_id."}}},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False, "title": "Update a fact"}},
     {"name": "othman_forget", "title": "Forget a remembered fact",
      "description": "Delete one remembered fact by its id. This cannot be undone.",
@@ -327,7 +335,8 @@ class OthmanService:
         if notes:
             for i, n in enumerate(notes):
                 used.append(Hit(book_id=f"note:{n.id}", title=n.topic or "remembered fact",
-                                locator="note", text=n.fact, score=1.0, ordinal=i, basis="note"))
+                                locator="note", text=n.fact, score=1.0, ordinal=i,
+                                basis=note_basis(n, self.library)))
         if not used:
             return None
         result = grounded_answer(self.model, question, used, threshold=self.cfg.idk_threshold,
@@ -451,7 +460,9 @@ class OthmanService:
         if not isinstance(fact, str):
             raise ToolError("fact is required")
         try:
-            note = self.notes.add(fact, topic=str(topic), origin="claude")
+            note = self.notes.add(fact, topic=str(topic), origin="claude",
+                                 cites=str(args.get("source_id") or args.get("cites") or ""),
+                                 library=self.library)
         except NoteError as e:
             raise ToolError(str(e)) from None
         safe_call(self.sync, "note_put", note)
@@ -465,10 +476,14 @@ class OthmanService:
         nid = args.get("id")
         if not isinstance(nid, str) or not nid.strip():
             raise ToolError("id is required")
-        if args.get("fact") is None and args.get("topic") is None:
-            raise ToolError("give a new fact and/or topic")
+        if args.get("fact") is None and args.get("topic") is None and "source_id" not in args and "cites" not in args:
+            raise ToolError("give a new fact, a topic, or a source_id/cites link")
         try:
-            note = self.notes.update(nid.strip(), fact=args.get("fact"), topic=args.get("topic"))
+            kw = {}
+            if "source_id" in args or "cites" in args:
+                kw["cites"] = str(args.get("source_id") if args.get("source_id") is not None else args.get("cites") or "")
+            note = self.notes.update(nid.strip(), fact=args.get("fact"), topic=args.get("topic"),
+                                     library=self.library, **kw)
         except NoteError as e:
             raise ToolError("unknown note id" if str(e) == "unknown_note" else str(e)) from None
         safe_call(self.sync, "note_put", note)
@@ -580,8 +595,7 @@ class OthmanService:
         if self.memory is None:
             out = {"enabled": False, "note": "calibration memory is disabled"}
             if self.notes is not None:
-                out["facts"] = [n.to_dict() for n in self.notes.list(limit=200)]
-                out["facts_count"] = self.notes.count()
+                out.update(self._facts_view())
             return out
         ov = self.memory.stats(None)
         def row(st):
@@ -596,9 +610,32 @@ class OthmanService:
         if not ov.n:
             out["note"] = "No resolved answers yet, so memory does not adjust confidence."
         if self.notes is not None:
-            out["facts"] = [n.to_dict() for n in self.notes.list(limit=200)]
-            out["facts_count"] = self.notes.count()
+            out.update(self._facts_view())
         return out
+
+    def _facts_view(self) -> dict:
+        notes = self.notes.list(limit=200)
+        if self.library is not None:
+            self.notes.backfill_cites(self.library)
+            notes = self.notes.list(limit=200)
+        books = {b.id: b for b in (self.library.list() if self.library else [])}
+        facts = []
+        linked = 0
+        for n in notes:
+            d = n.to_dict()
+            b = books.get(n.cites) if n.cites else None
+            if b is not None:
+                d["cited_source"] = {"id": b.id, "title": b.title, "source_kind": b.source_kind}
+                d["counts_as_evidence"] = b.source_kind in REAL_SOURCE_KINDS
+                if d["counts_as_evidence"]:
+                    linked += 1
+            else:
+                d["cited_source"] = None
+                d["counts_as_evidence"] = False
+            facts.append(d)
+        return {"facts": facts, "facts_count": self.notes.count(),
+                "facts_linked": linked, "facts_capped": self.notes.count() - linked}
+
 
     # -- othman_analyze / othman_inspire (read-only; allowed on --http)
     def _topic(self, args: dict) -> str:

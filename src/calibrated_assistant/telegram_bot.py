@@ -834,8 +834,9 @@ class TelegramBot:
     def _note_hits(self, question: str, *, min_overlap: int) -> list:
         if self.notes is None or not self.notes.count():
             return []
+        from .notes import note_basis
         return [Hit(book_id=f"note:{n.id}", title=n.topic or ("معلومة محفوظة" if re.search(r"[\u0600-\u06ff]", n.fact) else "remembered fact"),
-                    locator="note", text=n.fact, score=1.0, ordinal=i, basis="note")
+                    locator="note", text=n.fact, score=1.0, ordinal=i, basis=note_basis(n, self.library))
                 for i, n in enumerate(self.notes.search(question, min_overlap=min_overlap))]
 
     def _try_book_answer(self, question: str, lang: str) -> str | None:

@@ -60,6 +60,17 @@ By default each copy of Othman keeps its own local library and notebook. Turn on
 
 `othman_about` shows the sync status (device, pending pushes, last error).
 
+### Remembered facts that cite a paper
+
+A fact stored with `othman_remember` counts as evidence (confidence may reach 0.95) when it cites a library source
+whose `source_kind` is `file` or `url`. The link is stored on the fact (`cites`) and travels with sync.
+
+* Matching: an explicit `source_id` / `cites` argument, an arXiv id in the fact (`2210.03629` or `arXiv:2210.03629`),
+  or a distinctive paper title. A fact that cites nothing, cites a paper not in the library, or is marked
+  «استنتاج كلود» stays capped at 0.70.
+* Existing facts are linked automatically the first time `othman_memory` is called (and after each sync pull).
+  `othman_memory` shows `cited_source`, `facts_linked` and `facts_capped`.
+
 ### Provenance and PDFs
 
 * Every source records **who added it** (`added_by`: claude, telegram, cli) separately from **where the content came

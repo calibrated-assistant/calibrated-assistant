@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass, field
 from urllib.parse import urlsplit
 
 from .books import REAL_SOURCE_KINDS, Hit, Library
+from .notes import note_basis
 from .webtool import FetchError, PublicFetcher, check_url
 
 THRESHOLD_DEFAULT, CAP_DEFAULT = 0.55, 0.95
@@ -163,7 +164,7 @@ def gather_context(topic: str, *, library: Library | None = None, notes=None,
         for i, n in enumerate(notes.search(topic)):
             sid = f"note:{n.id}"
             hits.append(Hit(book_id=sid, title=n.topic or "remembered fact", locator="note",
-                            text=n.fact, score=1.0, ordinal=i, basis="note"))
+                            text=n.fact, score=1.0, ordinal=i, basis=note_basis(n, library)))
             labels[sid] = n.topic or "remembered fact"
     fetches: list[dict] = []
     urls = extract_urls(topic)
