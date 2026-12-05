@@ -66,7 +66,8 @@ from .books import REAL_SOURCE_KINDS, BookError, DuplicateText, Hit, Library, fo
 from .retrieve import search_knowledge, reply_lang
 from .notes import AuditLog, NoteError, Notes, note_basis, refuse_secrets
 from .sync import build_sync, safe_call, safe_pull
-from .paths import PathError, app_data_dir, books_dir, ensure_dir, notes_path, resolve_under, sources_dir, audit_path
+from .paths import PathError, app_data_dir, books_dir, ensure_dir, notes_path, resolve_under, sources_dir, audit_path, tasks_path
+from . import tasks as taskmod
 from .explore import analyze as run_analysis, inspire as run_inspiration
 from .webtool import ALLOWED_HOSTS, FetchError, PublicFetcher, check_url
 
@@ -149,6 +150,20 @@ TOOLS = [
          "topic": {"type": "string", "minLength": 3, "maxLength": 4000, "description": "The topic to brainstorm about."},
          "n": {"type": "integer", "minimum": 1, "maximum": 10, "description": "How many ideas (default 5, max 10)."}}},
      "annotations": {**_RO, "title": "Inspire"}},
+    {"name": "othman_task_list", "title": "List Othman's background tasks",
+     "description": "List background tasks (id, kind, status, schedule, short result). Tasks run on the box worker; "
+                    "results arrive through sync.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
+         "status": {"type": "string", "enum": list(taskmod.STATUSES)},
+         "limit": {"type": "integer", "minimum": 1, "maximum": 50}}},
+     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False,
+                     "title": "List tasks"}},
+    {"name": "othman_task_status", "title": "Status and result of a task",
+     "description": "Full status of one background task: step log, result text, confidence and error.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["id"], "properties": {
+         "id": {"type": "string", "minLength": 3, "maxLength": 40}}},
+     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False,
+                     "title": "Task status"}},
 ]
 
 WRITE_TOOLS = [
@@ -207,6 +222,32 @@ WRITE_TOOLS = [
          "id": {"type": "string", "minLength": 3, "maxLength": 80}}},
      "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False, "title": "Forget a fact"}},
 ]
+WRITE_TOOLS += [
+    {"name": "othman_task_add", "title": "Give Othman a background task",
+     "description": (
+         "Queue a background task. Othman's own abilities only: research (deep answer from his library and facts, with "
+         "citations), think (deep reasoning), reflect (contemplation/creative insight), analyze, inspire, summarize (one "
+         "source), extract_facts (one source -> memory), fetch_url (public http/https page -> library), reminder. "
+         "Optional schedule in Jerusalem time, e.g. 'every day at 09:00', 'in 30 minutes', or an object "
+         "{type: once|daily|weekly|interval, at|time|weekday|every_minutes}. The task runs on the box worker (the only "
+         "executor) once sync carries it there; read the result later with othman_task_status. He never messages anyone "
+         "but the owner, buys nothing, runs no commands and submits nothing to any ledger."),
+     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["request"], "properties": {
+         "request": {"type": "string", "minLength": 2, "maxLength": 2000, "description": "The task in plain words."},
+         "kind": {"type": "string", "enum": list(taskmod.KINDS), "description": "Optional; otherwise classified."},
+         "source": {"type": "string", "maxLength": 200, "description": "Source id/title/arXiv id for summarize or extract_facts."},
+         "url": {"type": "string", "maxLength": 500, "description": "For fetch_url."},
+         "schedule": {"description": "Optional schedule (text or object)."},
+         "notify_telegram": {"type": "boolean", "description": "Also push the result to the owner on Telegram (default false)."}}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False,
+                     "title": "Add a task"}},
+    {"name": "othman_task_cancel", "title": "Cancel a background task",
+     "description": "Ask the worker to cancel a task (a running task stops at its next step; a recurring task stops recurring).",
+     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["id"], "properties": {
+         "id": {"type": "string", "minLength": 3, "maxLength": 40}}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False,
+                     "title": "Cancel a task"}},
+]
 WRITE_NAMES = {t["name"] for t in WRITE_TOOLS}
 
 
@@ -220,7 +261,8 @@ def writes_enabled(env=None) -> bool:
 
 
 TOOL_NAMES = {t["name"] for t in TOOLS} | WRITE_NAMES
-EXPENSIVE = {"othman_ask", "othman_pool_preview", "othman_add_source", "othman_analyze", "othman_inspire"}
+EXPENSIVE = {"othman_ask", "othman_pool_preview", "othman_add_source", "othman_analyze", "othman_inspire",
+             "othman_task_add"}
 
 
 class ToolError(RuntimeError):
@@ -281,13 +323,14 @@ def _fetch_view(log_):
 class OthmanService:
     def __init__(self, cfg: Config, model, memory, *, mcp_factory, fetcher_factory=PublicFetcher, now=None, clock=time.monotonic,
                  library: Library | None = None, notes: Notes | None = None, audit: AuditLog | None = None,
-                 sources_root: Path | None = None, allow_write: bool = True, sync=None):
+                 sources_root: Path | None = None, allow_write: bool = True, sync=None, tasks=None):
         self.cfg, self.model, self.memory = cfg, model, memory
         self.mcp_factory, self.fetcher_factory, self.now, self.clock = mcp_factory, fetcher_factory, now, clock
         self.library, self.notes, self.audit = library, notes, audit
         self.sources_root = Path(sources_root) if sources_root else None
         self.allow_write = allow_write
         self.sync = sync   # optional shared store (OTHMAN_SYNC); None = local only
+        self.tasks = tasks  # optional TaskStore; the box worker executes, this side only queues and reads
         self._pool_cache: tuple[float, dict] | None = None
         self._pool_lock = threading.Lock()
 
@@ -677,13 +720,80 @@ class OthmanService:
                 "how_to_teach": "To teach Othman a field, add sources with othman_add_source (text or a file in the sources folder), then ask with othman_ask.",
                 "how_to_read_an_answer": "If mode is source, the answer is quoted from a local source with a citation (idk when the sources are not enough). Otherwise answer is yes, no or idk; confidence is the probability the answer is correct (null for idk)."}
 
+    # -- background tasks
+    def _task_store(self):
+        if self.tasks is None:
+            raise ToolError("tasks are not available on this server")
+        return self.tasks
+
+    def task_add(self, args: dict) -> dict:
+        store = self._task_store()
+        req = args.get("request")
+        if not isinstance(req, str) or len(req.strip()) < 2:
+            raise ToolError("request is required")
+        from .retrieve import reply_lang
+        kind = args.get("kind")
+        plan = taskmod.plan_task(self.model, req) if kind not in taskmod.KINDS else \
+            {"kind": kind, "topic": req, "source": "", "url": "", "schedule": taskmod.parse_schedule(req)}
+        if plan["kind"] == "refuse":
+            raise ToolError("outside Othman's abilities (no messaging others, no spending, no commands, no ledger)")
+        for k in ("source", "url"):
+            if isinstance(args.get(k), str) and args[k].strip():
+                plan[k] = args[k].strip()
+        if "schedule" in args:
+            plan["schedule"] = taskmod.normalize_schedule(args.get("schedule"))
+            if args.get("schedule") and plan["schedule"] is None:
+                raise ToolError("could not understand the schedule")
+        params = {k: plan.get(k) for k in ("topic", "source", "url") if plan.get(k)}
+        try:
+            t = store.add(plan["kind"], req, params=params, lang=reply_lang(req), created_by="claude",
+                          schedule=plan.get("schedule"), notify=bool(args.get("notify_telegram", False)))
+        except taskmod.TaskError as e:
+            raise ToolError("daily task limit reached" if str(e) == "daily_cap" else str(e)) from None
+        safe_call(self.sync, "task_put", t)
+        if self.audit:
+            self.audit.append("task_add", origin="claude", task=t.id, kind=t.kind, scheduled=bool(t.schedule))
+        out = {"ok": True, **t.view(full=False)}
+        out["note"] = ("queued; the box worker runs it after sync, check othman_task_status" if self.sync is not None
+                       else "queued locally, but sync is off here, so the box worker cannot see it; turn on sync")
+        return out
+
+    def task_list(self, args: dict) -> dict:
+        store = self._task_store()
+        safe_pull(self.sync)
+        st = args.get("status") if args.get("status") in taskmod.STATUSES else None
+        limit = max(1, min(int(args.get("limit") or 20), 50))
+        rows = store.list(status=st, limit=limit)
+        return {"tasks": [t.view() for t in rows], "count": store.count()}
+
+    def task_status(self, args: dict) -> dict:
+        store = self._task_store()
+        safe_pull(self.sync)
+        t = store.get(str(args.get("id") or ""))
+        if t is None:
+            raise ToolError("unknown task id")
+        return t.view(full=True)
+
+    def task_cancel(self, args: dict) -> dict:
+        store = self._task_store()
+        try:
+            t = store.request_cancel(str(args.get("id") or ""))
+        except taskmod.TaskError:
+            raise ToolError("unknown task id") from None
+        safe_call(self.sync, "task_put", t)
+        if self.audit:
+            self.audit.append("task_cancel_request", origin="claude", task=t.id)
+        return {"ok": True, "id": t.id, "status": t.status, "cancel_requested": True}
+
     def call(self, name: str, args: dict) -> dict:
         return {"othman_ask": self.ask, "othman_pool_preview": self.pool_preview, "othman_passport": self.passport,
                 "othman_memory": self.memory_view, "othman_about": self.about,
                 "othman_analyze": self.analyze, "othman_inspire": self.inspire,
                 "othman_add_source": self.add_source, "othman_list_sources": self.list_sources,
                 "othman_remove_source": self.remove_source, "othman_remember": self.remember,
-                "othman_update_memory": self.update_memory, "othman_forget": self.forget}[name](args)
+                "othman_update_memory": self.update_memory, "othman_forget": self.forget,
+                "othman_task_add": self.task_add, "othman_task_list": self.task_list,
+                "othman_task_status": self.task_status, "othman_task_cancel": self.task_cancel}[name](args)
 
 
 # ---------------------------------------------------------------- the protocol (transport-independent)
@@ -882,10 +992,11 @@ def build_service(cfg: Config | None = None, *, env=None) -> OthmanService:
     memory = Memory(resolve_memory_path(cfg, env)) if cfg.use_memory else None
     src = ensure_dir(sources_dir(env))
     library, notes = Library(books_dir(env)), Notes(notes_path(env))
+    tasks = taskmod.TaskStore(tasks_path(env))
     svc = OthmanService(cfg, model, memory, mcp_factory=lambda: McpClient(
         cfg.mcp_url, timeout=cfg.mcp_timeout, retries=cfg.mcp_retries, backoff=cfg.backoff),
         library=library, notes=notes, audit=AuditLog(audit_path(env)),
-        sources_root=src, sync=build_sync(env, library=library, notes=notes))
+        sources_root=src, sync=build_sync(env, library=library, notes=notes, tasks=tasks), tasks=tasks)
     return svc
 
 

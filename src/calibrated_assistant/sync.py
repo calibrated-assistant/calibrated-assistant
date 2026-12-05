@@ -50,7 +50,7 @@ log = logging.getLogger(__name__)
 
 EVENT_DIR = "events"
 SCHEMA = 1
-KINDS = ("source.put", "source.del", "note.put", "note.del")
+KINDS = ("source.put", "source.del", "note.put", "note.del", "task.put")
 _NAME = re.compile(r"^events/\d{8}T\d{6}\d{6}Z-[a-z0-9-]{1,40}-[0-9a-f]{12}\.json\.gz$")
 _TOKEN_SHAPE = re.compile(r"(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")
 
@@ -345,8 +345,9 @@ def _version(ev: dict) -> list:
 class SyncedStore:
     def __init__(self, backend: Backend, *, library: Library | None, notes: Notes | None, state_dir: Path,
                  device: str | None = None, min_interval: float = 15.0, clock: Callable[[], float] = time.monotonic,
-                 now: Callable[[], datetime] = _now):
+                 now: Callable[[], datetime] = _now, tasks=None):
         self.backend, self.library, self.notes = backend, library, notes
+        self.tasks = tasks   # optional TaskStore: tasks created in Claude run on the box worker
         self.state_dir = ensure_dir(Path(state_dir))
         self.outbox = ensure_dir(self.state_dir / "outbox")
         self.state_path = self.state_dir / "state.json"
@@ -457,6 +458,11 @@ class SyncedStore:
     def note_del(self, note_id: str) -> dict:
         return self._publish("note.del", f"note:{note_id}", {})
 
+    def task_put(self, task) -> dict | None:
+        if self.tasks is None:
+            return None
+        return self._publish("task.put", f"task:{task.id}", task.to_dict())
+
     def flush(self) -> int:
         """Push everything waiting in the outbox in one batch. Returns how many were sent.
 
@@ -561,6 +567,13 @@ class SyncedStore:
 
     def _apply(self, ev: dict) -> None:
         key, ver, kind, data = ev["key"], _version(ev), ev["kind"], ev.get("data") or {}
+        if kind == "task.put":
+            # tasks merge field by field (executor rev, sticky cancel), whatever order events arrive in
+            if self.tasks is not None:
+                self.tasks.merge_remote(data)
+            if self._newer(key, ver):
+                self.state["versions"][key] = ver
+            return
         if not self._newer(key, ver):
             return
         rid = key.split(":", 1)[1]
@@ -605,6 +618,11 @@ class SyncedStore:
                     if f"note:{note.id}" not in self.state["versions"]:
                         self._publish("note.put", f"note:{note.id}", note.to_dict(), flush=False)
                         n += 1
+            if self.tasks is not None:
+                for t in self.tasks.list(limit=500):
+                    if f"task:{t.id}" not in self.state["versions"]:
+                        self._publish("task.put", f"task:{t.id}", t.to_dict(), flush=False)
+                        n += 1
         return n
 
     def status(self) -> dict:
@@ -617,7 +635,7 @@ class SyncedStore:
 # ---------------------------------------------------------------- wiring
 
 def build_sync(env=None, *, library: Library | None, notes: Notes | None,
-               state_dir: Path | None = None) -> SyncedStore | None:
+               state_dir: Path | None = None, tasks=None) -> SyncedStore | None:
     """OTHMAN_SYNC unset/off -> None (local only). Any setup problem -> warning + None (local only).
 
     state_dir must be private to ONE (library, notebook) pair: the state records which events that pair applied."""
@@ -640,7 +658,7 @@ def build_sync(env=None, *, library: Library | None, notes: Notes | None,
         else:
             raise SyncError(f"unknown OTHMAN_SYNC mode: {mode}")
         store = SyncedStore(backend, library=library, notes=notes, state_dir=state_dir,
-                            device=env.get("OTHMAN_SYNC_DEVICE"), min_interval=interval)
+                            device=env.get("OTHMAN_SYNC_DEVICE"), min_interval=interval, tasks=tasks)
         store.start(check=getattr(backend, "check", None))
         log.info("sync on (%s, device %s)", type(backend).__name__, store.device)
         return store

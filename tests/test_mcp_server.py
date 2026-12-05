@@ -96,8 +96,8 @@ def test_notifications_and_responses_get_no_reply_and_unknown_methods_error():
     assert rpc(d, "tools/call", {"name": "mizan_check", "arguments": {}})["error"]["code"] == -32602
 
 
-READ_NAMES = {"othman_ask", "othman_pool_preview", "othman_passport", "othman_memory", "othman_about", "othman_analyze", "othman_inspire"}
-WRITE_NAMES = {"othman_add_source", "othman_list_sources", "othman_remove_source", "othman_remember", "othman_update_memory", "othman_forget"}
+READ_NAMES = {"othman_ask", "othman_pool_preview", "othman_passport", "othman_memory", "othman_about", "othman_analyze", "othman_inspire", "othman_task_list", "othman_task_status"}
+WRITE_NAMES = {"othman_add_source", "othman_list_sources", "othman_remove_source", "othman_remember", "othman_update_memory", "othman_forget", "othman_task_add", "othman_task_cancel"}
 
 
 def test_tool_list_stdio_includes_write_tools_http_does_not():
@@ -223,7 +223,7 @@ def test_stdio_loop_speaks_newline_delimited_json_only():
     ms.serve_stdio(d, io.StringIO(lines), out)
     msgs = [json.loads(x) for x in out.getvalue().splitlines()]
     assert [m.get("id") for m in msgs] == [1, None, 2] and msgs[1]["error"]["code"] == -32700
-    assert len(msgs[2]["result"]["tools"]) == 13
+    assert len(msgs[2]["result"]["tools"]) == 17
 
 
 def test_stdio_subprocess_end_to_end_with_the_stub_model(tmp_path):
@@ -263,7 +263,7 @@ def test_http_secret_path_and_bearer_both_work():
     r = c.post("/mcp", json=INIT, headers={"Authorization": f"Bearer {TOKEN}"})
     assert r.status_code == 200
     r = c.post(f"/mcp/{TOKEN}", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    assert len(r.json()["result"]["tools"]) == 7
+    assert len(r.json()["result"]["tools"]) == 9
 
 
 def test_http_rejects_bad_credentials_without_revealing_anything():

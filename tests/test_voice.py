@@ -148,3 +148,73 @@ def test_non_owner_voice_is_refused(tmp_path):
     bot.handle_update({"message": {"chat": {"id": 9, "type": "private"}, "from": stranger,
                                    "voice": {"file_id": "AAA", "duration": 2}}})
     assert any("خاص" in t or "private" in t for t in api.texts())
+
+
+# ---------- Arabic voice: always Arabic, colloquial, configurable
+
+def test_arabic_requests_never_get_an_english_voice(monkeypatch):
+    from calibrated_assistant.voice import LEVANTINE_VOICES, VOICE_EN, pick_voice
+    monkeypatch.delenv("OTHMAN_TTS_VOICE", raising=False)
+    assert pick_voice("ar") == "ar-LB-RamiNeural"
+    assert pick_voice("ar", "laith") == "ar-SY-LaithNeural"
+    assert pick_voice("ar", "en-US-AndrewNeural") != VOICE_EN       # an English name is not accepted for Arabic
+    monkeypatch.setenv("OTHMAN_TTS_VOICE", "taim")
+    assert pick_voice("ar") == "ar-JO-TaimNeural"
+    assert pick_voice("en") == VOICE_EN
+    assert set(LEVANTINE_VOICES) >= {"taim", "laith", "rami", "sana", "amany", "layla"}
+
+
+def test_spoken_version_is_short_levantine_without_symbols():
+    from calibrated_assistant.voice import spoken_version
+
+    class Rewriter:
+        def complete_json(self, system, user, **kw):
+            assert "Levantine" in system
+            return json.dumps({"spoken": "ميم جي بي تي بيشتغل زي نظام تشغيل. ثقتي 92%، حسب ورقة MemGPT."})
+
+    out = spoken_version(Rewriter(), "MemGPT is ...\n\nثقتي: 92%\nالمصدر:\n• MemGPT (2310.08560) — §1 #1", "ar")
+    assert "اتنين وتسعين بالمية" in out
+    assert not any(ch in out for ch in "%•§#")
+
+
+def test_spoken_version_never_reads_english_for_an_arabic_question():
+    from calibrated_assistant.voice import spoken_version
+
+    class Broken:
+        def complete_json(self, *a, **k):
+            raise RuntimeError("down")
+
+    out = spoken_version(Broken(), "I don't know. I couldn't find a sufficient answer in the book.", "ar")
+    assert not any(c.isascii() and c.isalpha() for c in out)
+    ar_idk = spoken_version(None, "ما بعرف. ما لقيت إجابة كافية بهاد الكتاب.", "ar")
+    assert ar_idk.startswith("ما بعرف")
+
+
+def test_voice_name_command_and_arabic_voice_used(tmp_path, monkeypatch):
+    from calibrated_assistant import telegram_bot as tb
+    bot, api, _ = make_bot(tmp_path)
+    bot.handle_update({"message": {"chat": {"id": OWNER["id"], "type": "private"}, "from": OWNER, "text": "/voice_name"}})
+    assert "rami" in api.texts()[-1].lower()
+    bot.handle_update({"message": {"chat": {"id": OWNER["id"], "type": "private"}, "from": OWNER, "text": "/voice_name laith"}})
+    assert "ar-SY-LaithNeural" in api.texts()[-1]
+    used = []
+    monkeypatch.setattr(tb, "synthesize", lambda text, dest, lang="ar", voice=None, **k:
+                        used.append(voice) or Path(dest).write_bytes(b"OggS"))
+    bot._speak_reply(OWNER["id"], "I don't know.", "ar")
+    assert used == ["ar-SY-LaithNeural"]
+
+
+def test_chat_persona_asks_for_friendly_colloquial_arabic():
+    from calibrated_assistant.telegram_bot import CHAT_SYSTEM
+    assert "colloquial" in CHAT_SYSTEM and "not stiff formal MSA" in CHAT_SYSTEM
+
+
+def test_spoken_confidence_always_matches_the_reply():
+    from calibrated_assistant.voice import spoken_version
+
+    class WrongNumber:
+        def complete_json(self, *a, **k):
+            return json.dumps({"spoken": "ميم جي بي تي بيدير الذاكرة بطبقات. ثقتي تسعة وعشرين بالمية."})
+
+    out = spoken_version(WrongNumber(), "MemGPT ...\n\nثقتي: 92%", "ar")
+    assert "اتنين وتسعين بالمية" in out and "تسعة وعشرين" not in out

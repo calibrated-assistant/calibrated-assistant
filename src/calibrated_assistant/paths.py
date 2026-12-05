@@ -54,6 +54,10 @@ def notes_path(env=None) -> Path:
     return app_data_dir(env) / "notes.sqlite3"
 
 
+def tasks_path(env=None) -> Path:
+    return app_data_dir(env) / "tasks.sqlite3"
+
+
 def audit_path(env=None) -> Path:
     return app_data_dir(env) / "audit.jsonl"
 

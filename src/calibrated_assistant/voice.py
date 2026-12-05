@@ -23,11 +23,22 @@ log = logging.getLogger(__name__)
 
 GROQ_AUDIO_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 WHISPER_MODELS = ("whisper-large-v3-turbo", "whisper-large-v3")
-# Jordanian Arabic is the closest official locale to Palestinian Levantine; Taim is a natural male voice.
-VOICE_AR = "ar-JO-TaimNeural"
+# Levantine Edge voices (no account, no key). Jordanian is the closest locale to Palestinian speech.
+# The default is chosen in docs (see VOICE_NOTES); override with OTHMAN_TTS_VOICE or /voice_name.
+LEVANTINE_VOICES = {
+    "taim": "ar-JO-TaimNeural",     # male, Jordan
+    "sana": "ar-JO-SanaNeural",     # female, Jordan
+    "laith": "ar-SY-LaithNeural",   # male, Syria
+    "amany": "ar-SY-AmanyNeural",   # female, Syria
+    "rami": "ar-LB-RamiNeural",     # male, Lebanon
+    "layla": "ar-LB-LaylaNeural",   # female, Lebanon
+}
+# Compared on 5 Dec 2026: one colloquial Levantine sentence per voice, read back by Whisper (share of words heard
+# right): Rami 0.89, Taim 0.79 (at -4%), Layla 0.79, Laith 0.74, Sana 0.70, Amany 0.64. Rami is clearest.
+VOICE_AR = "ar-LB-RamiNeural"
 VOICE_EN = "en-US-AndrewNeural"
-# Tried, in order, when picking an Arabic voice: ar-JO-TaimNeural (chosen), ar-JO-SanaNeural,
-# ar-LB-RamiNeural, ar-LB-LaylaNeural, ar-SY-LaithNeural.
+TTS_RATE = "-4%"      # a touch slower than default sounds less rushed in Arabic
+TTS_PITCH = "+0Hz"
 MAX_AUDIO_SECONDS = 120
 MAX_AUDIO_BYTES = 20 * 1024 * 1024
 MAX_SPEAK_CHARS = 900
@@ -206,11 +217,106 @@ def _ar_num(n: int) -> str:
     return f"{_AR_ONES[ones]} و{_AR_TENS[tens]}"
 
 
-def pick_voice(lang: str) -> str:
-    return VOICE_AR if (lang or "ar").startswith("ar") else VOICE_EN
+def resolve_voice_name(name: str | None) -> str | None:
+    """'laith' / 'ar-SY-LaithNeural' -> the full Levantine voice name, else None."""
+    n = (name or "").strip()
+    if not n:
+        return None
+    if n.lower() in LEVANTINE_VOICES:
+        return LEVANTINE_VOICES[n.lower()]
+    for full in LEVANTINE_VOICES.values():
+        if full.lower() == n.lower():
+            return full
+    return None
 
 
-def synthesize(text: str, dest: Path, *, lang: str = "ar", voice: str | None = None) -> Path:
+def default_ar_voice(env=None) -> str:
+    env = os.environ if env is None else env
+    return resolve_voice_name(env.get("OTHMAN_TTS_VOICE")) or VOICE_AR
+
+
+def pick_voice(lang: str, preferred: str | None = None) -> str:
+    """Arabic requests always get an Arabic voice (never English, even for «ما بعرف»)."""
+    if (lang or "ar").startswith("ar"):
+        return resolve_voice_name(preferred) or default_ar_voice()
+    return VOICE_EN
+
+
+SPOKEN_PROMPT = (
+    "Rewrite the assistant's reply as a SHORT spoken voice note in natural everyday Palestinian/Levantine Arabic "
+    "(عامية شامية عادية وودودة، مش فصحى رسمية), as if talking to a friend. Rules: plain sentences only; no markdown, "
+    "bullets, emojis, URLs, ids or symbols; keep product/paper names like MemGPT as they are; write numbers as spoken "
+    "Arabic words, EXCEPT the confidence: copy it exactly as digits with a percent sign (e.g. «ثقتي 92%»); mention the source "
+    "in a few words at most (e.g. «حسب ورقة MemGPT»); if the reply says it doesn't know, say «ما بعرف» plainly and why "
+    "in one sentence. At most 450 characters. Reply with ONLY JSON: {\"spoken\": \"...\"}."
+)
+
+
+def _mostly_latin(text: str) -> bool:
+    ar = sum(1 for c in text or "" if "\u0600" <= c <= "\u06ff")
+    la = sum(1 for c in text or "" if c.isascii() and c.isalpha())
+    return la > ar
+
+
+_SYMBOLS = re.compile(r"[*_#`>|•▪●■◆→←⇒✅⚠️📌⏰⏳🛑🤷\[\]{}<>~^=+]+")
+
+
+def spoken_numbers_ar(text: str) -> str:
+    """Write small numbers and percentages as spoken Levantine words."""
+    def pct(m):
+        return f"{_ar_num(max(0, min(100, int(m.group(1)))))} بالمية"
+    text = re.sub(r"(\d{1,3})\s*[%٪]", pct, text)
+
+    def num(m):
+        n = int(m.group(0))
+        return _ar_num(n) if n <= 100 else m.group(0)
+    return re.sub(r"(?<![\w.])\d{1,3}(?![\w.])", num, text)
+
+
+_CONF_IN_REPLY = re.compile(r"(?:ثقتي|الثقة|confidence)\D{0,12}(\d{1,3})\s*[%٪]", re.I)
+
+
+def spoken_version(model, reply: str, lang: str) -> str:
+    """The text to speak. Arabic: a short Levantine rewrite (model), with a safe fallback that never turns English."""
+    # citation lines ("• Title — §1 #7") are for reading, not for hearing
+    plain = "\n".join(l for l in (reply or "").splitlines()
+                       if not re.search(r"§|—\s*(p\.|ص|#)|^\s*•\s.*\(\d{4}\.\d{4,5}\)", l))
+    base = speakable(plain, lang=lang)
+    if not (lang or "ar").startswith("ar"):
+        return base
+    out = ""
+    fn = getattr(model, "complete_json", None) if model is not None else None
+    if fn is not None and base:
+        import json as _json
+        for attempt in range(2):     # Groq json mode sometimes rejects one output; one more try is cheap
+            try:
+                raw = fn(SPOKEN_PROMPT, (reply or "")[:2500], max_tokens=1500, temperature=0.3)
+                m = re.search(r"\{.*\}", raw or "", re.S)
+                out = str((_json.loads(m.group(0)) if m else {}).get("spoken") or "").strip()
+                if out:
+                    break
+            except Exception as e:
+                log.info("spoken rewrite failed (%s)%s", type(e).__name__, "; retrying" if attempt == 0 else "; using the plain reply")
+                out = ""
+    if not out or _mostly_latin(out):
+        out = base
+    if _mostly_latin(out):
+        # never read an English text in an English voice for an Arabic question
+        out = "الجواب مكتوب بالرسالة، بس ما قدرت أحكيه بالعربي هلأ."
+    out = _SYMBOLS.sub(" ", out)
+    out = spoken_numbers_ar(out)
+    # the spoken confidence must be the reply's confidence, word for word
+    m = _CONF_IN_REPLY.search(reply or "")
+    if m:
+        want = f"{_ar_num(max(0, min(100, int(m.group(1)))))} بالمية"
+        if want not in out:
+            out = re.sub(r"ثقتي[^.،]{0,40}بالمية[.،]?", "", out).strip()
+            out = f"{out} ثقتي {want}."
+    return re.sub(r"\s{2,}", " ", out).strip()[:MAX_SPEAK_CHARS]
+
+
+def synthesize(text: str, dest: Path, *, lang: str = "ar", voice: str | None = None,
+               rate: str | None = None, pitch: str | None = None) -> Path:
     """Write an OGG/Opus voice note to dest. Raises VoiceError on failure."""
     spoken = speakable(text, lang=lang)
     if not spoken:
@@ -227,7 +333,8 @@ def synthesize(text: str, dest: Path, *, lang: str = "ar", voice: str | None = N
     with tempfile.TemporaryDirectory() as td:
         mp3 = Path(td) / "out.mp3"
         try:
-            _edge_save(spoken, voice, mp3)
+            _edge_save(spoken, voice, mp3, rate=rate or os.environ.get("OTHMAN_TTS_RATE") or TTS_RATE,
+                       pitch=pitch or os.environ.get("OTHMAN_TTS_PITCH") or TTS_PITCH)
         except Exception as e:
             log.warning("tts failed (%s)", type(e).__name__)
             raise VoiceError("tts_failed") from None
@@ -235,12 +342,12 @@ def synthesize(text: str, dest: Path, *, lang: str = "ar", voice: str | None = N
     return dest
 
 
-def _edge_save(text: str, voice: str, dest: Path) -> None:
+def _edge_save(text: str, voice: str, dest: Path, *, rate: str = TTS_RATE, pitch: str = TTS_PITCH) -> None:
     import asyncio
     import edge_tts
 
     async def run():
-        await edge_tts.Communicate(text, voice).save(str(dest))
+        await edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).save(str(dest))
 
     try:
         asyncio.run(run())

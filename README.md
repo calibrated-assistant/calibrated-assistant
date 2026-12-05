@@ -120,6 +120,20 @@ Telegram for new messages and replies. No webhook, no hosting, no open port.
   both sources and remembered facts, so a question like «شو هو MemGPT؟» still finds the English paper. The reply text
   and TTS voice follow the question's language (Whisper or the transcript), not the language of the sources.
 
+- Background tasks (`/task`, `/tasks`, `/task_status <id>`, `/task_cancel <id>`, or «اعملي مهمة…» / «ذكّرني…», typed or
+  spoken): research with sub-questions and citations, analyze, inspire, summarize a source, extract facts from a source
+  into memory (15 per task, 60 a day; facts from written text never count as evidence), fetch a public http(s) page into
+  the library (2 MB cap, public IPs only), reminders and schedules in Jerusalem time («كل يوم الساعة 9…»). The queue is
+  SQLite (`tasks.sqlite3` in the data dir) and survives restarts: a task that was running when the process died is
+  retried up to 3 times. Statuses: queued, running, done, failed, canceled; each task keeps a step log, a max runtime
+  (checked between steps), Groq 429 backoff, a daily cap (`OTHMAN_TASK_DAILY_CAP`, default 40 runs) and 1–2 worker
+  threads (`OTHMAN_TASK_WORKERS`). Results go only to the owner, in the request's language, with voice when the request
+  came by voice. Every task action is in the audit log. Tasks created in Claude (`othman_task_add`) travel through sync
+  and run on the box worker only (`OTHMAN_TASK_EXECUTOR=0` turns a worker off).
+- Voice: Arabic questions always get an Arabic voice and a short spoken Levantine rewrite (no symbols, numbers in
+  words, the exact confidence). Default voice `ar-LB-RamiNeural` at -4% rate; choose with `/voice_name taim|laith|rami|sana|amany|layla`
+  or `OTHMAN_TTS_VOICE` (also `OTHMAN_TTS_RATE`, `OTHMAN_TTS_PITCH`).
+
 Safety, all enforced in code (`src/calibrated_assistant/telegram_bot.py`, tests in `tests/test_telegram.py`):
 
 - **Read-only.** The MCP client the bot uses is wrapped so only `mizan_pool`, `mizan_get_passport` and `mizan_status`

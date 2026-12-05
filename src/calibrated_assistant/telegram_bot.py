@@ -53,8 +53,9 @@ from .books import (
     format_book_answer, grounded_answer,
 )
 from .books import _safe_name as _safe_download_name
-from .voice import (MAX_AUDIO_SECONDS, VoiceError, parse_voice_args, speakable, spoken_command,
-                    synthesize, transcribe)
+from .voice import (LEVANTINE_VOICES, MAX_AUDIO_SECONDS, VoiceError, parse_voice_args, pick_voice,
+                    resolve_voice_name, speakable, spoken_command, spoken_version, synthesize, transcribe)
+from . import tasks as taskmod
 
 log = logging.getLogger(__name__)
 
@@ -425,6 +426,9 @@ TEXT = {
                  "/analyze الموضوع: حلّل موضوع أو نص لنقاط، كل نقطة بثقة ومصدر (أو استدلال فقط). تحت 55% بتتنعلم مش مؤكد\n"
                  "/inspire الموضوع: أفكار واقتراحات (أفكار مش حقائق، وما بتنحفظ بالذاكرة). اختياري: /inspire 7 الموضوع\n"
                  "/voice on أو /voice off: ردّ صوتي على الرسائل المكتوبة كمان (أصلاً بصوت بس لما تبعتلي ملاحظة صوتية)\n"
+                 "/voice_name: اختار صوتي العربي (taim, laith, rami, sana, amany, layla)\n"
+                 "/task المهمة: مهمة بالخلفية (بحث، تلخيص، تحليل، أفكار، استخراج معلومات، جلب رابط، تذكير، ومواعيد زي «كل يوم الساعة 9»)\n"
+                 "/tasks: مهامك · /task_status الرقم · /task_cancel الرقم\n"
                  "/reset: امسح سياق المحادثة\n\n"
                  "بقدر أسمع ملاحظة صوتية وأردّ عليك بنص وبصوت. "
                  "ابعتلي ملف PDF أو TXT أو MD أو EPUB (حدّ 20 ميغا) بخزّنه عندي، وبعدين اسألني منه. "
@@ -491,6 +495,9 @@ TEXT = {
                  "/analyze TOPIC: break a topic or text into points, each with a confidence and a source (or reasoning only). Below 55% is marked uncertain\n"
                  "/inspire TOPIC: ideas and suggestions (ideas, not facts, and not saved to memory). Optional: /inspire 7 TOPIC\n"
                  "/voice on or /voice off: also reply with a voice note to typed messages (by default I only speak when you send a voice note)\n"
+                 "/voice_name: pick my Arabic voice (taim, laith, rami, sana, amany, layla)\n"
+                 "/task <request>: a background task (research, summarize, analyze, ideas, extract facts, fetch a link, reminders, schedules like 'every day at 9')\n"
+                 "/tasks: your tasks · /task_status <id> · /task_cancel <id>\n"
                  "/reset: clear the chat context\n\n"
                  "I can listen to a voice note and reply with both text and a voice note. "
                  "Send me a PDF, TXT, MD or EPUB (20 MB limit) and I'll store it, then answer questions from it with a page citation. "
@@ -545,12 +552,19 @@ TEXT = {
     },
 }
 
+_TASK_PHRASE = re.compile(
+    r"^\s*(?:(?:ا?عمل(?:ي|لي|ّلي)|اعمللي|سجّ?ل(?:ي|لي)?|ضيف(?:لي)?)\s+مهم[ةه]|مهم[ةه]\s*[:：]|"
+    r"(?:ذ|ف)كّ?رني|remind me|(?:new\s+)?task\s*:|background task\s*:?)", re.I)
+
 COMMANDS = [("pool", "Today's pool: what I'd answer (dry run)"), ("passport", "My public passport"),
             ("memory", "What my memory learned"), ("books", "Books I have stored"),
             ("book", "Ask a question from the books"), ("book_delete", "Delete a stored book"),
             ("analyze", "Break a topic into points with confidence"),
             ("inspire", "Suggest ideas (not facts)"),
             ("voice", "Voice replies to typed messages: /voice on or /voice off"),
+            ("voice_name", "Pick my Arabic voice: taim, laith, rami, sana, amany, layla"),
+            ("task", "Give me a background task"), ("tasks", "List my tasks"),
+            ("task_status", "Status and result of a task"), ("task_cancel", "Cancel a task"),
             ("reset", "Clear chat context"), ("help", "Help")]
 
 
@@ -660,7 +674,8 @@ def heuristic_intent(text: str) -> Intent:
 
 CHAT_SYSTEM = (
     "You are Othman (عثمان), a calibrated personal assistant living in a private Telegram chat with its owner. "
-    "Reply in the language the user writes: Palestinian (Levantine) Arabic if they write Arabic, otherwise English. "
+    "Reply in the language the user writes: if they write Arabic, answer in natural everyday Palestinian/Levantine "
+    "colloquial Arabic (friendly, like talking to a friend; not stiff formal MSA), otherwise English. "
     "Be concise (under 900 characters), friendly, plain text only (no Markdown tables or headings). "
     "Be honest about uncertainty: if you do not know, or cannot check something (you cannot browse in this chat), say "
     "«ما بعرف» / \"I don't know\" and say what would settle it. Never invent facts, numbers, prices or sources. "
@@ -764,7 +779,7 @@ def format_memory(lang: str, overall, cats: list) -> str:
 
 class TelegramBot:
     def __init__(self, api, owners: OwnerStore, assistant: Assistant, offsets: OffsetStore, *,
-                 library: Library | None = None, notes=None, sync=None,
+                 library: Library | None = None, notes=None, sync=None, tasks=None, audit=None,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep):
         self.api, self.owners, self.assistant, self.offsets = api, owners, assistant, offsets
         self.library = library
@@ -775,6 +790,11 @@ class TelegramBot:
         self.history: dict[int, deque] = {}
         self.lang_pref: dict[int, str] = {}
         self.voice_on: dict[int, bool] = {}   # reply with voice to typed messages; default False
+        self.voice_name: dict[int, str] = {}  # per-chat Arabic voice (/voice_name); default OTHMAN_TTS_VOICE or Taim
+        self.tasks = tasks    # optional TaskStore (background tasks); the worker runs in this process
+        self.audit = audit
+        self.worker = None
+        self._voice_turn = False              # True while handling a transcript (so a task remembers it came by voice)
         self._refused_at: dict[int, float] = {}
         self._slow_at = -1e9
 
@@ -839,6 +859,10 @@ class TelegramBot:
             return
         if cmd:
             self._command(cid, cmd, text.split()[1:], lang)
+            return
+        if self.tasks is not None and _TASK_PHRASE.search(text):
+            self._create_task(cid, _TASK_PHRASE.sub("", text, count=1).strip(" :،,-") or text,
+                              reply_lang(text, hint=lang_hint), raw=text)
             return
         cut = len(text) > MAX_INPUT_CHARS
         text = text[:MAX_INPUT_CHARS]
@@ -927,6 +951,41 @@ class TelegramBot:
             if self.voice_on.get(cid):
                 self._speak_reply(cid, reply, lang)
             return
+        elif cmd == "/voice_name":
+            self.api.send_message(cid, self._set_voice_name(cid, args, lang))
+        elif cmd == "/task":
+            body = " ".join(args).strip()
+            if not body:
+                self.api.send_message(cid, taskmod.T[lang]["need"])
+                return
+            self._create_task(cid, body, reply_lang(body, hint=lang))
+        elif cmd == "/tasks":
+            if self.tasks is None:
+                self.api.send_message(cid, taskmod.T[lang]["none"])
+                return
+            self._sync_pull()
+            self.api.send_message(cid, taskmod.format_task_list(self.tasks.list(limit=15), lang))
+        elif cmd == "/task_status":
+            t = self.tasks.get(args[0]) if (self.tasks is not None and args) else None
+            if t is None:
+                self.api.send_message(cid, taskmod.T[lang]["unknown"])
+                return
+            self.api.send_message(cid, taskmod.format_task_status(t, lang))
+        elif cmd == "/task_cancel":
+            if self.tasks is None or not args:
+                self.api.send_message(cid, taskmod.T[lang]["unknown"])
+                return
+            try:
+                t = self.tasks.request_cancel(args[0])
+            except taskmod.TaskError:
+                self.api.send_message(cid, taskmod.T[lang]["unknown"])
+                return
+            self._sync_call("task_put", t)
+            if self.audit:
+                self.audit.append("task_cancel_request", origin="telegram", task=t.id)
+            msg_t = ("تمام، طلبت إلغاء المهمة #{id}. إذا كانت شغّالة بتوقف عند الخطوة الجاية." if lang == "ar"
+                     else "Okay, cancel requested for task #{id}. If it's running it stops at the next step.")
+            self.api.send_message(cid, msg_t.format(id=t.id))
         elif cmd == "/voice":
             arg = parse_voice_args(args)
             if arg is None and not args:
@@ -1109,6 +1168,7 @@ class TelegramBot:
         was = self.voice_on.get(cid, False)
         self.api.send_message = _capture  # type: ignore[method-assign]
         self.voice_on[cid] = False        # the typed path must not also speak; we speak once below
+        self._voice_turn = True
         try:
             if cmd:
                 self._command(cid, cmd, text.split()[1:], lang)
@@ -1117,18 +1177,32 @@ class TelegramBot:
         finally:
             self.api.send_message = orig  # type: ignore[method-assign]
             self.voice_on[cid] = was
+            self._voice_turn = False
         if sent:
             self._speak_reply(cid, sent[-1], self.lang_pref.get(cid, lang))
 
+    def _set_voice_name(self, cid: int, args: list[str], lang: str) -> str:
+        names = ", ".join(LEVANTINE_VOICES)
+        cur = pick_voice("ar", self.voice_name.get(cid))
+        if not args:
+            return (f"صوتي الحالي: {cur}\nالأصوات: {names}\nمثال: /voice_name laith" if lang == "ar"
+                    else f"Current Arabic voice: {cur}\nVoices: {names}\nExample: /voice_name laith")
+        full = resolve_voice_name(args[0])
+        if full is None:
+            return (f"ما بعرف هالصوت. الأصوات: {names}" if lang == "ar" else f"Unknown voice. Voices: {names}")
+        self.voice_name[cid] = full
+        return (f"تمام، صوتي صار {full}." if lang == "ar" else f"Okay, my Arabic voice is now {full}.")
+
     def _speak_reply(self, cid: int, reply: str, lang: str) -> None:
-        spoken = speakable(reply, lang=lang)
+        # Arabic question -> Arabic voice and a short colloquial spoken version, never English TTS
+        spoken = spoken_version(getattr(self.assistant, "model", None), reply, lang)
         if not spoken:
             return
         try:
             self.api.send_recording(cid)
             with tempfile.TemporaryDirectory() as td:
                 dest = Path(td) / "reply.ogg"
-                synthesize(spoken, dest, lang=lang)
+                synthesize(spoken, dest, lang=lang, voice=pick_voice(lang, self.voice_name.get(cid)))
                 self.api.send_voice(cid, dest)
         except VoiceError as e:
             log.warning("speak failed: %s", e)
@@ -1178,6 +1252,43 @@ class TelegramBot:
             log.warning("document download failed: %s", type(e).__name__)
             self.api.send_message(cid, t["book_fail"])
 
+    # ---- background tasks
+    def _create_task(self, cid: int, body: str, lang: str, *, raw: str | None = None) -> None:
+        t_ = taskmod.T[lang]
+        self.api.send_typing(cid)
+        plan = taskmod.plan_task(getattr(self.assistant, "model", None), raw or body)
+        if plan["kind"] == "refuse":
+            self.api.send_message(cid, t_["refuse"])
+            return
+        params = {k: plan.get(k) for k in ("topic", "source", "url") if plan.get(k)}
+        try:
+            task = self.tasks.add(plan["kind"], body, params=params, lang=lang, created_by="telegram",
+                                  schedule=plan.get("schedule"), voice=self._voice_turn or self.voice_on.get(cid, False),
+                                  notify=True, chat_id=cid)
+        except taskmod.TaskError as e:
+            self.api.send_message(cid, t_["cap"] if str(e) == "daily_cap" else t_["bad"].format(why=str(e)))
+            return
+        self._sync_call("task_put", task)
+        if self.audit:
+            self.audit.append("task_add", origin="telegram", task=task.id, kind=task.kind,
+                              scheduled=bool(task.schedule))
+        when = (t_["ack_sched"].format(when=taskmod.describe_schedule(task.schedule, lang)) if task.schedule
+                else t_["ack_now"])
+        self.api.send_message(cid, t_["ack"].format(id=task.id, kind=taskmod.kind_label(task.kind, lang), when=when))
+
+    def push_task_message(self, task, text: str, voice: bool) -> None:
+        """Called from the worker thread: only ever to the owner's own chat."""
+        owner = self.owners.load()
+        if owner is None:
+            return
+        cid = owner["user_id"]   # private chat id == user id; tasks never message anyone else
+        try:
+            self.api.send_message(cid, text)
+            if voice or self.voice_on.get(cid):
+                self._speak_reply(cid, text, task.lang)
+        except TelegramError as e:
+            log.warning("task push failed: %s", type(e).__name__)
+
     def drain(self) -> int | None:
         """Skip everything waiting at Telegram (used before pairing so an old /start cannot pair anyone)."""
         ups = self.api.get_updates(-1, timeout=0)
@@ -1195,6 +1306,8 @@ class TelegramBot:
         except TelegramError as e:
             log.warning("setMyCommands failed: %s", e)
         offset = self.drain() if self.owners.load() is None else self.offsets.load()
+        if self.worker is not None:
+            self.worker.start()
         log.info("polling (owner paired: %s)", bool(self.owners.load()))
         backoff = 1.0
         last_ok = self.clock()
@@ -1259,9 +1372,20 @@ def run_bot(cfg, *, env: dict | None = None, state_dir: Path | None = None, owne
     from .paths import notes_path
     from .sync import build_sync
     notes = Notes(notes_path(env))
-    sync = build_sync(env, library=library, notes=notes, state_dir=state / "sync")   # None unless OTHMAN_SYNC is set
+    from .notes import AuditLog
+    from .paths import audit_path, tasks_path
+    from .taskrun import TaskWorker
+    tasks = taskmod.TaskStore(tasks_path(env))
+    audit = AuditLog(audit_path(env))
+    sync = build_sync(env, library=library, notes=notes, state_dir=state / "sync", tasks=tasks)   # None unless OTHMAN_SYNC is set
     bot = TelegramBot(api, OwnerStore(owner_file or OWNER_FILE), assistant, OffsetStore(state / "telegram_offset.json"),
-                      library=library, notes=notes, sync=sync)
+                      library=library, notes=notes, sync=sync, tasks=tasks, audit=audit)
+    if str(env.get("OTHMAN_TASK_EXECUTOR", "1")).lower() not in ("0", "off", "false", "no"):
+        bot.worker = TaskWorker(
+            tasks, model=model, library=library, notes=notes, sync=sync, audit=audit, send=bot.push_task_message,
+            executor=(sync.device if sync is not None else "box"), threshold=cfg.idk_threshold, cap=cfg.risky_cap,
+            workers=int(env.get("OTHMAN_TASK_WORKERS") or 1),
+            daily_cap=int(env.get("OTHMAN_TASK_DAILY_CAP") or taskmod.DAILY_CAP))
 
     def _term(signum, frame):
         raise SystemExit(0)
