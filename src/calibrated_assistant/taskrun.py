@@ -183,15 +183,24 @@ def run_research(model, task: Task, ctx: Ctx, *, library, notes, threshold: floa
     conf = min(conf, ccap)
     enough = bool(obj.get("enough", True))
     titles = {h.book_id: h.title for h in hits}
+    pts = [p for p in obj.get("points") or [] if isinstance(p, dict) and p.get("text")][:5]
     if not enough or conf < threshold:
-        head = "ما بعرف بشكل أكيد. " if lang == "ar" else "I don't know for sure. "
-        text = head + str(obj.get("answer") or "").strip()
+        # below the bar: no free-written answer, only the points the sources actually back
+        def backed(p):
+            return any((str(c.get("book_id")), str(c.get("locator"))) in allowed
+                       for c in (p.get("citations") or []) if isinstance(c, dict))
+        pts = [p for p in pts if backed(p)]
+        if lang == "ar":
+            text = "ما بعرف بشكل أكيد: المصادر عندي ما بتغطي هالسؤال كفاية." + \
+                (" هاد اللي بتقوله المصادر فعلاً:" if pts else "")
+        else:
+            text = "I don't know for sure: my sources don't cover this well enough." + \
+                (" Here is what they do say:" if pts else "")
         conf_out = None
     else:
         text = str(obj.get("answer") or "").strip()
         conf_out = round(conf, 2)
     lines = [text]
-    pts = [p for p in obj.get("points") or [] if isinstance(p, dict) and p.get("text")][:5]
     if pts:
         lines.append("")
         lines += [f"• {p['text']}" for p in pts]

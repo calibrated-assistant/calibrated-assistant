@@ -177,11 +177,12 @@ def search_knowledge(question: str, *, library: Library | None = None, notes=Non
                     boost += 2.0
                 keep(h, boost)
         # if the question names a unique paper, also search that paper with the English queries
-        if len(named) == 1:
-            sid = next(iter(named))
-            for q in queries[1:] or queries:
-                for h in library.search(q, k=k, book_id=sid):
-                    keep(h, 5.0)
+        # a comparison («ReAct vs Toolformer») searches each named paper, so every side has its own evidence
+        if 1 <= len(named) <= 3:
+            for sid in named:
+                for q in queries[1:] or queries:
+                    for h in library.search(q, k=k, book_id=sid):
+                        keep(h, 5.0)
 
     if notes is not None and notes.count():
         seen_notes: set[str] = set()
@@ -204,4 +205,11 @@ def search_knowledge(question: str, *, library: Library | None = None, notes=Non
                          basis=note_basis(n, library)), 0.0)
 
     hits = sorted(merged.values(), key=lambda h: -h.score)
+    if len(named) >= 2:
+        share = max(1, k // (len(named) + 1))
+        picked: list[Hit] = []
+        for sid in named:
+            picked += [h for h in hits if h.book_id == sid][:share]
+        rest = [h for h in hits if h not in picked]
+        return sorted(picked + rest[:max(0, k - len(picked))], key=lambda h: -h.score)
     return hits[:k]

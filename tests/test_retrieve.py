@@ -193,3 +193,21 @@ def test_box_library_arabic_memgpt_question_retrieves_the_paper():
     blob = " ".join(h.text.lower() for h in hits[:4])
     assert any(w in blob for w in ("pag", "virtual memory", "operating system", "fifo",
                                    "hierarchical", "main context", "unbounded context", "working context"))
+
+
+def test_comparison_gets_evidence_from_both_named_papers():
+    from pathlib import Path
+    from calibrated_assistant.books import Library
+    from calibrated_assistant.paths import books_dir
+    from calibrated_assistant.retrieve import search_knowledge
+    import pytest
+    d = books_dir()
+    if not (Path(d) / "index.sqlite3").exists():
+        pytest.skip("no box library")
+    lib = Library(d)
+    ids = {b.id for b in lib.list()}
+    if not {"react-2210-03629-29addded", "toolformer-2302-04761-239a6a40"} <= ids:
+        pytest.skip("papers missing")
+    hits = search_knowledge("How do the training methods differ between ReAct and Toolformer?", library=lib, k=6)
+    got = {h.book_id for h in hits}
+    assert "react-2210-03629-29addded" in got and "toolformer-2302-04761-239a6a40" in got
