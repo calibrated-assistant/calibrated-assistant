@@ -149,10 +149,17 @@ class GitHubLeaseStore:
 
 # ---------------------------------------------------------------- the lease
 
+def want_fresh_self(data: dict, device: str, now: float, ttl: float) -> bool:
+    """Did this host already ask for the lease recently (so it does not write again every round)?"""
+    return data.get("want") == device and float(data.get("want_until") or 0) - now > ttl / 2
+
+
 class Lease:
     def __init__(self, store, device: str, *, ttl: float = DEFAULT_TTL, renew: float = DEFAULT_RENEW,
-                 clock: Callable[[], float] = time.time, owner_id: int | None = None):
+                 clock: Callable[[], float] = time.time, owner_id: int | None = None, prefer: bool = False):
         self.store, self.device = store, device
+        self.prefer = bool(prefer)            # the always-on host (Fly): takes the lease back from a standby host
+        self.can_yield: Callable[[], bool] | None = None   # a non-preferred leader hands over only when this is True
         self.ttl, self.renew, self.clock = float(ttl), float(renew), clock
         self.owner_id = owner_id
         self._leader = False
@@ -199,6 +206,13 @@ class Lease:
 
     # -- one round: read, then take / renew / leave alone
     def tick(self) -> bool:
+        for _ in range(3):                  # a lost race is re-read at once (a leader must not step down for a bystander's write)
+            r = self._tick_once()
+            if r is not None:
+                return r
+        return self.is_leader()
+
+    def _tick_once(self) -> bool | None:
         try:
             data, token = self.store.read()
         except LeaseError as e:
@@ -208,6 +222,8 @@ class Lease:
         data = data or {}
         holder, expires = data.get("holder"), float(data.get("expires") or 0)
         epoch = int(data.get("epoch") or 0)
+        want, want_until = data.get("want"), float(data.get("want_until") or 0)
+        want_fresh = bool(want) and want != self.device and want_until > now
         with self._lock:
             self._offset = max(self._offset, int(data.get("offset") or 0))
             offset = self._offset
@@ -216,17 +232,44 @@ class Lease:
             extra = dict(self.extra)
         mine = holder == self.device
         free = (not holder) or expires <= now
-        if not (mine or free):
+        base = {"offset": offset, "owner_id": self.owner_id or data.get("owner_id"), "extra": extra,
+                "renewed": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))}
+        if mine and not free and want_fresh and not self.prefer:
+            # the preferred host is back and asked for the lease: hand it over (never in the middle of an answer)
+            if self.can_yield is None or self.can_yield():
+                rec = {**data, **base, "expires": 0.0}
+                try:
+                    self.store.write(rec, token)
+                except _CasLost:
+                    return None
+                except LeaseError as e:
+                    self._note(e)
+                    return self.is_leader()
+                log.info("lease: %s hands the lease to the preferred host %s", self.device, want)
+                self._set_follower(want, epoch)
+                return False
+        if not mine and not free:
+            if self.prefer and not data.get("pref") and not want_fresh_self(data, self.device, now, self.ttl):
+                try:                          # ask the standby leader to step aside; it hands over at its next renewal
+                    self.store.write({**data, "want": self.device, "want_until": now + self.ttl}, token)
+                    log.info("lease: asked %s to hand over to the preferred host %s", holder, self.device)
+                except _CasLost:
+                    return None
+                except LeaseError as e:
+                    self._note(e)
             self._set_follower(holder, epoch)
             return False
+        if not mine and free and want_fresh and not self.prefer:
+            self._set_follower(holder, epoch)    # the preferred host asked for the lease: leave it to take it
+            return False
         new_epoch = epoch if mine and not free else epoch + 1
-        rec = {"holder": self.device, "epoch": new_epoch, "expires": now + self.ttl, "offset": offset,
-               "owner_id": self.owner_id or data.get("owner_id"), "extra": extra, "renewed": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))}
+        rec = {"holder": self.device, "epoch": new_epoch, "expires": now + self.ttl, "pref": self.prefer, **base}
+        if want_fresh and not self.prefer:      # could not yield yet (mid-answer): keep the request alive
+            rec["want"], rec["want_until"] = want, want_until
         try:
             self.store.write(rec, token)
         except _CasLost:
-            self._set_follower(None, epoch)      # someone else won this round
-            return False
+            return None
         except LeaseError as e:
             self._note(e)
             return self.is_leader()

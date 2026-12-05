@@ -880,6 +880,11 @@ class TelegramBot:
         self._late_at = -1e9
 
     # ---- one update
+    def idle(self) -> bool:
+        """No update is being answered right now (the lease hands over only at such a moment)."""
+        q = getattr(self, "_inbox", None)
+        return self._busy_since is None and (q is None or q.empty())
+
     def _lease_allows(self, u: dict) -> bool:
         """With a lease, only the leader handles updates, and never one the previous leader already answered."""
         if self.lease is None:
@@ -1790,7 +1795,8 @@ def build_lease(env, sync, owner_id: int | None):
         log.warning("lease disabled (%s): this host will always answer", type(e).__name__)
         return None
     return Lease(store, sync.device, ttl=float(env.get("OTHMAN_LEASE_TTL") or 60),
-                 renew=float(env.get("OTHMAN_LEASE_RENEW") or 20), owner_id=owner_id)
+                 renew=float(env.get("OTHMAN_LEASE_RENEW") or 20), owner_id=owner_id,
+                 prefer=str(env.get("OTHMAN_LEASE_PREFER", "")).strip().lower() in ("1", "true", "yes", "on"))
 
 
 def run_bot(cfg, *, env: dict | None = None, state_dir: Path | None = None, owner_file: Path | None = None) -> int:
@@ -1845,6 +1851,8 @@ def run_bot(cfg, *, env: dict | None = None, state_dir: Path | None = None, owne
     signal.signal(signal.SIGTERM, _term)
     if lease is not None and bot.worker is not None:
         lease.on_acquire = bot.worker.adopt
+    if lease is not None:
+        lease.can_yield = bot.idle
     log.info("starting Othman on Telegram: model=%s, read-only, one owner%s", model.name,
              f", leader lease via {type(lease.store).__name__}" if lease is not None else "")
     try:

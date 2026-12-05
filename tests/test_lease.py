@@ -245,3 +245,89 @@ def test_windows_installer_has_no_secrets_and_registers_a_hidden_logon_task():
     assert "Register-ScheduledTask" in s and "-AtLogOn" in s and "RestartCount" in s and "-DryRun" not in s.split("param(")[0]
     import re
     assert not re.search(r"gsk_[A-Za-z0-9]{10,}|ghp_[A-Za-z0-9]{10,}|\d{8,10}:AA[\w-]{20,}", s)
+
+
+# ------------------------------------------------------------ the always-on host (Fly) is the preferred leader
+
+def trio(tmp_path):
+    store = L.DirLeaseStore(tmp_path / "lease")
+    c = Clock()
+    box = L.Lease(store, "box", clock=c, owner_id=111)
+    fly = L.Lease(store, "fly", clock=c, owner_id=111, prefer=True)
+    return box, fly, c, store
+
+
+def test_preferred_host_takes_the_lease_back_from_a_standby_leader(tmp_path):
+    box, fly, c, _ = trio(tmp_path)
+    box.tick()
+    assert box.is_leader()
+    assert not fly.tick() and not fly.is_leader()          # asks, does not steal
+    assert box.tick() is False and not box.is_leader()      # the box hands over at its next renewal
+    assert fly.tick() and fly.is_leader() and fly.holder == "fly"
+    assert not box.tick() and box.holder == "fly"           # now the box is the standby
+
+
+def test_standby_does_not_grab_a_free_lease_while_the_preferred_host_is_asking(tmp_path):
+    box, fly, c, store = trio(tmp_path)
+    box.tick()
+    fly.tick()                                              # asks
+    c.t += 1
+    other = L.Lease(store, "pc-bot", clock=c, owner_id=111)
+    box.tick()                                              # hands over (expires=0)
+    assert not other.tick() and not other.is_leader()
+    assert fly.tick()
+
+
+def test_leader_waits_for_the_answer_in_flight_before_yielding(tmp_path):
+    box, fly, c, _ = trio(tmp_path)
+    busy = [True]
+    box.can_yield = lambda: not busy[0]
+    box.tick()
+    fly.tick()
+    assert box.tick() and box.is_leader()                   # mid-answer: keeps the lease (and the request)
+    busy[0] = False
+    assert box.tick() is False
+    assert fly.tick()
+
+
+def test_preferred_host_leads_and_standby_waits_when_it_dies_then_returns(tmp_path):
+    box, fly, c, _ = trio(tmp_path)
+    fly.tick()
+    assert fly.is_leader() and not box.tick()
+    c.t += 70                                               # fly stops renewing (deploy / crash)
+    assert box.tick() and box.is_leader()
+    c.t += 5
+    fly.tick()
+    box.tick()
+    assert fly.tick() and fly.is_leader() and not box.is_leader()
+
+
+def test_a_bystanders_write_does_not_make_the_leader_step_down(tmp_path):
+    a, ca, b, cb, store = pair(tmp_path)
+    a.tick()
+    real = store.write
+    hit = []
+
+    def noisy(data, token):
+        if not hit:
+            hit.append(1)
+            cur, tok = store.read()
+            real({**cur, "extra": {"x": 1}}, tok)           # someone touched the file between our read and write
+        return real(data, token)
+    store.write = noisy
+    assert a.tick() and a.is_leader()                       # re-read and retried instead of stepping down
+
+
+def test_prefer_flag_comes_from_the_environment(tmp_path):
+    class S:
+        device = "fly"
+    env = {"OTHMAN_SYNC": "dir", "OTHMAN_SYNC_DIR": str(tmp_path)}
+    assert tb.build_lease(env, S(), 1).prefer is False
+    assert tb.build_lease({**env, "OTHMAN_LEASE_PREFER": "1"}, S(), 1).prefer is True
+
+
+def test_bot_is_idle_only_when_no_update_is_being_answered(tmp_path):
+    bot, api, _ = make_bot(tmp_path)
+    assert bot.idle()
+    bot._busy_since = 5.0
+    assert not bot.idle()
