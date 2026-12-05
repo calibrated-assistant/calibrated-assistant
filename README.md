@@ -142,6 +142,13 @@ Telegram for new messages and replies. No webhook, no hosting, no open port.
   code, not prompt: 0.95 global cap, 0.70 for anything not resting on a file/url source (invented excerpt ids do not
   count), disagreement between passes lowers confidence, below 0.55 the answer opens with «ما بعرف بشكل أكيد»;
   contemplation ideas are labelled «إلهام/فرضية» and never exceed 0.70. `/details` shows the full chain.
+- Responsiveness: polling never waits for a model call. Updates go to an ordered handler thread; the offset is saved
+  after an update is handled. A reply slower than 15 s gets «لحظة، عم أجهّز الرد», a Groq 429/5xx gets «مشغول هلأ، رح
+  أرد بعد شوي» and one retry 45 s later, and a message read more than 3 minutes after it was sent gets one apology. The
+  watchdog exits (supervisor restarts) when the handler thread is gone or one update has been handled for 10 minutes
+  (thread dump to the log), as well as when polling itself stalls. A box pause (idle VM) is logged and the HTTP client
+  rebuilt. Telegram keeps undelivered messages, so nothing is lost while the box is paused, but Othman cannot answer
+  until the box wakes: always-on needs a host that never sleeps.
 - Voice: Arabic questions always get an Arabic voice and a short spoken Levantine rewrite (no symbols, numbers in
   words, the exact confidence). Default voice `ar-LB-RamiNeural` at -4% rate; choose with `/voice_name taim|laith|rami|sana|amany|layla`
   or `OTHMAN_TTS_VOICE` (also `OTHMAN_TTS_RATE`, `OTHMAN_TTS_PITCH`).

@@ -28,11 +28,15 @@ Everything that is not the network (routing, auth, formatting) is plain Python a
 """
 from __future__ import annotations
 
+import faulthandler
 import json
 import logging
 import os
 import re
+import queue
+import sys
 import tempfile
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -45,6 +49,7 @@ import httpx
 from . import AGENT_NAME, DISPLAY_NAME
 from .brain import build_cognition
 from .mcp_client import ToolNotAllowed
+from .retry import RetryableError
 from .pool import answer_pool, redact as redact_mizan
 from .explore import analyze as run_analysis, format_analysis, format_inspiration, inspire as run_inspiration, parse_inspire_args
 from .webtool import PublicFetcher
@@ -78,6 +83,10 @@ POLL_SECONDS = 25
 CONNECT_TIMEOUT = 10.0          # a hung proxy must not block connect forever
 CALL_TIMEOUT = 20.0             # ordinary Bot API calls (getMe, sendMessage, …)
 WATCHDOG_STALE = 90.0           # no successful getUpdates for this long -> rebuild the HTTP client
+HANDLER_SLOW = 15.0             # a reply taking longer than this gets a short "working on it" note
+HANDLER_STUCK = 600.0           # one update handled for this long (box-awake time) -> dump threads, exit, supervisor restarts
+LATE_AFTER = 180.0              # a message older than this when we read it gets a short apology (the box was asleep)
+BUSY_RETRY_AFTER = 45.0         # a model-busy (429) failure is retried once after this long
 WATCHDOG_STUCK = 180.0          # the poll loop itself has not returned for this long -> exit, supervisor restarts
 READ_ONLY_TOOLS = frozenset({"mizan_pool", "mizan_get_passport", "mizan_status"})
 
@@ -443,6 +452,9 @@ TEXT = {
         "too_long": "(الرسالة طويلة، قرأت أول {n} حرف بس.)\n\n",
         "non_text": "ابعتلي سؤالك كتابة أو ملاحظة صوتية، أو ملف PDF أو TXT أو MD أو EPUB.",
         "error": "صار عندي خلل وأنا بجاوب. جرّب كمان شوي.",
+        "busy": "مشغول هلأ، رح أرد بعد شوي 🙏",
+        "working": "⏳ لحظة، عم أجهّز الرد (الموديل مشغول شوي).",
+        "late": "آسف تأخرت عليك، كان الصندوق متوقف شوي. رديت هلأ.",
         "reset": "تمام، مسحت سياق المحادثة.",
         "voice_on": "من هلأ رح أردّ بصوت على رسائلك المكتوبة كمان. اكتب /voice off إذا بدك النص بس.",
         "voice_off": "تمام، الرد الصوتي للرسائل المكتوبة طافي. إذا بتبعت ملاحظة صوتية لسا بردّ عليك بنص وبصوت.",
@@ -515,6 +527,9 @@ TEXT = {
         "too_long": "(Long message: I read only the first {n} characters.)\n\n",
         "non_text": "Please type or send a voice note, or a PDF, TXT, MD or EPUB file.",
         "error": "Something went wrong while answering. Please try again shortly.",
+        "busy": "I'm busy right now, I'll answer in a moment 🙏",
+        "working": "⏳ One moment, preparing the reply (the model is a bit busy).",
+        "late": "Sorry for the delay, the box was paused for a bit. I'm answering now.",
         "reset": "Done, the chat context is cleared.",
         "voice_on": "I'll also reply with a voice note to your typed messages. Type /voice off for text only.",
         "voice_off": "Okay, voice replies to typed messages are off. I still reply with text and a voice note when you send a voice note.",
@@ -807,7 +822,7 @@ def format_memory(lang: str, overall, cats: list) -> str:
 
 class TelegramBot:
     def __init__(self, api, owners: OwnerStore, assistant: Assistant, offsets: OffsetStore, *,
-                 library: Library | None = None, notes=None, sync=None, tasks=None, audit=None,
+                 library: Library | None = None, notes=None, sync=None, tasks=None, audit=None, threaded: bool = False,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep):
         self.api, self.owners, self.assistant, self.offsets = api, owners, assistant, offsets
         self.library = library
@@ -825,6 +840,12 @@ class TelegramBot:
         self._voice_turn = False              # True while handling a transcript (so a task remembers it came by voice)
         self._refused_at: dict[int, float] = {}
         self._slow_at = -1e9
+        # threaded=True: polling never waits for a model call. Updates go into an ordered inbox and one handler thread.
+        self.threaded = threaded
+        self._inbox: queue.Queue = queue.Queue()
+        self._handler: threading.Thread | None = None
+        self._busy_since: float | None = None   # monotonic start of the update being handled
+        self._late_at = -1e9
 
     # ---- one update
     def handle_update(self, u: dict) -> None:
@@ -854,17 +875,83 @@ class TelegramBot:
                 self._slow_at = self.clock()
                 self.api.send_message(cid, TEXT[self.lang_pref.get(cid, "ar")]["slow"])
             return
+        lang0 = self.lang_pref.get(cid, "ar")
+        slow = None
+        if self.threaded:
+            slow = threading.Timer(HANDLER_SLOW, self._slow_note, args=(cid, lang0))
+            slow.daemon = True
+            slow.start()
+            age = time.time() - float(msg.get("date") or time.time())
+            if age > LATE_AFTER and self.clock() - self._late_at > 600:
+                self._late_at = self.clock()
+                try:
+                    self.api.send_message(cid, TEXT[lang0]["late"])
+                except TelegramError:
+                    pass
         try:
             t0 = self.clock()
             self._owner_message(cid, text, cmd, msg)
             log.info("handled update=%s type=%s ms=%.0f", u.get("update_id"), _update_kind(msg, cmd),
                      (self.clock() - t0) * 1000)
         except Exception as e:
-            log.error("handler error: %s", type(e).__name__, exc_info=True)
+            busy = isinstance(e, RetryableError) or isinstance(e.__cause__, RetryableError)
+            log.error("handler error: %s%s", type(e).__name__, " (model busy)" if busy else "", exc_info=not busy)
             try:
-                self.api.send_message(cid, TEXT[self.lang_pref.get(cid, "ar")]["error"])
+                self.api.send_message(cid, TEXT[self.lang_pref.get(cid, "ar")]["busy" if busy else "error"])
             except TelegramError:
                 pass
+            if busy and self.threaded and not u.get("_retried"):
+                self._retry_later(u)
+        finally:
+            if slow is not None:
+                slow.cancel()
+
+    def _slow_note(self, cid: int, lang: str) -> None:
+        try:
+            self.api.send_message(cid, TEXT[lang]["working"])
+        except Exception:
+            pass
+
+    def _retry_later(self, u: dict) -> None:
+        """A busy model: answer once more a little later, so the promise «رح أرد بعد شوي» is kept."""
+        u2 = {**u, "_retried": True}
+        t = threading.Timer(BUSY_RETRY_AFTER, lambda: self._inbox.put(u2))
+        t.daemon = True
+        t.start()
+
+    # ---- ordered handler thread (polling never blocks on it)
+    def _handler_loop(self) -> None:
+        while True:
+            u = self._inbox.get()
+            if u is None:
+                return
+            self._busy_since = self.clock()
+            try:
+                self.handle_update(u)
+            except TelegramError as e:
+                log.warning("update %s: %s", u.get("update_id"), e)
+            except Exception as e:     # the handler thread never dies
+                log.error("handler crashed: %s", type(e).__name__, exc_info=True)
+            finally:
+                self._busy_since = None
+                if u.get("update_id") is not None and not u.get("_retried"):
+                    self.offsets.save(max(self.offsets.load() or 0, u["update_id"] + 1))
+
+    def _check_handler(self) -> None:
+        """Called from the poll loop: «polls succeed but the handler is stuck» is a failure too."""
+        if not self.threaded:
+            return
+        if self._handler is None or not self._handler.is_alive():
+            log.error("watchdog: handler thread is gone; exiting so the supervisor can restart")
+            raise SystemExit(3)
+        b = self._busy_since
+        if b is not None and self.clock() - b > HANDLER_STUCK:
+            log.error("watchdog: one update has been handled for %.0fs; dumping threads and exiting", self.clock() - b)
+            try:
+                faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+            except Exception:
+                pass
+            raise SystemExit(3)
 
     def _refuse(self, cid: int, uid: int) -> None:
         now = self.clock()
@@ -1389,11 +1476,23 @@ class TelegramBot:
         offset = self.drain() if self.owners.load() is None else self.offsets.load()
         if self.worker is not None:
             self.worker.start()
-        log.info("polling (owner paired: %s)", bool(self.owners.load()))
+        log.info("polling (owner paired: %s)%s", bool(self.owners.load()), ", threaded handler" if self.threaded else "")
+        if self.threaded:
+            self._handler = threading.Thread(target=self._handler_loop, name="othman-handler", daemon=True)
+            self._handler.start()
         backoff = 1.0
         last_ok = self.clock()
+        last_wall = time.time()
         while not stop():
             now = self.clock()
+            wall = time.time()
+            if wall - last_wall > 90:   # the whole box was paused (idle VM), not a bug of ours
+                log.warning("box pause detected: %.0fs of wall-clock time passed between two polls", wall - last_wall)
+                if getattr(self.api, "rebuild", None):
+                    self.api.rebuild()
+                last_ok = now
+            last_wall = wall
+            self._check_handler()
             if now - last_ok > WATCHDOG_STUCK:
                 log.error("watchdog: no successful getUpdates for %.0fs; exiting so the supervisor can restart",
                           now - last_ok)
@@ -1415,6 +1514,9 @@ class TelegramBot:
                 continue
             for u in updates:
                 offset = u["update_id"] + 1
+                if self.threaded:
+                    self._inbox.put(u)      # the handler thread saves the offset once the update is handled
+                    continue
                 try:
                     self.handle_update(u)
                 except TelegramError as e:
@@ -1460,7 +1562,7 @@ def run_bot(cfg, *, env: dict | None = None, state_dir: Path | None = None, owne
     audit = AuditLog(audit_path(env))
     sync = build_sync(env, library=library, notes=notes, state_dir=state / "sync", tasks=tasks)   # None unless OTHMAN_SYNC is set
     bot = TelegramBot(api, OwnerStore(owner_file or OWNER_FILE), assistant, OffsetStore(state / "telegram_offset.json"),
-                      library=library, notes=notes, sync=sync, tasks=tasks, audit=audit)
+                      library=library, notes=notes, sync=sync, tasks=tasks, audit=audit, threaded=True)
     if str(env.get("OTHMAN_TASK_EXECUTOR", "1")).lower() not in ("0", "off", "false", "no"):
         bot.worker = TaskWorker(
             tasks, model=model, library=library, notes=notes, sync=sync, audit=audit, send=bot.push_task_message,
