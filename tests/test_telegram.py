@@ -305,9 +305,10 @@ def test_claim_gets_answer_confidence_and_evidence(tmp_path):
     bot, api, _ = make_bot(tmp_path, model=model)
     bot.handle_update(upd(1, OWNER, "is Venus hotter than mercury?"))
     out = api.texts()[-1]
-    assert "Venus is hotter than Mercury." in out
-    assert "Answer: Yes (confidence 90%)" in out
-    assert "because reasons" in out and "How I got there" in out
+    assert out == "hello from othman"                       # the model's friendly wording, passed through as it is
+    asked = model.conversations[-1][-1]["content"]
+    assert "Probably yes" in asked and "because reasons" in asked      # the verdict comes from the code, not the model
+    assert "first answer" not in out and "How I got there" not in out
 
 
 def test_claim_below_threshold_says_ma_baaref_in_arabic(tmp_path):
@@ -315,7 +316,7 @@ def test_claim_below_threshold_says_ma_baaref_in_arabic(tmp_path):
     bot, api, _ = make_bot(tmp_path, model=model)
     bot.handle_update(upd(1, OWNER, "هل رح يصير X بكرة؟"))
     out = api.texts()[-1]
-    assert "ما بعرف" in out and "55%" in out and "الجواب:" not in out
+    assert "مش متأكد" in model.conversations[-1][-1]["content"] and "الجواب:" not in out and "%" not in out
 
 
 def test_classifier_falls_back_to_heuristics_when_the_router_breaks(tmp_path):
@@ -332,7 +333,7 @@ def test_stub_model_without_chat_helpers_still_answers_commands_and_chat(tmp_pat
     bot, api, _ = make_bot(tmp_path, model=StubModel())
     bot.handle_update(upd(1, OWNER, "tell me a joke"))
     assert "language model" in api.texts()[-1]
-    bot.handle_update(upd(2, OWNER, "/help"))
+    bot.handle_update(upd(2, OWNER, "/commands"))
     assert "/pool" in api.texts()[-1]
 
 
@@ -429,7 +430,7 @@ def test_the_module_never_names_a_write_tool_in_code(tmp_path):
 
 def test_help_lists_analyze_and_inspire(tmp_path):
     bot, api, _ = make_bot(tmp_path)
-    bot.handle_update(upd(1, OWNER, "/help"))
+    bot.handle_update(upd(1, OWNER, "/commands"))
     out = api.texts()[-1]
     assert "/analyze" in out and "/inspire" in out
 

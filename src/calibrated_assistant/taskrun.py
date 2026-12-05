@@ -484,8 +484,7 @@ class TaskWorker:
             self.send(t, T[t.lang]["canceled"].format(id=t.id), False)
 
     def _progress(self, t: Task, msg: str) -> None:
-        if self.send and t.notify and t.kind != "reminder":
-            self.send(t, T[t.lang]["progress"].format(id=t.id, step=msg), False)
+        return                           # no progress chatter: one line when it starts, then just the answer
 
     def run_task(self, t: Task) -> None:
         ctx = Ctx(t, self.store, clock=self.clock, on_progress=self._progress, publish=self.publish, gate=self.gate)
@@ -559,7 +558,7 @@ class TaskWorker:
             self.send(t, T[t.lang]["reminder"].format(text=t.result), t.voice)
             return
         head = T[t.lang]["done"].format(id=t.id, kind=kind_label(t.kind, t.lang))
-        self.send(t, head + "\n\n" + t.result, t.voice)
+        self.send(t, (head + "\n\n" if head else "") + t.result, t.voice)
 
     # -- kinds
     def _dispatch(self, t: Task, ctx: Ctx) -> tuple[str, float | None, dict]:

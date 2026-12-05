@@ -269,8 +269,8 @@ def test_telegram_task_commands_and_natural_phrasing(tmp_path):
     bot, api = tg(tmp_path)
     bot.handle_update(upd(1, OWNER, "/task قارن بين ReAct و Toolformer"))
     ack = api.texts()[-1]
-    assert ack.startswith("✅") and "#t" in ack
-    tid = ack.split("#")[1].split()[0]
+    assert "✅" in ack and "#" not in ack and len(ack) < 60          # one short line, no task id
+    tid = bot.tasks.list(limit=1)[0].id
     assert bot.tasks.get(tid).status == "queued" and bot.tasks.get(tid).created_by == "telegram"
     bot.handle_update(upd(2, OWNER, "اعملي مهمة: ذكرني بكرا الساعة 9 أتصل بالبنك"))
     t2 = bot.tasks.list(limit=1)[0]

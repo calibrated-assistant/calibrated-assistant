@@ -62,7 +62,7 @@ from .voice import (LEVANTINE_VOICES, MAX_AUDIO_SECONDS, VoiceError, parse_voice
                     resolve_voice_name, speakable, spoken_command, spoken_version, synthesize, transcribe)
 from . import tasks as taskmod
 from .reasoning import force_mode, route
-from . import ui
+from . import friend, ui
 from .ui import MAIN_KEYBOARD
 
 log = logging.getLogger(__name__)
@@ -85,8 +85,10 @@ POLL_SECONDS = 25
 CONNECT_TIMEOUT = 10.0          # a hung proxy must not block connect forever
 CALL_TIMEOUT = 20.0             # ordinary Bot API calls (getMe, sendMessage, …)
 WATCHDOG_STALE = 90.0           # no successful getUpdates for this long -> rebuild the HTTP client
-HANDLER_SLOW = 15.0             # a reply taking longer than this gets a short "working on it" note
+HANDLER_SLOW = 20.0             # a reply taking longer than this gets a short "working on it" note
 HANDLER_STUCK = 600.0           # one update handled for this long (box-awake time) -> dump threads, exit, supervisor restarts
+LEADER_WAIT = 20.0               # a woken-up host waits this long for its lease before it leaves an update to the leader
+LATE_EVERY = 3600.0             # at most one «sorry I was asleep» per hour
 LATE_AFTER = 180.0              # a message older than this when we read it gets a short apology (the box was asleep)
 BUSY_RETRY_AFTER = 45.0         # a model-busy (429) failure is retried once after this long
 WATCHDOG_STUCK = 180.0          # the poll loop itself has not returned for this long -> exit, supervisor restarts
@@ -477,8 +479,8 @@ TEXT = {
         "non_text": "ابعتلي سؤالك كتابة أو ملاحظة صوتية، أو ملف PDF أو TXT أو MD أو EPUB.",
         "error": "صار عندي خلل وأنا بجاوب. جرّب كمان شوي.",
         "busy": "مشغول هلأ، رح أرد بعد شوي 🙏",
-        "working": "⏳ لحظة، عم أجهّز الرد (الموديل مشغول شوي).",
-        "late": "آسف تأخرت عليك، كان الصندوق متوقف شوي. رديت هلأ.",
+        "working": "بفكر فيها وبرجعلك 🤔",
+        "late": "آسف تأخرت عليك، كنت نايم شوي 🙏",
         "reset": "تمام، مسحت سياق المحادثة.",
         "voice_on": "من هلأ رح أردّ بصوت على رسائلك المكتوبة كمان. اكتب /voice off إذا بدك النص بس.",
         "voice_off": "تمام، الرد الصوتي للرسائل المكتوبة طافي. إذا بتبعت ملاحظة صوتية لسا بردّ عليك بنص وبصوت.",
@@ -553,8 +555,8 @@ TEXT = {
         "non_text": "Please type or send a voice note, or a PDF, TXT, MD or EPUB file.",
         "error": "Something went wrong while answering. Please try again shortly.",
         "busy": "I'm busy right now, I'll answer in a moment 🙏",
-        "working": "⏳ One moment, preparing the reply (the model is a bit busy).",
-        "late": "Sorry for the delay, the box was paused for a bit. I'm answering now.",
+        "working": "Thinking about it, I'll get back to you 🤔",
+        "late": "Sorry for the delay, I was asleep for a bit 🙏",
         "reset": "Done, the chat context is cleared.",
         "voice_on": "I'll also reply with a voice note to your typed messages. Type /voice off for text only.",
         "voice_off": "Okay, voice replies to typed messages are off. I still reply with text and a voice note when you send a voice note.",
@@ -604,17 +606,13 @@ _TASK_PHRASE = re.compile(
     r"(?:ذ|ف)كّ?رني|remind me|(?:new\s+)?task\s*:|background task\s*:?)", re.I)
 
 THINK_TEXT = {
-    "ar": {"ack_deep": "🧠 سؤال بدو تفكير. عم فكّر فيه بعمق (مهمة #{id}): بقسمه، بدوّر على دليل، بجيب أقوى رأي ضدي، وبراجع حالي. "
-                       "ببعتلك الجواب خلال دقيقة أو دقيقتين.",
-           "ack_reflect": "✨ رح أتأمل فيها على مهل (مهمة #{id}): بتطلّع بهدوء، بربط بأشياء بعيدة، بقلب السؤال، "
-                          "وبعدين بنقد الأفكار. ببعتلك اللي طلع معي خلال دقيقتين تقريباً.",
+    "ar": {"ack_deep": "تمام، بفكر فيها بعمق وبرجعلك 🧠",
+           "ack_reflect": "تمام، رح أتأمل فيها وبرجعلك ✨",
            "need_deep": "اكتب السؤال بعد /think، مثلاً: /think شو أحسن طريقة أبني فيها وكيل بيتعلم من أخطائه؟",
            "need_reflect": "اكتب الموضوع بعد /تأمل أو /reflect، مثلاً: /تأمل كيف ممكن عثمان يصير أذكى كل يوم؟",
            "no_details": "ما عندي تفاصيل تفكير محفوظة لهلأ. جرّب /think أو /تأمل أولاً، أو /details رقم_المهمة."},
-    "en": {"ack_deep": "🧠 This one needs thinking. Thinking it through (task #{id}): decomposing, gathering evidence, "
-                       "steelmanning the other side and revising. Answer in a minute or two.",
-           "ack_reflect": "✨ Contemplating this slowly (task #{id}): observing, connecting distant things, inverting, "
-                          "then critiquing the ideas. Back in about two minutes.",
+    "en": {"ack_deep": "Okay, I'll think it through and get back to you 🧠",
+           "ack_reflect": "Okay, I'll reflect on it and get back to you ✨",
            "need_deep": "Write the question after /think, e.g. /think what's the best way to build an agent that learns from mistakes?",
            "need_reflect": "Write the topic after /reflect, e.g. /reflect how could Othman get smarter every day?",
            "no_details": "No saved thinking chain yet. Try /think or /reflect first, or /details <task id>."},
@@ -792,7 +790,7 @@ class Assistant:
         fn = getattr(self.model, "converse", None)
         if fn is None:
             return TEXT[lang]["no_model"]
-        return fn(CHAT_SYSTEM, history).strip()
+        return fn(friend.SIMPLE_SYSTEM, history).strip()
 
     def judge(self, statement: str) -> dict:
         return self._brain().invoke({"statement": statement})
@@ -877,7 +875,8 @@ class TelegramBot:
         self._inbox: queue.Queue = queue.Queue()
         self._handler: threading.Thread | None = None
         self._busy_since: float | None = None   # monotonic start of the update being handled
-        self._late_at = -1e9
+        self._library_missed = False
+        self._late_wall = 0.0                    # wall-clock time of the last «sorry I was asleep»
 
     # ---- one update
     def idle(self) -> bool:
@@ -897,6 +896,15 @@ class TelegramBot:
             log.info("dropped update=%s: already handled by the previous leader", uid)
             return False
         return True
+
+    def _ready_to_handle(self, u: dict) -> bool:
+        """After a pause the lease may have lapsed a moment ago: wait briefly for it instead of losing the message."""
+        if self.lease is None:
+            return True
+        t0 = time.time()
+        while not self.lease.is_leader() and time.time() - t0 < LEADER_WAIT:
+            time.sleep(min(0.5, max(LEADER_WAIT / 20, 0.02)))
+        return self._lease_allows(u)
 
     def _mark_handled(self, u: dict) -> None:
         uid = u.get("update_id")
@@ -945,8 +953,8 @@ class TelegramBot:
             slow.daemon = True
             slow.start()
             age = time.time() - float(msg.get("date") or time.time())
-            if age > LATE_AFTER and self.clock() - self._late_at > 600:
-                self._late_at = self.clock()
+            if age > LATE_AFTER and time.time() - self._late_wall > LATE_EVERY:
+                self._late_wall = time.time()
                 try:
                     self.api.send_message(cid, TEXT[lang0]["late"])
                 except TelegramError:
@@ -988,6 +996,8 @@ class TelegramBot:
             u = self._inbox.get()
             if u is None:
                 return
+            if not self._ready_to_handle(u):
+                continue                  # NOT marked handled: it stays at Telegram / below the shared offset for the leader
             self._busy_since = self.clock()
             try:
                 self.handle_update(u)
@@ -1052,34 +1062,38 @@ class TelegramBot:
         cut = len(text) > MAX_INPUT_CHARS
         text = text[:MAX_INPUT_CHARS]
         forced, body = force_mode(text)
-        if forced in ("deep", "reflect") and self.tasks is not None:
+        if forced in ("deep", "reflect") and self.tasks is not None:      # only when he explicitly asks for it
             self._queue_thinking(cid, forced, body, reply_lang(body, hint=lang_hint))
             return
         if forced == "fast":
             text = body
         self.api.send_typing(cid)
-        intent = self.assistant.classify(text)
-        if (forced is None and intent.kind != "claim" and self.tasks is not None
-                and (mode := route(text)) in ("deep", "reflect")):
-            self._queue_thinking(cid, mode, text, reply_lang(text, hint=lang_hint or intent.lang))
-            return
-        # reply language follows the question (or Whisper), not the router's guess and not the sources
-        lang = self.lang_pref[cid] = reply_lang(text, hint=lang_hint or intent.lang)
+        lang = self.lang_pref[cid] = reply_lang(text, hint=lang_hint)
         prefix = TEXT[lang]["too_long"].format(n=MAX_INPUT_CHARS) if cut else ""
         hist = self.history.setdefault(cid, deque(maxlen=HISTORY_MESSAGES))
         hist.append({"role": "user", "content": text})
-        book_reply = None if intent.kind == "claim" else self._try_book_answer(text, lang)
-        if book_reply is not None:
-            reply = book_reply
-        elif intent.kind == "claim":
-            thought = self.assistant.judge(intent.statement)
-            reply = format_claim_reply(lang, intent.statement, thought, self.assistant.threshold)
-        else:
-            reply = self.assistant.chat(list(hist), lang)
+        reply = self._talk(text, hist, lang, lang_hint)
         hist.append({"role": "assistant", "content": _clip(reply, 800)})
         self._send_answer(cid, prefix + reply, lang, text)
         if self.voice_on.get(cid):
             self._speak_reply(cid, reply, lang)
+
+    def _talk(self, text: str, hist, lang: str, lang_hint: str | None) -> str:
+        """One mode: a short friendly reply. Calibration (caps, threshold) still runs underneath; the wording is human."""
+        if friend.is_meta(text):
+            self._sync_pull()
+            return friend.about_me(self.library, self.notes, getattr(self.assistant, "model", None), lang)
+        if friend.is_chitchat(text):
+            return self.assistant.chat(list(hist), lang)
+        intent = self.assistant.classify(text)
+        lang = reply_lang(text, hint=lang_hint or intent.lang)
+        if intent.kind == "claim":
+            thought = self.assistant.judge(intent.statement)
+            return friend.friendly_claim(getattr(self.assistant, "model", None), intent.statement, thought, lang)
+        book = self._try_book_answer(text, lang)
+        if book is not None:
+            return book
+        return self.assistant.chat(list(hist), lang)
 
     def _command(self, cid: int, cmd: str, args: list[str], lang: str) -> None:
         t = TEXT[lang]
@@ -1087,6 +1101,8 @@ class TelegramBot:
             self.api.send_message(cid, t["welcome"], reply_markup=MAIN_KEYBOARD)
         elif cmd == "/help":
             self.api.send_message(cid, t["help"], reply_markup=MAIN_KEYBOARD)
+        elif cmd == "/commands":                       # the old full list, for the curious
+            self.api.send_message(cid, t["help_full"])
         elif cmd == "/reset":
             self.history.pop(cid, None)
             self.api.send_message(cid, t["reset"])
@@ -1275,15 +1291,25 @@ class TelegramBot:
                 if str(h.book_id).startswith("note:")]
 
     def _try_book_answer(self, question: str, lang: str) -> str | None:
+        """A short friendly answer from the library, or None (then he answers from general knowledge and says so)."""
+        self._library_missed = False
         self._sync_pull()
         hits = self._knowledge_hits(question, min_note_overlap=2)
         if not hits:
             return None
         # a named paper or a linked fact is enough; a weak lexical match on unrelated text is not
-        strong = bool(hits and hits[0].score >= 2.0)
-        if not strong:
+        if not (hits and hits[0].score >= 2.0):
             return None
-        return self._answer_from_hits(question, hits, lang)
+        titles = {b.id: b.title for b in (self.library.list() if self.library else [])}
+        for h in hits:
+            if str(h.book_id).startswith("note:"):
+                titles[h.book_id] = h.title
+        lang = reply_lang(question, hint=lang)
+        result = grounded_answer(self.assistant.model, question, hits,
+                                 threshold=self.assistant.threshold, cap=self.assistant.cfg.risky_cap, lang=lang)
+        out = friend.friendly_book_answer(result, titles, lang, getattr(self.assistant, "model", None))
+        self._library_missed = out is None
+        return out
 
     def _ask_book(self, question: str, lang: str) -> str:
         t = TEXT[lang]
@@ -1532,12 +1558,11 @@ class TelegramBot:
     def _button(self, cid: int, mode: str, lang: str) -> None:
         self.pending.pop(cid, None)
         self.lang_pref[cid] = lang = "ar"          # the buttons are Arabic
-        if mode in ("think", "reflect", "remind"):
-            if mode != "remind" and self.tasks is None:
-                self.api.send_message(cid, taskmod.T[lang]["none"])
-                return
-            self.pending[cid] = (mode, self.clock())
-            self.api.send_message(cid, ui.FOLLOW_UP[mode])
+        if mode == "talk":
+            self.api.send_message(cid, ui.FOLLOW_UP["talk"], reply_markup=MAIN_KEYBOARD)
+        elif mode == "remind":
+            self.pending[cid] = ("remind", self.clock())
+            self.api.send_message(cid, ui.FOLLOW_UP["remind"])
         elif mode == "tasks":
             self._command(cid, "/tasks", [], lang)
         elif mode == "books":
@@ -1556,8 +1581,6 @@ class TelegramBot:
                 return
             raw = text if _TASK_PHRASE.search(text) else "ذكّرني " + text
             self._create_task(cid, raw, reply_lang(text, hint=lang_hint or lang), raw=raw)
-        else:
-            self._queue_thinking(cid, "deep" if mode == "think" else "reflect", text, reply_lang(text, hint=lang_hint or lang))
 
     def _cancel_task(self, cid: int, task_id: str, lang: str) -> None:
         try:
@@ -1617,41 +1640,51 @@ class TelegramBot:
                 self.api.send_message(cid, gone)
                 return
             question, answer, lang = (t.params.get("topic") or t.request), t.result, t.lang
-        if act == "d":
-            self.api.send_message(cid, self._details([key], lang) if not key.startswith("m")
-                                  else THINK_TEXT[lang]["no_details"])
-        elif act == "k":
-            if self.tasks is None:
-                self.api.send_message(cid, taskmod.T[lang]["none"])
-                return
-            self._queue_thinking(cid, "deep", question, lang)
+        if act in ("k", "d"):                               # «أكتر»
+            self._more(cid, key, question, answer, lang)
         elif act == "v":
             if not answer:
                 self.api.send_message(cid, gone)
                 return
             self._speak_reply(cid, answer, lang)
 
+    def _more(self, cid: int, key: str, question: str, answer: str, lang: str) -> None:
+        """«أكتر»: a fuller version of the same answer, still plain and friendly."""
+        if not key.startswith("m"):
+            t = self.tasks.get(key) if self.tasks is not None else None
+            details = (t.result_data or {}).get("details") if t is not None else None
+            if details:
+                self.api.send_message(cid, details)
+                return
+        ask = ("وسّعلي أكتر بنفس الأسلوب (لحد 8 أسطر قصيرة)، بدون عناوين." if lang == "ar"
+               else "Tell me more, same friendly style (up to 8 short lines), no headings.")
+        msgs = [{"role": "user", "content": _clip(question, 600)}, {"role": "assistant", "content": _clip(answer, 1200)},
+                {"role": "user", "content": ask}]
+        self.api.send_typing(cid)
+        reply = self.assistant.chat(msgs, lang)
+        self._send_answer(cid, reply, lang, question)
+
     def _announce_keyboard(self) -> None:
-        """Once: show the big buttons in the owner's chat (a keyboard only appears with a message). Also the menu."""
+        """Once: show the simple 4-button keyboard (a keyboard only appears with a message) and set the Arabic menu."""
         owner = self.owners.load()
         if owner is None or not self.announce:
             return
-        marker = Path(self.offsets.path).parent / "keyboard_v1"
+        marker = Path(self.offsets.path).parent / "keyboard_v2"
         marker.parent.mkdir(parents=True, exist_ok=True)
         try:
             self.api.set_commands(ui.COMMANDS_AR)
-            self.api.set_commands(COMMANDS, "en")
+            self.api.set_commands(ui.COMMANDS_EN, "en")
         except TelegramError as e:
             log.warning("setMyCommands failed: %s", e)
-        if marker.exists() or (self.lease is not None and self.lease.extra.get("kb1")):
+        if marker.exists() or (self.lease is not None and self.lease.extra.get("kb2")):
             return
         try:
-            self.api.send_message(owner["user_id"], "تمام ✅ رتّبتلك أزرار سهلة تحت 👇\nاضغط أي زر وأنا بسألك شو بدك.",
+            self.api.send_message(owner["user_id"], "بسّطت كل شي 🙂 احكي معي عادي متل ما بتحكي مع صاحبك، وتحت 4 أزرار بس.",
                                   reply_markup=MAIN_KEYBOARD)
             marker.write_text("1")
             if self.lease is not None:
-                self.lease.set_extra("kb1", 1)
-            log.info("keyboard announced to the owner (once)")
+                self.lease.set_extra("kb2", 1)
+            log.info("simple keyboard announced to the owner (once)")
         except TelegramError as e:
             log.warning("keyboard announce failed: %s", e)
 
@@ -1663,8 +1696,7 @@ class TelegramBot:
         cid = owner["user_id"]   # private chat id == user id; tasks never message anyone else
         markup = None
         if task.status == "done" and task.kind != "reminder" and task.result and task.result[:40] in text:
-            markup = ui.answer_markup(key=task.id, details=bool((task.result_data or {}).get("details")),
-                                      deeper=task.kind != "think")
+            markup = ui.answer_markup(key=task.id)
         try:
             self.api.send_message(cid, text, reply_markup=markup)
             if voice or self.voice_on.get(cid):
@@ -1744,6 +1776,8 @@ class TelegramBot:
                 offset = u["update_id"] + 1
                 if self.threaded:
                     self._inbox.put(u)      # the handler thread saves the offset once the update is handled
+                    continue
+                if not self._lease_allows(u):
                     continue
                 try:
                     self.handle_update(u)

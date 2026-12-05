@@ -180,12 +180,17 @@ and on for incoming voice. Voice notes longer than two minutes are refused.
 
 The bot process is supervised by `scripts/telegram_bot.sh`: a small restart loop brings it back if the poll watchdog exits (no successful `getUpdates` for 3 minutes). Every Telegram HTTP call has a hard connect timeout (10s) and a read timeout; `getUpdates` long-polls at most 25s and does not reuse keep-alive connections, so a proxy that drops an idle socket cannot hang the bot forever.
 
-### Easy buttons and always answering (box + PC standby)
+### Talk to him like a friend (one mode, four buttons)
 
-The bot shows a persistent Arabic keyboard (🧠 فكّر بعمق, ✨ تأمل, 📋 مهامي, ⏰ ذكّرني, 📚 مصادري, 🔊 الصوت, ❓ مساعدة);
-tapping a button asks one short question and the next message is the input. Answers carry inline buttons (التفاصيل / فكّر أعمق /
-اسمعها بالصوت) and tasks carry «ألغِ». All old commands still work. To keep answering when the box sleeps, a second host (the
-Windows PC) can stand by with a leader lease: see [docs/STANDBY.md](docs/STANDBY.md).
+Any message gets a short, friendly Levantine reply (2-5 lines): no headers, no debug lines, no task ids. Calibration still
+runs underneath (caps and the I-don't-know threshold); the wording is human: one short phrase when it matters («متأكد
+تقريباً» / «غالباً» / «مش متأكد») and one short source line at most. Greetings get a natural reply; «شو بتعرف؟» gets a
+summary of the library (papers, facts, three example questions). Background tasks happen only when asked («ذكّرني», `/task`,
+`/think`), or when a reply takes more than about 20 seconds («بفكر فيها وبرجعلك», then just the answer).
+The keyboard has four buttons: 💬 احكي · ⏰ ذكّرني · 📋 مهامي · 🔊 الصوت; under answers: «أكتر» and «اسمعها».
+`/commands` still lists every older command. When the box wakes after a pause nothing is lost (an update is only marked
+handled after it was answered) and he sends one short apology, at most once an hour.
+For a second host that answers while the box sleeps see [docs/STANDBY.md](docs/STANDBY.md).
 
 ## Use Othman from Claude (MCP server)
 

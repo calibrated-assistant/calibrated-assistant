@@ -15,42 +15,47 @@ def mk(tmp_path):
     return bot, api, model
 
 
-def test_keyboard_has_the_big_arabic_buttons():
+def test_keyboard_has_only_four_arabic_buttons():
     labels = [b["text"] for row in ui.MAIN_KEYBOARD["keyboard"] for b in row]
-    assert labels == [ui.BTN_THINK, ui.BTN_REFLECT, ui.BTN_TASKS, ui.BTN_REMIND, ui.BTN_BOOKS, ui.BTN_VOICE, ui.BTN_HELP]
+    assert labels == ["💬 احكي", "⏰ ذكّرني", "📋 مهامي", "🔊 الصوت"]
     assert ui.MAIN_KEYBOARD["is_persistent"] and ui.MAIN_KEYBOARD["resize_keyboard"]
 
 
 def test_start_shows_a_short_menu_with_the_keyboard(tmp_path):
     bot, api, _ = mk(tmp_path)
     bot.handle_update(upd(1, OWNER, "/start"))
-    assert api.markups[-1] == ui.MAIN_KEYBOARD and len(api.texts()[-1]) < 700
+    assert api.markups[-1] == ui.MAIN_KEYBOARD and len(api.texts()[-1]) < 300
 
 
-def test_think_button_asks_then_takes_the_next_message_as_the_topic(tmp_path):
+def test_talk_button_just_says_go_ahead(tmp_path):
     bot, api, _ = mk(tmp_path)
-    bot.handle_update(upd(1, OWNER, ui.BTN_THINK))
-    assert api.texts()[-1] == ui.FOLLOW_UP["think"] and bot.pending[111][0] == "think"
-    bot.handle_update(upd(2, OWNER, "هل بدخل صفقة خيارات قبل الأرباح؟"))
-    t = bot.tasks.list(limit=1)[0]
-    assert t.kind == "think" and "الأرباح" in t.request and 111 not in bot.pending
-    assert api.markups[-1] and "c|" in str(api.markups[-1])          # a cancel button under the ack
+    bot.handle_update(upd(1, OWNER, ui.BTN_TALK))
+    assert api.texts()[-1] == ui.FOLLOW_UP["talk"] and 111 not in bot.pending
+    bot.handle_update(upd(2, OWNER, "مرحباً عثمان علان بحكي معك"))
+    assert api.texts()[-1] == "hello from othman" and bot.tasks.list() == []      # plain chat, never a task
 
 
-def test_reflect_and_remind_buttons(tmp_path):
+def test_old_keyboard_buttons_still_work(tmp_path):
     bot, api, _ = mk(tmp_path)
-    bot.handle_update(upd(1, OWNER, ui.BTN_REFLECT))
-    bot.handle_update(upd(2, OWNER, "كيف بحسّن انضباطي في التداول"))
-    assert bot.tasks.list(limit=1)[0].kind == "reflect"
+    for i, b in enumerate((ui.BTN_THINK, ui.BTN_REFLECT, ui.BTN_BOOKS, ui.BTN_HELP), 1):
+        n = len(api.sent)
+        bot.handle_update(upd(i, OWNER, b))
+        assert len(api.sent) > n
+    assert bot.tasks.list() == []
+
+
+def test_remind_button_asks_then_creates_a_reminder(tmp_path):
+    bot, api, _ = mk(tmp_path)
     bot.handle_update(upd(3, OWNER, ui.BTN_REMIND))
     assert api.texts()[-1] == ui.FOLLOW_UP["remind"]
     bot.handle_update(upd(4, OWNER, "بعد ساعة أراجع الصفقات"))
     assert bot.tasks.list(limit=1)[0].kind == "reminder"
+    assert "#" not in api.texts()[-1]
 
 
 def test_a_command_cancels_the_waiting_question(tmp_path):
     bot, api, _ = mk(tmp_path)
-    bot.handle_update(upd(1, OWNER, ui.BTN_THINK))
+    bot.handle_update(upd(1, OWNER, ui.BTN_REMIND))
     bot.handle_update(upd(2, OWNER, "/tasks"))
     assert 111 not in bot.pending
 
@@ -59,10 +64,10 @@ def test_pending_question_expires_after_ten_minutes(tmp_path):
     t = [1000.0]
     bot, api, _ = make_bot(tmp_path, clock=lambda: t[0])
     bot.tasks = tm.TaskStore(tmp_path / "tasks.sqlite3")
-    bot.handle_update(upd(1, OWNER, ui.BTN_THINK))
+    bot.handle_update(upd(1, OWNER, ui.BTN_REMIND))
     t[0] += 11 * 60
     bot.handle_update(upd(2, OWNER, "مرحبا كيف الحال اليوم"))
-    assert bot.tasks.list() == []                                   # an ordinary chat, not a deep-think task
+    assert bot.tasks.list() == []                                   # an ordinary chat, not a reminder
 
 
 def test_voice_button_toggles(tmp_path):
@@ -73,23 +78,22 @@ def test_voice_button_toggles(tmp_path):
     assert bot.voice_on[111] is False
 
 
-def test_tasks_and_books_and_help_buttons(tmp_path):
+def test_tasks_button(tmp_path):
     bot, api, _ = mk(tmp_path)
-    for i, b in enumerate((ui.BTN_TASKS, ui.BTN_BOOKS, ui.BTN_HELP), 1):
-        n = len(api.sent)
-        bot.handle_update(upd(i, OWNER, b))
-        assert len(api.sent) > n
+    n = len(api.sent)
+    bot.handle_update(upd(1, OWNER, ui.BTN_TASKS))
+    assert len(api.sent) > n
 
 
-def test_answers_carry_inline_buttons_and_deeper_queues_a_task(tmp_path):
-    bot, api, _ = mk(tmp_path)
+def test_answers_carry_only_two_inline_buttons_and_more_gives_a_fuller_answer(tmp_path):
+    bot, api, model = mk(tmp_path)
     bot.handle_update(upd(1, OWNER, "مرحباً عثمان علان بحكي معك"))
-    m = api.markups[-1]
-    data = [b["callback_data"] for row in m["inline_keyboard"] for b in row]
-    assert any(d.startswith("k|") for d in data) and any(d.startswith("v|") for d in data)
-    k = next(d for d in data if d.startswith("k|"))
+    data = [(b["text"], b["callback_data"]) for row in api.markups[-1]["inline_keyboard"] for b in row]
+    assert [t for t, _ in data] == ["أكتر", "اسمعها 🔊"]
+    k = next(d for _, d in data if d.startswith("k|"))
     bot.handle_update(cb(2, OWNER, k))
-    assert api.answered == ["cb2"] and bot.tasks.list(limit=1)[0].kind == "think"
+    assert api.answered == ["cb2"] and bot.tasks.list() == []        # «أكتر» answers in the chat, no task
+    assert "وسّعلي أكتر" in model.conversations[-1][-1]["content"]
 
 
 def test_expired_button_gets_a_polite_note(tmp_path):
@@ -118,6 +122,7 @@ def test_callback_data_fits_telegrams_limit():
     assert ui.parse_callback("k|m3") == ("k", "m3") and ui.parse_callback("x|1") is None
 
 
-def test_command_menu_is_arabic_with_latin_names():
+def test_command_menu_is_short_arabic_with_latin_names():
     assert all(c[0].isascii() and c[0].islower() for c in ui.COMMANDS_AR)
-    assert any("فكّر" in c[1] for c in ui.COMMANDS_AR)
+    assert [c[0] for c in ui.COMMANDS_AR] == ["remind", "tasks", "voice", "help", "start"]
+    assert any("ذكّرني" in c[1] for c in ui.COMMANDS_AR)

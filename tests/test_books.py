@@ -339,9 +339,10 @@ def test_too_large_is_refused_before_download(tmp_path):
 
 def test_help_lists_book_commands_and_existing_commands_still_work(tmp_path):
     bot, api, _ = _bot(tmp_path)
-    bot.handle_update(upd(1, OWNER, "/help"))
+    bot.handle_update(upd(1, OWNER, "/commands"))
     h = api.texts()[-1]
-    assert "/book" in h and "/pool" in h and "📚 مصادري" in h      # the short menu; the old commands still work
-    assert api.markups[-1]["keyboard"][0][0]["text"] == "🧠 فكّر بعمق"
+    assert "/books" in h and "/book_delete" in h and "/pool" in h and "ما بعرف" in h      # the old full list is still there
+    bot.handle_update(upd(1, OWNER, "/help"))
+    assert api.markups[-1]["keyboard"][0][0]["text"] == "💬 احكي" and len(api.texts()[-1]) < 300   # /help is the short menu
     bot.handle_update(upd(2, OWNER, "/book"))
     assert "وبعديه السؤال" in api.texts()[-1]

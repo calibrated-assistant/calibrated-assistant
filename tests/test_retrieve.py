@@ -116,7 +116,8 @@ def test_router_saying_english_does_not_flip_an_arabic_question(tmp_path):
     assert "I don't know" not in text
     assert "Closest passages" not in text
     assert "ما بعرف. ما لقيت إجابة كافية بهاد الكتاب." not in text
-    assert "ثقتي:" in text
+    assert "ثقتي" not in text and "المصدر:" not in text          # no labels: one short phrase and one short source line
+    assert "(متأكد تقريباً)" in text and "من: MemGPT" in text
     assert "ميم جي بي تي" in text or "أنظمة التشغيل" in text or "الذاكرة" in text
 
 
@@ -132,7 +133,7 @@ def test_arabic_idk_message_stays_arabic_even_when_excerpts_are_english(tmp_path
     bot.library = L
     bot.handle_update(upd(1, OWNER, QUESTION))
     text = "\n".join(api.texts())
-    assert "ما بعرف" in text
+    assert "hello from othman" in text and "ثقتي" not in text    # the library had nothing solid: a plain friendly reply, no labels
     assert "I don't know" not in text
     assert "Closest passages" not in text
 

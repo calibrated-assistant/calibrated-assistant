@@ -194,14 +194,14 @@ def test_telegram_think_reflect_details_and_auto_route(tmp_path):
     bot, api, _ = make_bot(tmp_path, model=FakeLlm(route={"kind": "chat", "lang": "ar", "statement": ""}))
     bot.tasks = tm.TaskStore(tmp_path / "tasks.sqlite3")
     bot.handle_update(upd(1, OWNER, "/think قارن بين ReAct و Toolformer"))
-    assert "عم فكّر فيه بعمق" in api.texts()[-1]
+    assert "بفكر فيها بعمق" in api.texts()[-1] and "#" not in api.texts()[-1]
     bot.handle_update(upd(2, OWNER, "/تأمل كيف ممكن عثمان يصير أذكى كل يوم؟"))
     assert "رح أتأمل" in api.texts()[-1]
     bot.handle_update(upd(3, OWNER, "شو أحسن طريقة أبني فيها وكيل ذكاء اصطناعي بيتعلم من أخطائه؟"))
-    assert "عم فكّر فيه بعمق" in api.texts()[-1]
+    assert "بفكر فيها" not in api.texts()[-1]                 # normal chat is never turned into a background task
     bot.handle_update(upd(4, OWNER, "/inspire أفكار لعثمان"))
     kinds = [t.kind for t in bot.tasks.list()]
-    assert sorted(kinds) == ["reflect", "reflect", "think", "think"]
+    assert sorted(kinds) == ["reflect", "reflect", "think"]
     bot.handle_update(upd(5, OWNER, "/details"))
     assert "ما عندي تفاصيل" in api.texts()[-1]
     t = next(x for x in bot.tasks.list() if x.kind == "think")

@@ -121,7 +121,7 @@ def test_slow_reply_gets_a_working_note(tmp_path, monkeypatch):
     bot.threaded = True
     t = threading.Thread(target=lambda: bot.handle_update(upd(1, OWNER, "مرحباً عثمان علان بحكي")), daemon=True)
     t.start()
-    assert wait_for(lambda: any("لحظة، عم أجهّز الرد" in x for x in api.texts()))
+    assert wait_for(lambda: any("بفكر فيها وبرجعلك" in x for x in api.texts()))
     gate.set()
     t.join(5)
     assert any("hello from othman" in x for x in api.texts())
@@ -136,7 +136,12 @@ def test_late_message_gets_one_apology(tmp_path):
     u2 = upd(2, OWNER, "/help")
     u2["message"]["date"] = int(time.time()) - 900
     bot.handle_update(u2)
-    assert sum("كان الصندوق متوقف" in x for x in api.texts()) == 1
+    assert sum("كنت نايم" in x for x in api.texts()) == 1      # one short apology, not one per message
+    bot._late_wall -= 3601                                        # an hour later the next late message gets another
+    u3 = upd(3, OWNER, "/help")
+    u3["message"]["date"] = int(time.time()) - 900
+    bot.handle_update(u3)
+    assert sum("كنت نايم" in x for x in api.texts()) == 2
 
 
 def test_box_pause_is_logged_and_the_client_rebuilt(tmp_path, monkeypatch, caplog):
