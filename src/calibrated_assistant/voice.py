@@ -33,12 +33,16 @@ LEVANTINE_VOICES = {
     "rami": "ar-LB-RamiNeural",     # male, Lebanon
     "layla": "ar-LB-LaylaNeural",   # female, Lebanon
 }
-# Compared on 5 Dec 2026: one colloquial Levantine sentence per voice, read back by Whisper (share of words heard
-# right): Rami 0.89, Taim 0.79 (at -4%), Layla 0.79, Laith 0.74, Sana 0.70, Amany 0.64. Rami is clearest.
-VOICE_AR = "ar-LB-RamiNeural"
+# Compared again on 5 Dec 2026 with the same Levantine sentence (a number and a percentage), Whisper read-back and
+# loudness: after text cleanup + loudnorm, Taim (Jordan, closest locale to Palestinian) was the clearest (about 0.89)
+# and more natural in pace than Rami (about 0.82). Gulf/Egyptian voices and English multilingual were worse or the
+# wrong dialect. /voice_name still offers every Levantine voice; Rami remains a strong second.
+VOICE_AR = "ar-JO-TaimNeural"
 VOICE_EN = "en-US-AndrewNeural"
-TTS_RATE = "-4%"      # a touch slower than default sounds less rushed in Arabic
-TTS_PITCH = "+0Hz"
+TTS_RATE = "-2%"      # slightly slower than default, less dragged than -4%
+TTS_PITCH = "-2Hz"    # a touch warmer on a male voice, still clear on a phone
+TTS_VOLUME = "+0%"
+OPUS_BITRATE = "48k"  # was 24k; 48 kHz mono at ≥32 k sounds clearer on phone speakers
 MAX_AUDIO_SECONDS = 120
 MAX_AUDIO_BYTES = 20 * 1024 * 1024
 MAX_SPEAK_CHARS = 900
@@ -186,8 +190,8 @@ def speakable(text: str, *, lang: str = "ar", limit: int = MAX_SPEAK_CHARS) -> s
     body = re.sub(r"[ \t]{2,}", " ", body).strip()
     if len(body) > limit:
         cut = body.rfind(" ", 0, limit)
-        body = (body[:cut] if cut > limit // 2 else body[:limit]).rstrip() + ("…" if lang != "ar" else "…")
-    return body
+        body = (body[:cut] if cut > limit // 2 else body[:limit]).rstrip() + "…"
+    return prepare_for_speech(body, lang=lang)
 
 
 def _say_conf(m: re.Match) -> str:
@@ -221,6 +225,124 @@ def _ar_num(n: int) -> str:
     if ones == 0:
         return _AR_TENS[tens]
     return f"{_AR_ONES[ones]} و{_AR_TENS[tens]}"
+
+
+# ---------------------------------------------------------------- text prepared for speech (clarity, not a new meaning)
+
+_EMOJI = re.compile(
+    "["                       # emojis and dingbats: never read their names out loud
+    "\U0001F000-\U0001FAFF"
+    "\U00002700-\U000027BF"
+    "\U0001F1E6-\U0001F1FF"
+    "\U00002600-\U000026FF"
+    "\U0000FE00-\U0000FE0F"
+    "]+"
+)
+_URL = re.compile(r"https?://\S+|www\.\S+|\S+@\S+\.\S+", re.I)
+_MARKDOWN = re.compile(r"[*_`#]+")
+_LABEL_PAREN = re.compile(
+    r"[（(]\s*(?:استنتاج|استدلال(?: فقط)?|مصدر|ملاحظة|inference|reasoning only|citation|note)\s*[)）]",
+    re.I,
+)
+_TIME = re.compile(r"(?:الساعة\s+)?\b([01]?\d|2[0-3]):([0-5]\d)\b")
+# Latin product names the model would otherwise spell letter-by-letter, plus a couple of Arabic words TTS often
+# flattens. Applied as whole words only, so a paper title in a text reply is unchanged except when spoken.
+_SAY_WORD = {
+    "memgpt": "مِم جي بي تي",
+    "react": "ري أكت",
+    "toolformer": "تول فورمر",
+    "llm": "إل إل إم",
+    "llms": "إل إل إمز",
+    "rag": "راج",
+    "mizan": "ميزان",
+    "othman": "عُثمان",
+    "ai": "إي آي",
+}
+_SAY_AR = {
+    "مهام": "مَهامّ",
+}
+
+
+def _say_time(h: int, m: int) -> str:
+    """21:00 -> «الساعة تسعة المسا», 3:30 -> «الساعة ثلاثة ونص»."""
+    if h == 0:
+        h12, when = 12, "الليل"
+    elif h == 12:
+        h12, when = 12, "الظهر" if m == 0 else "بعد الظهر"
+    elif h > 12:
+        h12, when = h - 12, ("المسا" if h >= 17 else "بعد الظهر")
+    else:
+        h12, when = h, ""
+    hour = _ar_num(h12)
+    if m == 0:
+        body = f"الساعة {hour}"
+    elif m == 15:
+        body = f"الساعة {hour} وربع"
+    elif m == 30:
+        body = f"الساعة {hour} ونص"
+    elif m == 45:
+        body = f"الساعة {_ar_num(h12 + 1 if h12 < 12 else 1)} إلا ربع"
+    else:
+        body = f"الساعة {hour} و{_ar_num(m) if m <= 100 else m} دقيقة"
+    return f"{body} {when}".strip()
+
+
+def _say_words(text: str) -> str:
+    def lat(m):
+        return _SAY_WORD.get(m.group(0).lower(), m.group(0))
+    text = re.sub(r"\b[A-Za-z][A-Za-z0-9]*\b", lat, text)
+    for src, dst in _SAY_AR.items():
+        text = re.sub(rf"(?<!\w){re.escape(src)}(?!\w)", dst, text)
+    return text
+
+
+# «و» inside a spoken number («اتنين وتسعين») must not get a pause.
+_NUM_AFTER_W = {"واحد","اتنين","اثنين","ثلاثة","أربعة","خمسة","ستة","سبعة","ثمانية","تسعة",
+                "عشرة","عشرين","ثلاثين","أربعين","خمسين","ستين","سبعين","ثمانين","تسعين","مية",
+                "نص","ربع","بالمية"}
+
+
+def _pause_long(text: str) -> str:
+    """A long clause gets a comma before a joining «و», so the voice breathes instead of rushing."""
+    out = []
+    for sent in re.split(r"(?<=[.!?؟…])\s+", text):
+        if len(sent) > 90:
+            start = 40
+            while True:
+                cut = sent.find(" و", start)
+                if cut < 0 or cut > len(sent) - 8:
+                    break
+                nxt = re.split(r"\s+", sent[cut + 2:].lstrip(), maxsplit=1)[0].strip("،.!?؟")
+                if nxt not in _NUM_AFTER_W and "،" not in sent[max(0, cut-8):cut]:
+                    sent = sent[:cut] + "،" + sent[cut:]
+                    break
+                start = cut + 2
+        out.append(sent)
+    return " ".join(out)
+
+
+def prepare_for_speech(text: str, *, lang: str = "ar") -> str:
+    """Strip things a voice should not read, say numbers and times out loud, add light pauses.
+    Safe to run twice. Does not change the meaning of the reply."""
+    t = (text or "").strip()
+    if not t:
+        return ""
+    t = _URL.sub(" ", t)
+    t = _EMOJI.sub(" ", t)
+    t = _LABEL_PAREN.sub(" ", t)
+    t = _MARKDOWN.sub("", t)
+    t = t.replace(")", " ").replace("(", " ").replace("]", " ").replace("[", " ")
+    if (lang or "ar").startswith("ar"):
+        t = _TIME.sub(lambda m: _say_time(int(m.group(1)), int(m.group(2))), t)
+        t = t.replace(":", "،")
+        t = _say_words(t)
+        t = spoken_numbers_ar(t)
+        t = _pause_long(t)
+    else:
+        t = t.replace(":", ",")
+    t = re.sub(r"[ \t]{2,}", " ", t)
+    t = re.sub(r"\s+([،,.!?؟])", r"\1", t)
+    return t.strip(" ،")
 
 
 def resolve_voice_name(name: str | None) -> str | None:
@@ -318,6 +440,7 @@ def spoken_version(model, reply: str, lang: str) -> str:
         if want not in out:
             out = re.sub(r"ثقتي[^.،]{0,40}بالمية[.،]?", "", out).strip()
             out = f"{out} ثقتي {want}."
+    out = prepare_for_speech(out, lang="ar")
     return re.sub(r"\s{2,}", " ", out).strip()[:MAX_SPEAK_CHARS]
 
 
@@ -340,7 +463,8 @@ def synthesize(text: str, dest: Path, *, lang: str = "ar", voice: str | None = N
         mp3 = Path(td) / "out.mp3"
         try:
             _edge_save(spoken, voice, mp3, rate=rate or os.environ.get("OTHMAN_TTS_RATE") or TTS_RATE,
-                       pitch=pitch or os.environ.get("OTHMAN_TTS_PITCH") or TTS_PITCH)
+                       pitch=pitch or os.environ.get("OTHMAN_TTS_PITCH") or TTS_PITCH,
+                       volume=os.environ.get("OTHMAN_TTS_VOLUME") or TTS_VOLUME)
         except Exception as e:
             log.warning("tts failed (%s)", type(e).__name__)
             raise VoiceError("tts_failed") from None
@@ -348,12 +472,13 @@ def synthesize(text: str, dest: Path, *, lang: str = "ar", voice: str | None = N
     return dest
 
 
-def _edge_save(text: str, voice: str, dest: Path, *, rate: str = TTS_RATE, pitch: str = TTS_PITCH) -> None:
+def _edge_save(text: str, voice: str, dest: Path, *, rate: str = TTS_RATE, pitch: str = TTS_PITCH,
+               volume: str = TTS_VOLUME) -> None:
     import asyncio
     import edge_tts
 
     async def run():
-        await edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).save(str(dest))
+        await edge_tts.Communicate(text, voice, rate=rate, pitch=pitch, volume=volume).save(str(dest))
 
     try:
         asyncio.run(run())
@@ -364,12 +489,35 @@ def _edge_save(text: str, voice: str, dest: Path, *, rate: str = TTS_RATE, pitch
             pool.submit(lambda: asyncio.run(run())).result(timeout=60)
 
 
+def _loudnorm_filter(src: Path) -> str:
+    """Two-pass loudnorm when the first pass prints its measurements; otherwise a safe single pass.
+    A light high-pass and a small presence lift make speech clearer on phone speakers."""
+    pre = "highpass=f=80,equalizer=f=2500:t=q:w=1.2:g=2"
+    try:
+        probe = subprocess.run(
+            [FFMPEG, "-y", "-i", str(src),
+             "-af", f"{pre},loudnorm=I=-18:TP=-2:LRA=11:print_format=json",
+             "-f", "null", "-"],
+            check=False, capture_output=True, timeout=20, text=True)
+        m = re.search(r"\{[^{}]*input_i[^{}]*\}", (probe.stderr or "") + (probe.stdout or ""), re.S)
+        if m:
+            d = __import__("json").loads(m.group(0))
+            return (f"{pre},loudnorm=I=-18:TP=-2:LRA=11:measured_I={d['input_i']}:"
+                    f"measured_LRA={d['input_lra']}:measured_TP={d['input_tp']}:"
+                    f"measured_thresh={d['input_thresh']}:offset={d.get('target_offset', 0)}:"
+                    f"linear=true,alimiter=limit=0.89")
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError):
+        pass
+    return f"{pre},loudnorm=I=-18:TP=-2:LRA=11,alimiter=limit=0.89"
+
+
 def _to_opus(src: Path, dest: Path) -> None:
     try:
         out = subprocess.run(
-            [FFMPEG, "-y", "-i", str(src), "-c:a", "libopus", "-b:a", "24k", "-vbr", "on",
-             "-application", "voip", str(dest)],
-            check=False, capture_output=True, timeout=30)
+            [FFMPEG, "-y", "-i", str(src), "-af", _loudnorm_filter(src),
+             "-c:a", "libopus", "-b:a", OPUS_BITRATE, "-ar", "48000", "-ac", "1",
+             "-vbr", "on", "-application", "voip", str(dest)],
+            check=False, capture_output=True, timeout=40)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise VoiceError("ffmpeg_failed") from e
     if out.returncode != 0 or not dest.is_file() or dest.stat().st_size <= 0:

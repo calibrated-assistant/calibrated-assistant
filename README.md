@@ -150,8 +150,7 @@ Telegram for new messages and replies. No webhook, no hosting, no open port.
   rebuilt. Telegram keeps undelivered messages, so nothing is lost while the box is paused, but Othman cannot answer
   until the box wakes: always-on needs a host that never sleeps.
 - Voice: Arabic questions always get an Arabic voice and a short spoken Levantine rewrite (no symbols, numbers in
-  words, the exact confidence). Default voice `ar-LB-RamiNeural` at -4% rate; choose with `/voice_name taim|laith|rami|sana|amany|layla`
-  or `OTHMAN_TTS_VOICE` (also `OTHMAN_TTS_RATE`, `OTHMAN_TTS_PITCH`).
+  words, the exact confidence). Default voice `ar-JO-TaimNeural` at -2% rate and -2Hz (Jordanian, closest official locale to Palestinian; clearest in a 5 Dec 2026 re-test with text cleanup and loudnorm). Choose with `/voice_name taim|laith|rami|sana|amany|layla` or `OTHMAN_TTS_VOICE` (also `OTHMAN_TTS_RATE`, `OTHMAN_TTS_PITCH`, `OTHMAN_TTS_VOLUME`). Speech text strips emojis/URLs/labels, says numbers and times in words, and ffmpeg writes 48 kHz mono Opus at 48k with loudnorm.
 
 Safety, all enforced in code (`src/calibrated_assistant/telegram_bot.py`, tests in `tests/test_telegram.py`):
 
@@ -173,9 +172,7 @@ is replaced, the process is gone: set those two variables again and run `start`.
 
 The Telegram bot can listen to a voice note from the paired owner and reply with both text and a voice note.
 Speech is transcribed with Groq Whisper (`whisper-large-v3-turbo`, then `whisper-large-v3`) using the existing
-`GROQ_API_KEY`. Replies are spoken with Microsoft Edge neural TTS (`edge-tts`, no account) in `ar-JO-TaimNeural`
-for Arabic (Jordanian, the closest official locale to Levantine) and `en-US-AndrewNeural` for English, then wrapped
-as OGG/Opus with ffmpeg. `/voice on` also sends a voice note in reply to typed messages; the default is off for text
+`GROQ_API_KEY`. Replies are spoken with Microsoft Edge neural TTS (`edge-tts`, no account) in `ar-JO-TaimNeural` for Arabic (rate -2%, pitch -2Hz; Jordanian, the closest official locale to Levantine) and `en-US-AndrewNeural` for English, then cleaned (numbers, times, no emojis/URLs) and wrapped as 48 kHz mono OGG/Opus with loudnorm. `/voice on` also sends a voice note in reply to typed messages; the default is off for text
 and on for incoming voice. Voice notes longer than two minutes are refused.
 
 The bot process is supervised by `scripts/telegram_bot.sh`: a small restart loop brings it back if the poll watchdog exits (no successful `getUpdates` for 3 minutes). Every Telegram HTTP call has a hard connect timeout (10s) and a read timeout; `getUpdates` long-polls at most 25s and does not reuse keep-alive connections, so a proxy that drops an idle socket cannot hang the bot forever.

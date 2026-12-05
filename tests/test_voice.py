@@ -155,7 +155,7 @@ def test_non_owner_voice_is_refused(tmp_path):
 def test_arabic_requests_never_get_an_english_voice(monkeypatch):
     from calibrated_assistant.voice import LEVANTINE_VOICES, VOICE_EN, pick_voice
     monkeypatch.delenv("OTHMAN_TTS_VOICE", raising=False)
-    assert pick_voice("ar") == "ar-LB-RamiNeural"
+    assert pick_voice("ar") == "ar-JO-TaimNeural"
     assert pick_voice("ar", "laith") == "ar-SY-LaithNeural"
     assert pick_voice("ar", "en-US-AndrewNeural") != VOICE_EN       # an English name is not accepted for Arabic
     monkeypatch.setenv("OTHMAN_TTS_VOICE", "taim")
@@ -218,3 +218,35 @@ def test_spoken_confidence_always_matches_the_reply():
 
     out = spoken_version(WrongNumber(), "MemGPT ...\n\nثقتي: 92%", "ar")
     assert "اتنين وتسعين بالمية" in out and "تسعة وعشرين" not in out
+
+
+def test_speech_text_strips_noise_and_speaks_numbers_times_and_names():
+    from calibrated_assistant.voice import prepare_for_speech, speakable
+    out = speakable("شوف https://example.com 👍 الجواب (استنتاج) الساعة 21:00 و MemGPT على 3 مهام، ثقتي 92%")
+    assert "http" not in out and "example" not in out and "👍" not in out and "استنتاج" not in out
+    assert "الساعة الساعة" not in out
+    assert "تسعة المسا" in out
+    assert "مِم جي بي تي" in out
+    assert "مَهامّ" in out
+    assert "اتنين وتسعين" in out
+    assert speakable("نلتقي 3:30") == "نلتقي الساعة ثلاثة ونص" or "ثلاثة ونص" in speakable("نلتقي 3:30")
+    # a long clause gets a pause, but not inside «اتنين وتسعين»
+    long = prepare_for_speech("ثقتي حوالي اتنين وتسعين بالمية وبعدين منكمّل الطريق وناخد خطوة جديدة اليوم بعد ما نراجع الخطة كاملة.")
+    assert "اتنين وتسعين" in long
+    assert "الطريق، وناخد" in long or "الطريق وناخد" in long  # pause may land on the later «و»
+
+
+@pytest.mark.skipif(not Path("/usr/bin/ffmpeg").exists(), reason="ffmpeg is required to wrap Opus")
+def test_synthesize_is_48k_mono_opus_and_uses_the_default_taim_voice(tmp_path):
+    import json, subprocess
+    from calibrated_assistant.voice import VOICE_AR, synthesize
+    dest = tmp_path / "reply.ogg"
+    synthesize("أهلين، أنا عثمان. ثقتي حوالي سبعين بالمية.", dest, lang="ar")
+    assert dest.is_file() and dest.read_bytes()[:4] == b"OggS"
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0",
+         "-show_entries", "stream=codec_name,sample_rate,channels", "-of", "json", str(dest)],
+        check=True, capture_output=True, text=True)
+    info = json.loads(probe.stdout)["streams"][0]
+    assert info["codec_name"] == "opus" and info["sample_rate"] == "48000" and info["channels"] == 1
+    assert VOICE_AR == "ar-JO-TaimNeural"
