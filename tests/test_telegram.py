@@ -48,6 +48,12 @@ class FakeApi:
     def send_typing(self, chat_id):
         self.typing += 1
 
+    def send_recording(self, chat_id):
+        self.typing += 1
+
+    def send_voice(self, chat_id, path, caption=""):
+        self.sent.append((chat_id, f"<voice:{path}>"))
+
     def set_commands(self, commands):
         self.commands = commands
 

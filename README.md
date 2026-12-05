@@ -135,6 +135,13 @@ Run it in the background with `scripts/telegram_bot.sh start|stop|status|restart
 `GROQ_API_KEY` in the environment; pid, log and update offset live in `~/.local/state/calibrated-assistant/`). If the machine
 is replaced, the process is gone: set those two variables again and run `start`.
 
+The Telegram bot can listen to a voice note from the paired owner and reply with both text and a voice note.
+Speech is transcribed with Groq Whisper (`whisper-large-v3-turbo`, then `whisper-large-v3`) using the existing
+`GROQ_API_KEY`. Replies are spoken with Microsoft Edge neural TTS (`edge-tts`, no account) in `ar-JO-TaimNeural`
+for Arabic (Jordanian, the closest official locale to Levantine) and `en-US-AndrewNeural` for English, then wrapped
+as OGG/Opus with ffmpeg. `/voice on` also sends a voice note in reply to typed messages; the default is off for text
+and on for incoming voice. Voice notes longer than two minutes are refused.
+
 ## Use Othman from Claude (MCP server)
 
 `calibrated-assistant-mcp` makes Othman an MCP **server** so Claude (Desktop, claude.ai, mobile) can use him as a tool while

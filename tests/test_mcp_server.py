@@ -227,8 +227,11 @@ def test_stdio_loop_speaks_newline_delimited_json_only():
 
 
 def test_stdio_subprocess_end_to_end_with_the_stub_model(tmp_path):
-    env = {**os.environ, "CALIBRATED_ASSISTANT_MODEL": "stub", "OTHMAN_MEMORY": str(tmp_path / "m.sqlite3"), "PYTHONPATH": "src"}
-    env.pop("GROQ_API_KEY", None)
+    env = {**os.environ, "CALIBRATED_ASSISTANT_MODEL": "stub", "OTHMAN_MEMORY": str(tmp_path / "m.sqlite3"), "PYTHONPATH": "src",
+           "OTHMAN_DATA_DIR": str(tmp_path / "data"), "OTHMAN_SYNC": "off"}
+    for k in ("GROQ_API_KEY", "OTHMAN_SYNC_TOKEN", "OTHMAN_SYNC_REPO", "OTHMAN_SYNC_DIR",
+              "OTHMAN_BOOKS", "OTHMAN_SOURCES_DIR", "OTHMAN_NOTES"):
+        env.pop(k, None)
     reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},

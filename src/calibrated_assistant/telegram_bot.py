@@ -53,6 +53,8 @@ from .books import (
     format_book_answer, grounded_answer,
 )
 from .books import _safe_name as _safe_download_name
+from .voice import (MAX_AUDIO_SECONDS, VoiceError, parse_voice_args, speakable, spoken_command,
+                    synthesize, transcribe)
 
 log = logging.getLogger(__name__)
 
@@ -167,6 +169,30 @@ class TelegramApi:
             self.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
         except TelegramError:
             pass
+
+    def send_recording(self, chat_id: int) -> None:
+        try:
+            self.call("sendChatAction", {"chat_id": chat_id, "action": "record_voice"})
+        except TelegramError:
+            pass
+
+    def send_voice(self, chat_id: int, path: Path, *, caption: str = "") -> None:
+        """Send an OGG/Opus file as a voice note. The path is local; the token stays in the URL only."""
+        data = {"chat_id": str(chat_id)}
+        if caption:
+            data["caption"] = caption[:1024]
+        try:
+            with open(path, "rb") as f:
+                r = self._http.post(self._prefix + "sendVoice", data=data,
+                                    files={"voice": (path.name or "reply.ogg", f, "audio/ogg")}, timeout=60.0)
+        except httpx.HTTPError as e:
+            raise TelegramError("sendVoice", None, type(e).__name__) from None
+        try:
+            body = r.json()
+        except ValueError:
+            body = {}
+        if r.status_code != 200 or not body.get("ok"):
+            raise TelegramError("sendVoice", r.status_code, str(body.get("description", "")))
 
     def set_commands(self, commands: list[tuple[str, str]]) -> None:
         self.call("setMyCommands", {"commands": [{"command": c, "description": d} for c, d in commands]})
@@ -316,16 +342,28 @@ TEXT = {
                  "/book_delete المعرّف: احذف كتاب\n"
                  "/analyze الموضوع: حلّل موضوع أو نص لنقاط، كل نقطة بثقة ومصدر (أو استدلال فقط). تحت 55% بتتنعلم مش مؤكد\n"
                  "/inspire الموضوع: أفكار واقتراحات (أفكار مش حقائق، وما بتنحفظ بالذاكرة). اختياري: /inspire 7 الموضوع\n"
+                 "/voice on أو /voice off: ردّ صوتي على الرسائل المكتوبة كمان (أصلاً بصوت بس لما تبعتلي ملاحظة صوتية)\n"
                  "/reset: امسح سياق المحادثة\n\n"
+                 "بقدر أسمع ملاحظة صوتية وأردّ عليك بنص وبصوت. "
                  "ابعتلي ملف PDF أو TXT أو MD أو EPUB (حدّ 20 ميغا) بخزّنه عندي، وبعدين اسألني منه. "
                  "بجاوب من مقاطع الكتاب وبذكر الصفحة، وإذا الجواب مش موجود بقولك «ما بعرف» وما بألف. "
                  "اسألني سؤال صح أو خطأ وبجاوبك مع الثقة. هاد البوت للقراءة فقط: ما بقدر أبعت إجابات لميزان ولا أشغّل تمرين."),
         "refuse": "عذراً، هاد المساعد خاص ومربوط بمستخدم واحد بس.\nSorry, this assistant is private and paired with a single user.",
         "slow": "على مهلك شوي، كتير رسائل بدقيقة. جرّب كمان لحظات.",
         "too_long": "(الرسالة طويلة، قرأت أول {n} حرف بس.)\n\n",
-        "non_text": "ابعتلي سؤالك كتابة، أو ملف PDF أو TXT أو MD أو EPUB.",
+        "non_text": "ابعتلي سؤالك كتابة أو ملاحظة صوتية، أو ملف PDF أو TXT أو MD أو EPUB.",
         "error": "صار عندي خلل وأنا بجاوب. جرّب كمان شوي.",
         "reset": "تمام، مسحت سياق المحادثة.",
+        "voice_on": "من هلأ رح أردّ بصوت على رسائلك المكتوبة كمان. اكتب /voice off إذا بدك النص بس.",
+        "voice_off": "تمام، الرد الصوتي للرسائل المكتوبة طافي. إذا بتبعت ملاحظة صوتية لسا بردّ عليك بنص وبصوت.",
+        "voice_status_on": "الرد الصوتي على المكتوب: شغّال. اكتب /voice off لتطفّيه.",
+        "voice_status_off": "الرد الصوتي على المكتوب: طافي (بضل شغّال لما تبعت ملاحظة صوتية). اكتب /voice on لتشغّله.",
+        "voice_listen": "عم اسمعك…",
+        "voice_fail": "ما قدرت أسمع الملاحظة الصوتية. جرّب كمان مرة، أو اكتب سؤالك.",
+        "voice_too_long": "الملاحظة الصوتية أطول من دقيقتين، أو أكبر من المسموح. اختصرها وجرّب.",
+        "voice_empty": "ما التقطت كلام واضح بالملاحظة. جرّب بمكان أهدى، أو اكتب سؤالك.",
+        "voice_say_fail": "كتبلك الجواب تحت، بس ما قدرت أطلع الرد الصوتي هالمرة.",
+
         "yes": "آه", "no": "لأ", "idk": "ما بعرف",
         "answer": "الجواب", "conf": "ثقتي", "understood": "فهمت السؤال هيك", "evidence": "الدليل", "trace": "كيف وصلت",
         "lean": "كنت بميل لـ", "below": "ثقتي أقل من {t}%، فما بغامر",
@@ -370,16 +408,28 @@ TEXT = {
                  "/book_delete ID: delete a book\n"
                  "/analyze TOPIC: break a topic or text into points, each with a confidence and a source (or reasoning only). Below 55% is marked uncertain\n"
                  "/inspire TOPIC: ideas and suggestions (ideas, not facts, and not saved to memory). Optional: /inspire 7 TOPIC\n"
+                 "/voice on or /voice off: also reply with a voice note to typed messages (by default I only speak when you send a voice note)\n"
                  "/reset: clear the chat context\n\n"
+                 "I can listen to a voice note and reply with both text and a voice note. "
                  "Send me a PDF, TXT, MD or EPUB (20 MB limit) and I'll store it, then answer questions from it with a page citation. "
                  "If the answer is not in the book I say I don't know and I will not invent one. "
                  "Ask a true/false question and I'll answer with a confidence. This bot is read-only: it cannot send answers to Mizan or run the practice test."),
         "refuse": "عذراً، هاد المساعد خاص ومربوط بمستخدم واحد بس.\nSorry, this assistant is private and paired with a single user.",
         "slow": "Easy, that's a lot of messages in a minute. Try again in a moment.",
         "too_long": "(Long message: I read only the first {n} characters.)\n\n",
-        "non_text": "Please type your question, or send a PDF, TXT, MD or EPUB file.",
+        "non_text": "Please type or send a voice note, or a PDF, TXT, MD or EPUB file.",
         "error": "Something went wrong while answering. Please try again shortly.",
         "reset": "Done, the chat context is cleared.",
+        "voice_on": "I'll also reply with a voice note to your typed messages. Type /voice off for text only.",
+        "voice_off": "Okay, voice replies to typed messages are off. I still reply with text and a voice note when you send a voice note.",
+        "voice_status_on": "Voice replies to typed messages: on. Type /voice off to turn them off.",
+        "voice_status_off": "Voice replies to typed messages: off (I still speak when you send a voice note). Type /voice on to enable them.",
+        "voice_listen": "Listening…",
+        "voice_fail": "I could not hear that voice note. Please try again, or type your question.",
+        "voice_too_long": "That voice note is longer than two minutes, or larger than the limit. Please shorten it and try again.",
+        "voice_empty": "I did not catch clear speech in that note. Try a quieter place, or type your question.",
+        "voice_say_fail": "I wrote the answer below, but I could not produce the voice reply this time.",
+
         "yes": "Yes", "no": "No", "idk": "I don't know",
         "answer": "Answer", "conf": "confidence", "understood": "I read the question as", "evidence": "Evidence", "trace": "How I got there",
         "lean": "I lean", "below": "my confidence is below {t}%, so I won't bet",
@@ -418,6 +468,7 @@ COMMANDS = [("pool", "Today's pool: what I'd answer (dry run)"), ("passport", "M
             ("book", "Ask a question from the books"), ("book_delete", "Delete a stored book"),
             ("analyze", "Break a topic into points with confidence"),
             ("inspire", "Suggest ideas (not facts)"),
+            ("voice", "Voice replies to typed messages: /voice on or /voice off"),
             ("reset", "Clear chat context"), ("help", "Help")]
 
 
@@ -641,6 +692,7 @@ class TelegramBot:
         self.rate = RateLimiter(clock=clock)
         self.history: dict[int, deque] = {}
         self.lang_pref: dict[int, str] = {}
+        self.voice_on: dict[int, bool] = {}   # reply with voice to typed messages; default False
         self._refused_at: dict[int, float] = {}
         self._slow_at = -1e9
 
@@ -691,6 +743,9 @@ class TelegramBot:
 
     def _owner_message(self, cid: int, text: str, cmd: str | None, msg: dict) -> None:
         lang = self.lang_pref.get(cid, "ar")
+        if msg.get("voice") or msg.get("audio"):
+            self._handle_voice(cid, msg, lang)
+            return
         if msg.get("document"):
             self._ingest_document(cid, msg, lang)
             return
@@ -718,6 +773,8 @@ class TelegramBot:
             reply = self.assistant.chat(list(hist), lang)
         hist.append({"role": "assistant", "content": _clip(reply, 800)})
         self.api.send_message(cid, prefix + reply)
+        if self.voice_on.get(cid):
+            self._speak_reply(cid, reply, lang)
 
     def _command(self, cid: int, cmd: str, args: list[str], lang: str) -> None:
         t = TEXT[lang]
@@ -768,7 +825,10 @@ class TelegramBot:
                 return
             lang = self.lang_pref[cid] = detect_lang(q)
             self.api.send_typing(cid)
-            self.api.send_message(cid, self._analyze(q, lang))
+            reply = self._analyze(q, lang)
+            self.api.send_message(cid, reply)
+            if self.voice_on.get(cid):
+                self._speak_reply(cid, reply, lang)
         elif cmd == "/inspire":
             n, q = parse_inspire_args(args)
             if not q:
@@ -776,7 +836,25 @@ class TelegramBot:
                 return
             lang = self.lang_pref[cid] = detect_lang(q)
             self.api.send_typing(cid)
-            self.api.send_message(cid, self._inspire(q, lang, n=n))
+            reply = self._inspire(q, lang, n=n)
+            self.api.send_message(cid, reply)
+            if self.voice_on.get(cid):
+                self._speak_reply(cid, reply, lang)
+            return
+        elif cmd == "/voice":
+            arg = parse_voice_args(args)
+            if arg is None and not args:
+                on = self.voice_on.get(cid, False)
+                self.api.send_message(cid, t["voice_status_on"] if on else t["voice_status_off"])
+                return
+            if arg == "on":
+                self.voice_on[cid] = True
+                self.api.send_message(cid, t["voice_on"])
+            elif arg == "off":
+                self.voice_on[cid] = False
+                self.api.send_message(cid, t["voice_off"])
+            else:
+                self.api.send_message(cid, t["voice_status_off"] if not self.voice_on.get(cid) else t["voice_status_on"])
         else:
             self.api.send_message(cid, t["help"])
 
@@ -880,6 +958,103 @@ class TelegramBot:
         result = grounded_answer(self.assistant.model, question, hits,
                                  threshold=self.assistant.threshold, cap=self.assistant.cfg.risky_cap, lang=lang)
         return format_book_answer(lang, result, titles)
+
+    def _handle_voice(self, cid: int, msg: dict, lang: str) -> None:
+        t = TEXT[lang]
+        media = msg.get("voice") or msg.get("audio") or {}
+        if not media.get("file_id"):
+            self.api.send_message(cid, t["voice_fail"])
+            return
+        duration = int(media.get("duration") or 0)
+        size = int(media.get("file_size") or 0)
+        if duration > MAX_AUDIO_SECONDS or size > 20 * 1024 * 1024:
+            self.api.send_message(cid, t["voice_too_long"])
+            return
+        key = os.environ.get("GROQ_API_KEY") or ""
+        if not key:
+            self.api.send_message(cid, t["voice_fail"])
+            return
+        self.api.send_recording(cid)
+        try:
+            info = self.api.get_file(media["file_id"])
+            path = info.get("file_path") or ""
+            if not path:
+                raise TelegramError("getFile", None, "no path")
+            with tempfile.TemporaryDirectory() as td:
+                src = Path(td) / "in.ogg"
+                self.api.download_file(path, src, max_bytes=20 * 1024 * 1024)
+                text, heard_lang = transcribe(src, api_key=key)
+        except VoiceError as e:
+            key_err = str(e)
+            if key_err == "too_long":
+                self.api.send_message(cid, t["voice_too_long"])
+            elif key_err in {"empty", "empty_transcript"}:
+                self.api.send_message(cid, t["voice_empty"])
+            else:
+                log.warning("transcribe failed: %s", key_err)
+                self.api.send_message(cid, t["voice_fail"])
+            return
+        except TelegramError:
+            log.warning("voice download failed")
+            self.api.send_message(cid, t["voice_fail"])
+            return
+        # the transcript is handled exactly like a typed message, then we also speak the reply
+        spoken = spoken_command(text) or text
+        cmd = spoken.split()[0].split("@")[0].lower() if spoken.startswith("/") else None
+        # echo what we heard, briefly, so the owner can correct it
+        heard = TEXT[lang]["voice_listen"]
+        # prefer the detected language when Whisper is sure
+        if heard_lang.startswith("ar"):
+            lang = self.lang_pref[cid] = "ar"
+        elif heard_lang.startswith("en"):
+            lang = self.lang_pref[cid] = "en"
+        self._reply_and_speak(cid, spoken, cmd, lang, heard_prefix=f"«{text}»\n\n")
+
+    def _reply_and_speak(self, cid: int, text: str, cmd: str | None, lang: str, *, heard_prefix: str = "") -> None:
+        """Handle a transcript like a typed message, always send the text, and always attach a voice note."""
+        sent: list[str] = []
+        orig = self.api.send_message
+
+        def _capture(chat_id, body, *a, **k):
+            sent.append(body)
+            return orig(chat_id, (heard_prefix if len(sent) == 1 else "") + body, *a, **k)
+
+        was = self.voice_on.get(cid, False)
+        self.api.send_message = _capture  # type: ignore[method-assign]
+        self.voice_on[cid] = False        # the typed path must not also speak; we speak once below
+        try:
+            if cmd:
+                self._command(cid, cmd, text.split()[1:], lang)
+            else:
+                self._owner_message(cid, text, None, {"text": text})
+        finally:
+            self.api.send_message = orig  # type: ignore[method-assign]
+            self.voice_on[cid] = was
+        if sent:
+            self._speak_reply(cid, sent[-1], lang)
+
+    def _speak_reply(self, cid: int, reply: str, lang: str) -> None:
+        spoken = speakable(reply, lang=lang)
+        if not spoken:
+            return
+        try:
+            self.api.send_recording(cid)
+            with tempfile.TemporaryDirectory() as td:
+                dest = Path(td) / "reply.ogg"
+                synthesize(spoken, dest, lang=lang)
+                self.api.send_voice(cid, dest)
+        except VoiceError as e:
+            log.warning("speak failed: %s", e)
+            try:
+                self.api.send_message(cid, TEXT[lang]["voice_say_fail"])
+            except TelegramError:
+                pass
+        except TelegramError as e:
+            log.warning("sendVoice failed: %s", type(e).__name__)
+            try:
+                self.api.send_message(cid, TEXT[lang]["voice_say_fail"])
+            except TelegramError:
+                pass
 
     def _ingest_document(self, cid: int, msg: dict, lang: str) -> None:
         t = TEXT[lang]
