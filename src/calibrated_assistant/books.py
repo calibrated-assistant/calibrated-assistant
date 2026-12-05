@@ -60,7 +60,8 @@ _TASHKEEL.update(dict.fromkeys((0x0670, 0x0640, 0x0610, 0x0611, 0x0612, 0x0613, 
                                 0x06E2, 0x06E3, 0x06E4, 0x06EA, 0x06EB, 0x06EC, 0x06ED), None))
 _ALEF = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ؤ": "و", "ئ": "ي", "ة": "ه",
                        "گ": "ك", "ک": "ك"})
-_TOKEN = re.compile(r"[0-9A-Za-z\u0600-\u06FF]+", re.U)
+# Letters and digits only: exclude Arabic punctuation (؟،؛) which sits in the Arabic block.
+_TOKEN = re.compile(r"[0-9A-Za-z\u0621-\u063A\u0641-\u064A\u0660-\u0669]+", re.U)
 _WS = re.compile(r"\s+")
 
 
@@ -112,6 +113,12 @@ def normalize_ar(text: str) -> str:
     s = unicodedata.normalize("NFKC", text or "")
     s = s.translate(_TASHKEEL).translate(_ALEF)
     return _WS.sub(" ", s).strip().casefold()
+
+
+def _mostly_arabic(text: str) -> bool:
+    ar = sum(1 for c in text or "" if "\u0600" <= c <= "\u06ff")
+    la = sum(1 for c in text or "" if c.isascii() and c.isalpha())
+    return ar > la
 
 
 def tokens(text: str) -> list[str]:
@@ -683,7 +690,11 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
         if sum(len(b) for b in blocks) + len(block) > budget:
             break
         blocks.append(block)
-    user = f"Question: {question}\n\nExcerpts:\n\n" + "\n\n".join(blocks)
+    lang_line = ("LANGUAGE: the question is in Arabic. Write the answer field in clear simple Arabic "
+                 "(Palestinian/Levantine if it fits). Do not answer in English."
+                 if lang == "ar" else
+                 "LANGUAGE: the question is in English. Write the answer field in English.")
+    user = f"{lang_line}\n\nQuestion: {question}\n\nExcerpts:\n\n" + "\n\n".join(blocks)
     fn = getattr(model, "complete_json", None)
     if fn is None:
         return BookAnswer(idk, 0.5, False, hits=hits, idk=True)
@@ -692,6 +703,19 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
         ans, conf, enough, cites = parse_book_answer(raw)
     except Exception:
         return BookAnswer(idk, 0.5, False, hits=hits, idk=True)
+    # if the model ignored the language, keep the numbers and ask it once to translate the answer
+    if lang == "ar" and ans and not _mostly_arabic(ans):
+        try:
+            fixed = fn("Translate the 'answer' field of this JSON into simple Arabic. Keep keys, numbers, "
+                       "ids and locators unchanged. Reply with ONLY the JSON object.",
+                       json.dumps({"answer": ans, "confidence": conf, "enough": enough, "citations": cites},
+                                  ensure_ascii=False),
+                       max_tokens=700)
+            a2, c2, e2, ci2 = parse_book_answer(fixed)
+            if a2 and _mostly_arabic(a2):
+                ans = a2
+        except Exception:
+            pass
     allowed = {(h.book_id, h.locator) for h in hits}
     cites = [c for c in cites if (c["book_id"], c["locator"]) in allowed] or [
         {"book_id": h.book_id, "locator": h.locator} for h in hits[:3]

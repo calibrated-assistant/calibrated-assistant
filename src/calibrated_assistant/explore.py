@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from .books import REAL_SOURCE_KINDS, Hit, Library
 from .notes import note_basis
+from .retrieve import search_knowledge
 from .webtool import FetchError, PublicFetcher, check_url
 
 THRESHOLD_DEFAULT, CAP_DEFAULT = 0.55, 0.95
@@ -150,22 +151,13 @@ def _clip(s: str, n: int) -> str:
 
 
 def gather_context(topic: str, *, library: Library | None = None, notes=None,
-                   fetcher_factory=None) -> tuple[list[Hit], list[dict], dict[str, str]]:
+                   fetcher_factory=None, model=None) -> tuple[list[Hit], list[dict], dict[str, str]]:
     """Hits (local + notes + public), fetch log, and a map of source_id -> display label."""
-    hits: list[Hit] = []
-    labels: dict[str, str] = {}
+    hits: list[Hit] = list(search_knowledge(topic, library=library, notes=notes, model=model, k=8))
+    labels: dict[str, str] = {h.book_id: h.title for h in hits}
     if library is not None and library.list():
-        for h in library.search(topic, k=8):
-            hits.append(h)
-            labels[h.book_id] = h.title
         for b in library.list():
             labels.setdefault(b.id, b.title)
-    if notes is not None and notes.count():
-        for i, n in enumerate(notes.search(topic)):
-            sid = f"note:{n.id}"
-            hits.append(Hit(book_id=sid, title=n.topic or "remembered fact", locator="note",
-                            text=n.fact, score=1.0, ordinal=i, basis=note_basis(n, library)))
-            labels[sid] = n.topic or "remembered fact"
     fetches: list[dict] = []
     urls = extract_urls(topic)
     factory = fetcher_factory if (fetcher_factory is not None or not urls) else PublicFetcher
@@ -391,7 +383,7 @@ def analyze(model, topic: str, *, library: Library | None = None, notes=None,
     lang = lang or detect_lang(topic)
     if len(topic) < 3:
         raise ValueError("topic too short")
-    hits, fetches, labels = gather_context(topic, library=library, notes=notes, fetcher_factory=fetcher_factory)
+    hits, fetches, labels = gather_context(topic, library=library, notes=notes, fetcher_factory=fetcher_factory, model=model)
     if getattr(model, "complete_json", None) is None and getattr(model, "is_stub", False):
         msg = "ما عندي نموذج لغوي شغّال، فما بقدر أحلّل هلأ." if lang == "ar" else "I have no language model, so I cannot analyse this right now."
         return Analysis(topic, lang, [], msg, 0.5, True, [], "", fetches=fetches, stub=True)
@@ -450,7 +442,7 @@ def inspire(model, topic: str, *, n: int = DEFAULT_IDEAS, library: Library | Non
         raise ValueError("topic too short")
     # Inspiration may draw on sources, but never writes to them. No public fetches by default
     # (ideas should not be dressed up as live-data claims).
-    hits, _, labels = gather_context(topic, library=library, notes=notes, fetcher_factory=None)
+    hits, _, labels = gather_context(topic, library=library, notes=notes, fetcher_factory=None, model=model)
     if getattr(model, "complete_json", None) is None and getattr(model, "is_stub", False):
         return Inspiration(topic, lang, [], stub=True)
     excerpts = _blocks(hits, labels)

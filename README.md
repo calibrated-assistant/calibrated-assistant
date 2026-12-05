@@ -116,6 +116,9 @@ Telegram for new messages and replies. No webhook, no hosting, no open port.
 - Books: the owner may send a PDF, TXT, MD or EPUB (Telegram bot limit 20 MB). Text is extracted, chunked with a page/section
   label, and stored only on this machine (`~/.local/share/calibrated-assistant/books/`). Questions are answered from the top retrieved
   chunks only, with a citation; if the book is not enough, the answer is IDK. Scanned PDFs with no text layer are refused.
+  Arabic questions are expanded to English keywords (proper nouns and arXiv ids kept as written) and searched across
+  both sources and remembered facts, so a question like «شو هو MemGPT؟» still finds the English paper. The reply text
+  and TTS voice follow the question's language (Whisper or the transcript), not the language of the sources.
 
 Safety, all enforced in code (`src/calibrated_assistant/telegram_bot.py`, tests in `tests/test_telegram.py`):
 

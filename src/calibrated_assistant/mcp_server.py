@@ -63,6 +63,7 @@ from .models import StubModel, build_model
 from .pool import answer_pool, redact as redact_mizan
 from .telegram_bot import PASSPORT_URL, ReadOnlyMcp, RedactingFilter, scrub
 from .books import REAL_SOURCE_KINDS, BookError, DuplicateText, Hit, Library, format_book_answer, grounded_answer
+from .retrieve import search_knowledge, reply_lang
 from .notes import AuditLog, NoteError, Notes, note_basis, refuse_secrets
 from .sync import build_sync, safe_call, safe_pull
 from .paths import PathError, app_data_dir, books_dir, ensure_dir, notes_path, resolve_under, sources_dir, audit_path
@@ -321,29 +322,19 @@ class OthmanService:
 
     def _from_sources(self, question: str) -> dict | None:
         """If local sources or notes clearly cover the question, answer only from them. Else None."""
-        hits, notes = [], []
-        if self.library is not None and self.library.list():
-            hits = self.library.search(question)
-        if self.notes is not None and self.notes.count():
-            notes = self.notes.search(question)
+        used = search_knowledge(question, library=self.library, notes=self.notes,
+                                model=self.model, k=8, min_note_overlap=2)
         # Short documents score lower on BM25 than long books (Telegram uses 2.0 on book-length text).
         # 1.0 still sits well above unrelated text (~0.4) and below a topical match (~1.7+).
-        strong = bool(hits and hits[0].score >= 1.0)
-        if not strong and not notes:
+        if not used or used[0].score < 1.0:
             return None
-        used = list(hits) if strong else []
-        if notes:
-            for i, n in enumerate(notes):
-                used.append(Hit(book_id=f"note:{n.id}", title=n.topic or "remembered fact",
-                                locator="note", text=n.fact, score=1.0, ordinal=i,
-                                basis=note_basis(n, self.library)))
-        if not used:
-            return None
+        lang = reply_lang(question)
         result = grounded_answer(self.model, question, used, threshold=self.cfg.idk_threshold,
-                                 cap=self.cfg.risky_cap, lang="en")
+                                 cap=self.cfg.risky_cap, lang=lang)
         titles = {b.id: b.title for b in (self.library.list() if self.library else [])}
-        for n in notes:
-            titles[f"note:{n.id}"] = n.topic or "remembered fact"
+        for h in used:
+            if str(h.book_id).startswith("note:"):
+                titles[h.book_id] = h.title
         return {
             "mode": "source",
             "question": question,
@@ -354,7 +345,7 @@ class OthmanService:
             "idk_threshold": self.cfg.idk_threshold,
             "citations": result.citations,
             "evidence": result.answer if not result.idk else "the local sources were not enough",
-            "formatted": format_book_answer("en", result, titles),
+            "formatted": format_book_answer(lang, result, titles),
             "agent_version": __version__,
             "model": getattr(self.model, "name", "?"),
         }

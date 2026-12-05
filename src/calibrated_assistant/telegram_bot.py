@@ -395,6 +395,21 @@ def detect_lang(text: str) -> str:
     return "ar" if ar > la else "en"
 
 
+def reply_lang(text: str, hint: str | None = None) -> str:
+    """Language of the reply: the question's language, never the sources'.
+
+    A current-turn hint (Whisper) is used when the text is ambiguous, but a clearly
+    Arabic transcript always wins over a wrong 'en' hint.
+    """
+    if detect_lang(text or "") == "ar":
+        return "ar"
+    if hint and str(hint).lower().startswith("ar"):
+        return "ar"
+    if hint and str(hint).lower().startswith("en"):
+        return "en"
+    return detect_lang(text or "")
+
+
 TEXT = {
     "ar": {
         "welcome": "أهلين، أنا عثمان. بجاوب على أي سؤال، ولما تسألني سؤال صح أو خطأ (أو توقّع) بعطيك الجواب مع نسبة ثقة ودليل قصير، وإذا ما بكون متأكد بقولك «ما بعرف».\n\nاكتب /help لتشوف الأوامر.",
@@ -811,7 +826,7 @@ class TelegramBot:
         log.info("refused a message from a non-owner")
         self.api.send_message(cid, TEXT["ar"]["refuse"])
 
-    def _owner_message(self, cid: int, text: str, cmd: str | None, msg: dict) -> None:
+    def _owner_message(self, cid: int, text: str, cmd: str | None, msg: dict, *, lang_hint: str | None = None) -> None:
         lang = self.lang_pref.get(cid, "ar")
         if msg.get("voice") or msg.get("audio"):
             self._handle_voice(cid, msg, lang)
@@ -829,7 +844,8 @@ class TelegramBot:
         text = text[:MAX_INPUT_CHARS]
         self.api.send_typing(cid)
         intent = self.assistant.classify(text)
-        lang = self.lang_pref[cid] = intent.lang
+        # reply language follows the question (or Whisper), not the router's guess and not the sources
+        lang = self.lang_pref[cid] = reply_lang(text, hint=lang_hint or intent.lang)
         prefix = TEXT[lang]["too_long"].format(n=MAX_INPUT_CHARS) if cut else ""
         hist = self.history.setdefault(cid, deque(maxlen=HISTORY_MESSAGES))
         hist.append({"role": "user", "content": text})
@@ -979,33 +995,35 @@ class TelegramBot:
             from .sync import safe_call
             safe_call(self.sync, method, *args)
 
+    def _knowledge_hits(self, question: str, *, min_note_overlap: int = 2) -> list:
+        from .retrieve import search_knowledge
+        return search_knowledge(question, library=self.library, notes=self.notes,
+                                model=getattr(self.assistant, "model", None),
+                                min_note_overlap=min_note_overlap)
+
     def _note_hits(self, question: str, *, min_overlap: int) -> list:
-        if self.notes is None or not self.notes.count():
-            return []
-        from .notes import note_basis
-        return [Hit(book_id=f"note:{n.id}", title=n.topic or ("معلومة محفوظة" if re.search(r"[\u0600-\u06ff]", n.fact) else "remembered fact"),
-                    locator="note", text=n.fact, score=1.0, ordinal=i, basis=note_basis(n, self.library))
-                for i, n in enumerate(self.notes.search(question, min_overlap=min_overlap))]
+        # kept for tests that call it directly; goes through the same cross-lingual search
+        return [h for h in self._knowledge_hits(question, min_note_overlap=min_overlap)
+                if str(h.book_id).startswith("note:")]
 
     def _try_book_answer(self, question: str, lang: str) -> str | None:
         self._sync_pull()
-        hits = []
-        if self.library is not None and self.library.list():
-            hits = self.library.search(question)
-        strong = bool(hits and hits[0].score >= 2.0)
-        facts = self._note_hits(question, min_overlap=2)   # stricter than /book: normal chat must not be hijacked
-        if not strong and not facts:
+        hits = self._knowledge_hits(question, min_note_overlap=2)
+        if not hits:
             return None
-        return self._answer_from_hits(question, (list(hits) if strong else []) + facts, lang)
+        # a named paper or a linked fact is enough; a weak lexical match on unrelated text is not
+        strong = bool(hits and hits[0].score >= 2.0)
+        if not strong:
+            return None
+        return self._answer_from_hits(question, hits, lang)
 
     def _ask_book(self, question: str, lang: str) -> str:
         t = TEXT[lang]
         self._sync_pull()
-        facts = self._note_hits(question, min_overlap=1)
-        if (self.library is None or not self.library.list()) and not facts:
+        hits = self._knowledge_hits(question, min_note_overlap=1)
+        if not hits:
             return t["book_none"]
-        hits = self.library.search(question) if self.library is not None else []
-        return self._answer_from_hits(question, list(hits) + facts, lang)
+        return self._answer_from_hits(question, hits, lang)
 
     def _analyze(self, topic: str, lang: str) -> str:
         self._sync_pull()
@@ -1025,6 +1043,7 @@ class TelegramBot:
         for h in hits:
             if str(h.book_id).startswith("note:"):
                 titles[h.book_id] = h.title
+        lang = reply_lang(question, hint=lang)
         result = grounded_answer(self.assistant.model, question, hits,
                                  threshold=self.assistant.threshold, cap=self.assistant.cfg.risky_cap, lang=lang)
         return format_book_answer(lang, result, titles)
@@ -1073,14 +1092,12 @@ class TelegramBot:
         cmd = spoken.split()[0].split("@")[0].lower() if spoken.startswith("/") else None
         # echo what we heard, briefly, so the owner can correct it
         heard = TEXT[lang]["voice_listen"]
-        # prefer the detected language when Whisper is sure
-        if heard_lang.startswith("ar"):
-            lang = self.lang_pref[cid] = "ar"
-        elif heard_lang.startswith("en"):
-            lang = self.lang_pref[cid] = "en"
-        self._reply_and_speak(cid, spoken, cmd, lang, heard_prefix=f"«{text}»\n\n")
+        lang = reply_lang(text, hint=heard_lang)
+        self.lang_pref[cid] = lang
+        self._reply_and_speak(cid, spoken, cmd, lang, heard_prefix=f"«{text}»\n\n", lang_hint=heard_lang)
 
-    def _reply_and_speak(self, cid: int, text: str, cmd: str | None, lang: str, *, heard_prefix: str = "") -> None:
+    def _reply_and_speak(self, cid: int, text: str, cmd: str | None, lang: str, *, heard_prefix: str = "",
+                          lang_hint: str | None = None) -> None:
         """Handle a transcript like a typed message, always send the text, and always attach a voice note."""
         sent: list[str] = []
         orig = self.api.send_message
@@ -1096,12 +1113,12 @@ class TelegramBot:
             if cmd:
                 self._command(cid, cmd, text.split()[1:], lang)
             else:
-                self._owner_message(cid, text, None, {"text": text})
+                self._owner_message(cid, text, None, {"text": text}, lang_hint=lang_hint or lang)
         finally:
             self.api.send_message = orig  # type: ignore[method-assign]
             self.voice_on[cid] = was
         if sent:
-            self._speak_reply(cid, sent[-1], lang)
+            self._speak_reply(cid, sent[-1], self.lang_pref.get(cid, lang))
 
     def _speak_reply(self, cid: int, reply: str, lang: str) -> None:
         spoken = speakable(reply, lang=lang)
