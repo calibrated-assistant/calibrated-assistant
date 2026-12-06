@@ -89,20 +89,30 @@ def question_text(q: dict) -> str:
 
 
 def answer_one(brain, q: dict) -> dict:
+    """Answer one Express question. status is answered | honest_idk | error_after_retries.
+
+    error_after_retries means the model failed after every retry; it is NOT an IDK and must not be submitted.
+    """
     text = question_text(q)
     t0 = time.time()
     try:
         out = brain.invoke({"statement": text})
         fin = out.get("final") or {}
+        status = fin.get("status") or ("honest_idk" if (fin.get("answer") or "").lower() in ("idk", "IDK", "") else "answered")
+        if status == "error_after_retries":
+            return {"post": None, "text": text, "source": out.get("first_source"), "seconds": round(time.time() - t0, 1),
+                    "status": "error_after_retries", "failures": out.get("failures") or []}
         ans = (fin.get("answer") or "idk").lower()
         conf = fin.get("confidence")
         src = out.get("first_source")
-    except Exception as e:  # noqa: BLE001 - an engine failure is an honest IDK, never a guess
-        ans, conf, src = "idk", None, f"error:{type(e).__name__}"
-    row = {"position": q.get("position"), "answer": "IDK" if ans not in ("yes", "no") else ans}
+        status = "honest_idk" if ans not in ("yes", "no") else "answered"
+    except Exception as e:  # noqa: BLE001 - a crash is an error, never silently turned into IDK
+        return {"post": None, "text": text, "source": f"error:{type(e).__name__}", "seconds": round(time.time() - t0, 1),
+                "status": "error_after_retries", "failures": [f"{type(e).__name__}: {e}"]}
+    row = {"position": q.get("position"), "answer": "IDK" if status == "honest_idk" else ans}
     if row["answer"] != "IDK":
         row["confidence"] = round(min(1.0, max(0.0, float(conf))), 3)
-    return {"post": row, "text": text, "source": src, "seconds": round(time.time() - t0, 1)}
+    return {"post": row, "text": text, "source": src, "seconds": round(time.time() - t0, 1), "status": status}
 
 
 def run(args) -> int:
@@ -111,7 +121,8 @@ def run(args) -> int:
     model = build_model(cfg.model, max_tokens=cfg.model_max_tokens, retries=cfg.model_retries, backoff=cfg.backoff)
     memory = Memory(cfg.memory_path) if cfg.use_memory else None
     brain = build_cognition(model, memory, critique=cfg.critique, risky_cap=cfg.risky_cap,
-                            idk_threshold=cfg.idk_threshold, min_n=cfg.min_n)
+                            idk_threshold=cfg.idk_threshold, min_n=cfg.min_n,
+                            cited_cap=cfg.cited_cap, memory_cap=cfg.memory_cap)
     out = Path(cfg.out_dir) / f"{time.strftime('%Y%m%d-%H%M%S')}-express"
     out.mkdir(parents=True, exist_ok=True)
     log = {"approval_ref": args.approval_ref, "agent_id": AGENT_NAME, "agent_version": __version__, "model": model.name,
@@ -147,7 +158,16 @@ def run(args) -> int:
         for q in qs:
             a = answer_one(brain, q)
             rows.append(a)
-            print(f"  q{q.get('position')}: {a['post']['answer']} {a['post'].get('confidence', '')} [{a['source']}] {a['seconds']}s", flush=True)
+            print(f"  q{q.get('position')}: {a.get('status')} {((a.get('post') or {}).get('answer') or '')} "
+                  f"{(a.get('post') or {}).get('confidence', '')} [{a['source']}] {a['seconds']}s", flush=True)
+            if a.get("status") == "error_after_retries":
+                log["events"].append({"answered": rows, "stopped": "error_after_retries", "position": q.get("position")})
+                log["stopped"] = {"reason": "error_after_retries", "position": q.get("position"),
+                                  "session_id": sid, "failures": a.get("failures")}
+                save()
+                print(f"STOPPED before submitting this batch: error_after_retries at q{q.get('position')}. "
+                      f"Nothing from this batch was sent. Tell Allan; do not retry the exam until he says so.")
+                return 4
         log["events"].append({"answered": rows})
         save()
         st, data = ex.call("POST", f"/v1/express/sessions/{sid}/answers", {"answers": [a["post"] for a in rows]})

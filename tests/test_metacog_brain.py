@@ -16,7 +16,7 @@ def test_critique_agreement_keeps_lower_confidence(scripted):
     m = scripted(critic=("yes", 0.8))
     d = meta("Canberra is the capital.", Answer("yes", 0.99), m, soft_cap=1.0)
     assert (d.answer, d.confidence) == ("yes", 0.8)
-    assert meta("Canberra is the capital.", Answer("yes", 0.99), scripted(critic=("yes", 0.8))).confidence == 0.75   # model memory: 0.75 cap
+    assert meta("Canberra is the capital.", Answer("yes", 0.99), scripted(critic=("yes", 0.8))).confidence == 0.80   # model memory: 0.80 cap
 
 
 def test_critique_disagreement_means_idk(scripted):
@@ -64,7 +64,7 @@ def test_cognition_routes_reason_and_passes_context(scripted):
     out = build_cognition(m, None).invoke({"statement": "Humans use only about 10% of their brains."})
     assert out["first_source"] == "model" and out["final"]["answer"] == "no"
     assert "absolute_wording" in m.asked[0][1]
-    assert out["final"]["confidence"] == 0.75          # model memory with no source: capped at 0.75
+    assert out["final"]["confidence"] == 0.80          # model memory with no source: capped at 0.80
 
 
 def test_cognition_abstains_with_stub():
@@ -73,16 +73,24 @@ def test_cognition_abstains_with_stub():
     assert out["plan"]["action"] == "abstain" and out["final"]["answer"] == "idk"
 
 
-def test_weak_source_cap_wikipedia_and_model_memory(scripted):
-    from calibrated_assistant.metacog import weak_source
-    assert weak_source("model") and weak_source("data", "https://wikimedia.org/api/rest_v1/metrics/pageviews/x")
-    assert weak_source("data", "https://en.wikipedia.org/wiki/X") and not weak_source("data", "https://api.coingecko.com/x")
-    assert not weak_source("tool")
+def test_evidence_caps_by_source(scripted):
+    from calibrated_assistant.metacog import evidence_cap
+    assert evidence_cap("model") == (0.80, "model memory, no source")
+    assert evidence_cap("data", "https://wikimedia.org/api/rest_v1/metrics/pageviews/x")[0] == 0.90
+    assert evidence_cap("data", "https://en.wikipedia.org/wiki/X")[0] == 0.90   # Wikipedia is a cited source
+    assert evidence_cap("data", "https://api.coingecko.com/x") == (0.90, "cited source")
+    assert evidence_cap("tool")[0] is None
     d = meta("Will views be at least 10?", Answer("yes", 0.99), scripted(), critique=False, source="data",
              source_url="https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/en.wikipedia/a/b/C/daily/20261201/20261201")
-    assert d.confidence == 0.75 and any("weak-source" in t for t in d.trace)
+    assert d.confidence == 0.90 and d.status == "answered" and any("cited source" in t for t in d.trace)
     d = meta("Will BTC be at least 10?", Answer("yes", 0.99), scripted(), critique=False, source="data",
              source_url="https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd")
-    assert d.confidence == 0.95
+    assert d.confidence == 0.90          # cited-source cap 0.90, tighter than the 0.95 forecast ceiling
+    d = meta("Canberra is the capital.", Answer("yes", 0.99), scripted(), critique=False, source="model")
+    assert d.confidence == 0.80 and d.status == "answered"
     d = meta("Will views be at least 10?", Answer("yes", 0.56), scripted(), critique=False, source="model")
-    assert d.answer == "yes" and d.confidence == 0.56          # IDK threshold stays 0.55
+    assert d.answer == "yes" and d.confidence == 0.56 and d.status == "answered"   # IDK threshold stays 0.55
+    d = meta("x", Answer("yes", 1.0), scripted(), critique=False, source="tool")
+    assert d.confidence == 1.0 and d.status == "answered"      # tool-verified: no cap
+    d = meta("x", Answer("idk", 0.5), scripted(), critique=False, source="model")
+    assert d.status == "honest_idk"

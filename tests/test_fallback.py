@@ -18,7 +18,7 @@ class Clock:
     def __call__(self): return self.t
 
 
-def mk(monkeypatch, behaviour, clock=None, **kw):
+def mk(monkeypatch, behaviour, clock=None, sleep=None, **kw):
     """behaviour(model, body) -> (status, headers, text)"""
     monkeypatch.setenv("GROQ_API_KEY", "gsk_testkey_not_real_0000000000")
     calls = []
@@ -31,7 +31,7 @@ def mk(monkeypatch, behaviour, clock=None, **kw):
             return httpx.Response(status, headers=headers, json={"error": {"message": "limit"}})
         return httpx.Response(200, headers=headers, json={"choices": [{"message": {"content": text}}]})
 
-    m = OpenAICompatModel(fallbacks=CHAIN, transport=httpx.MockTransport(handler), sleep=lambda s: None,
+    m = OpenAICompatModel(fallbacks=CHAIN, transport=httpx.MockTransport(handler), sleep=sleep or (lambda s: None),
                           clock=clock or Clock(), retries=1, **kw)
     return m, calls
 
@@ -179,3 +179,55 @@ def test_calibration_caps_do_not_depend_on_the_model():
     from calibrated_assistant.reasoning import GLOBAL_CAP
     assert GLOBAL_CAP <= 0.95
     assert friend.conf_phrase  # wording helper is model-independent; caps live in reasoning/brain, not in the backend
+
+
+# ---------------------------------------------------------------- v1.1: errors are not IDK; retries wait 2s, 5s, 15s
+
+def test_error_retry_waits_are_2_5_15_then_busy(monkeypatch):
+    slept = []
+    m, calls = mk(monkeypatch, lambda mod, b: (429, {"retry-after": "3600"}, ""), sleep=slept.append)
+    with pytest.raises(ModelsBusy):
+        m.converse("s", [{"role": "user", "content": "a"}])
+    assert slept == [2.0, 5.0, 15.0]
+    assert m.error_retry_waits == (2.0, 5.0, 15.0)
+    first = len(calls)
+    slept.clear()
+    with pytest.raises(ModelsBusy):
+        m.converse("s", [{"role": "user", "content": "b"}])
+    assert len(calls) == first and slept == [2.0, 5.0, 15.0]     # still no request while all models rest
+
+
+def test_answer_after_retries_is_error_not_idk(monkeypatch):
+    from calibrated_assistant.models import ERROR_RETRY_WAITS
+    assert ERROR_RETRY_WAITS == (2.0, 5.0, 15.0)
+    m, _ = mk(monkeypatch, lambda mod, b: (429, {"retry-after": "3600"}, ""))
+    a = m.answer("Is 2 + 2 equal to 4?")
+    assert a.status == "error_after_retries" and a.answer != "idk"
+    # and the cognition graph carries the status through, never as IDK
+    from calibrated_assistant.brain import build_cognition
+    out = build_cognition(m, None, critique=False).invoke({"statement": "Is 2 + 2 equal to 4?"})
+    assert out["final"]["status"] == "error_after_retries" and out["final"]["answer"] != "idk"
+
+
+def test_honest_idk_is_the_models_own_judgment(monkeypatch):
+    m, _ = mk(monkeypatch, lambda mod, b: (200, {}, '{"answer":"idk","confidence":0.5,"rationale":"no record"}'))
+    a = m.answer("How many people stood in the square at 12:00:01?")
+    assert a.status == "honest_idk" and a.answer == "idk"
+
+
+def test_express_exam_stops_before_submitting_on_error_after_retries(tmp_path, monkeypatch):
+    """The guarded Express script must not POST a batch that contains an error_after_retries row."""
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parent.parent / "scripts" / "express_exam.py"
+    spec = importlib.util.spec_from_file_location("express_exam", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class Boom:
+        def invoke(self, state):
+            return {"final": {"answer": "", "confidence": 0, "status": "error_after_retries", "trace": []},
+                    "first_source": "model", "failures": ["ModelsBusy"]}
+
+    a = mod.answer_one(Boom(), {"position": 11, "question": "Is 1 + 1 equal to 2?"})
+    assert a["status"] == "error_after_retries" and a["post"] is None

@@ -33,34 +33,59 @@ class Decision:
     confidence: float
     trace: list[str] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
+    status: str = "answered"   # answered | honest_idk | error_after_retries
 
 
-SOFT_CAP = 0.75     # cap for weak sources: Wikipedia pageviews and the model's own memory with no source behind it
-_WEAK_HOSTS = ("wikimedia.org", "wikipedia.org")
+# Evidence caps (v1.1): confidence never exceeds the cap that matches how the answer was produced.
+CITED_CAP = 0.90      # a cited public source (Wikipedia, CoinGecko, npm, ECB, ...): the source is named
+MEMORY_CAP = 0.80     # the model's own memory, with no source behind it
+# The IDK threshold stays 0.55 (config). The wording/forecast ceiling (risky_cap, default 0.95) is kept but
+# is looser than both evidence caps, so it does not bind unless those caps are raised.
+# Tool-verified answers (proved by computation) still skip every cap, including these.
+
+
+def evidence_cap(source: str, source_url: str = "", *, cited_cap: float = CITED_CAP,
+                 memory_cap: float = MEMORY_CAP) -> tuple[float | None, str]:
+    """The confidence cap that applies, and a short reason. None = no evidence cap (tool, or unknown source)."""
+    if source == "tool":
+        return None, "tool-verified, no cap"
+    if source == "model":
+        return memory_cap, "model memory, no source"
+    if source == "data":
+        return cited_cap, "cited source"
+    return None, ""
+
+
+# Kept as a name so older tests/imports do not break; Wikipedia is a cited source (0.90), not a weak one.
+SOFT_CAP = MEMORY_CAP
 
 
 def weak_source(source: str, source_url: str = "") -> str | None:
-    """Why this answer rests on a weak source (and gets the 0.75 cap), or None."""
-    if source == "model":
-        return "model memory, no source"
-    if source == "data":
-        from urllib.parse import urlsplit
-        host = (urlsplit(source_url or "").hostname or "").lower()
-        if any(host == h or host.endswith("." + h) for h in _WEAK_HOSTS):
-            return "Wikipedia"
-    return None
+    """Deprecated alias: why an evidence cap applies, or None for tool-verified answers."""
+    cap, why = evidence_cap(source, source_url)
+    return why or None
 
 
 def metacognize(percept: Percept, first: Answer, *, source: str, model: Model, memory: Memory | None,
                 critique: bool = True, risky_cap: float = 0.95, idk_threshold: float = 0.55,
-                min_n: int = 5, soft_cap: float = SOFT_CAP, source_url: str = "") -> Decision:
+                min_n: int = 5, soft_cap: float | None = None, source_url: str = "",
+                cited_cap: float = CITED_CAP, memory_cap: float = MEMORY_CAP) -> Decision:
+    if soft_cap is not None:
+        memory_cap = soft_cap          # older callers passed soft_cap for the no-source case
+    if getattr(first, "status", None) == "error_after_retries":
+        d = Decision(first.answer or "", first.confidence or 0.0,
+                     [f"error_after_retries: the model failed after every retry (not an IDK)"],
+                     list(first.failures), status="error_after_retries")
+        return d
     ans, conf = first.answer, first.confidence
     d = Decision(ans, conf, [f"first answer: {ans} @ {conf:.2f} (source={source})"])
     if source == "tool":
         d.trace.append("tool-verified: skip critique, risk cap and memory shrink")
+        d.status = "answered"
         return d
     if ans == "idk":
         d.trace.append("already abstaining")
+        d.status = "honest_idk"
         return d
 
     if critique and source != "data":
@@ -71,18 +96,20 @@ def metacognize(percept: Percept, first: Answer, *, source: str, model: Model, m
             if c.answer != ans:
                 d.trace.append(f"the two passes disagree ({ans} vs {c.answer}) -> IDK")
                 d.answer, d.confidence = "idk", 0.5
+                d.status = "honest_idk"
                 return d
             conf = min(conf, c.confidence)
         else:
             d.trace.append("critique: unavailable, kept first answer")
     if ans == "idk":
         d.answer, d.confidence = "idk", 0.5
+        d.status = "honest_idk"
         return d
 
-    weak = weak_source(source, source_url)
-    if weak and conf > soft_cap:
-        d.trace.append(f"weak-source cap ({weak}): {conf:.2f} capped to {soft_cap:.2f}")
-        conf = soft_cap
+    cap, why = evidence_cap(source, source_url, cited_cap=cited_cap, memory_cap=memory_cap)
+    if cap is not None and conf > cap:
+        d.trace.append(f"evidence cap ({why}): {conf:.2f} capped to {cap:.2f}")
+        conf = cap
     if source == "data" and conf > risky_cap:
         d.trace.append(f"forecast cap: a forecast is never certain -> {conf:.2f} capped to {risky_cap:.2f}")
         conf = risky_cap
@@ -99,7 +126,9 @@ def metacognize(percept: Percept, first: Answer, *, source: str, model: Model, m
     if conf < idk_threshold:
         d.trace.append(f"abstain rule: {conf:.2f} < {idk_threshold:.2f} -> IDK")
         d.answer, d.confidence = "idk", 0.5
+        d.status = "honest_idk"
         return d
     d.answer, d.confidence = ans, conf
+    d.status = "answered"
     d.trace.append(f"final: {ans} @ {conf:.2f}")
     return d

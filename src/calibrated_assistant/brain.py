@@ -56,6 +56,7 @@ class Thought(TypedDict, total=False):
 
 def build_cognition(model: Model, memory: Memory | None, *, critique: bool = True, risky_cap: float = 0.95,
                     idk_threshold: float = 0.55, min_n: int = 5, recall_exact: bool = False,
+                    cited_cap: float = 0.90, memory_cap: float = 0.80,
                     fetcher_factory=PublicFetcher, now=None):
     # keep rich objects out of the (JSON-saved) state: closures hold them
     objs: dict = {}
@@ -118,17 +119,23 @@ def build_cognition(model: Model, memory: Memory | None, *, critique: bool = Tru
         p = objs["percept"]
         ctx = f"category={p.category}; warning signs={', '.join(p.risk_flags) or 'none'}"
         a = model.answer(s["statement"], ctx)
-        return {"first": {"answer": a.answer, "confidence": a.confidence, "rationale": a.rationale, "raw": a.raw},
-                "first_source": "model", "failures": list(s.get("failures", [])) + a.failures}
+        first = {"answer": a.answer, "confidence": a.confidence, "rationale": a.rationale, "raw": a.raw,
+                 "status": getattr(a, "status", "answered")}
+        out = {"first": first, "first_source": "model", "failures": list(s.get("failures", [])) + a.failures}
+        if first["status"] == "error_after_retries":
+            out["answer_status"] = "error_after_retries"
+        return out
 
     def metacog_node(s: Thought) -> Thought:
         src = s.get("first_source") or "abstain"
         f = s.get("first") or {"answer": "idk", "confidence": 0.5, "rationale": s["plan"]["why"]}
-        first = Answer(f["answer"], f["confidence"], rationale=f.get("rationale", ""))
+        first = Answer(f.get("answer") or "", f.get("confidence") or 0.0, rationale=f.get("rationale", ""),
+                       status=f.get("status") or s.get("answer_status") or "answered")
         d = metacognize(objs["percept"], first, source=src, model=model, memory=memory, critique=critique,
                         risky_cap=risky_cap, idk_threshold=idk_threshold, min_n=min_n,
+                        cited_cap=cited_cap, memory_cap=memory_cap,
                         source_url=(s.get("source") or {}).get("resolution_url", ""))
-        return {"final": {"answer": d.answer, "confidence": d.confidence, "trace": d.trace},
+        return {"final": {"answer": d.answer, "confidence": d.confidence, "trace": d.trace, "status": d.status},
                 "first_source": src, "failures": list(s.get("failures", [])) + d.failures}
 
     g = StateGraph(Thought)

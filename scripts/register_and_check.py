@@ -64,7 +64,8 @@ def run_pool_with(mcp, cfg, *, submit: bool, key: str | None = None) -> list[str
     model = build_model(cfg.model, max_tokens=cfg.model_max_tokens, retries=cfg.model_retries, backoff=cfg.backoff)
     memory = Memory(cfg.memory_path) if cfg.use_memory else None
     brain = build_cognition(model, memory, critique=cfg.critique, risky_cap=cfg.risky_cap,
-                            idk_threshold=cfg.idk_threshold, min_n=cfg.min_n)
+                            idk_threshold=cfg.idk_threshold, min_n=cfg.min_n,
+                            cited_cap=cfg.cited_cap, memory_cap=cfg.memory_cap)
     try:
         rec = answer_pool(mcp, brain, submit=submit, key=key)
     finally:

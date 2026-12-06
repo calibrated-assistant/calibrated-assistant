@@ -1,6 +1,6 @@
 [project]
 name = "calibrated-assistant"
-version = "0.2.0"
+version = "1.1"
 description = "A small LangGraph teaching project: an assistant that answers true/false questions with a confidence and gets scored for calibration over a public MCP server."
 readme = "README.md"
 requires-python = ">=3.10"

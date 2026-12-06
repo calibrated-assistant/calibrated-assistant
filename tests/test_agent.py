@@ -74,12 +74,12 @@ def test_graph_submits_once_and_never_calls_ledger():
     assert out["result"]["score"]["brier"] == 0.25
 
 
-def test_model_failure_falls_back_to_idk_and_is_recorded(monkeypatch):
+def test_model_failure_is_error_after_retries_not_idk(monkeypatch):
     monkeypatch.setenv("TEST_KEY", "x")
     t = httpx.MockTransport(lambda r: httpx.Response(200, json={"choices": [{"message": {"content": "garbage"}}]}))
     m = OpenAICompatModel(api_key_env="TEST_KEY", transport=t)
     a = m.answer("s")
-    assert a.answer == "idk" and a.confidence == 0.5 and len(a.failures) == 3
+    assert a.status == "error_after_retries" and a.answer != "idk" and a.failures
 
 
 def test_full_session_with_reflection_writes_memory(scripted):

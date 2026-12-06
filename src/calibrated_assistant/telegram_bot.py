@@ -753,6 +753,7 @@ class Assistant:
         c = self.cfg
         return build_cognition(self.model, self.memory, critique=c.critique, risky_cap=c.risky_cap,
                                idk_threshold=c.idk_threshold, min_n=c.min_n, recall_exact=False,
+                               cited_cap=c.cited_cap, memory_cap=c.memory_cap,
                                fetcher_factory=self.fetcher_factory, now=self.now)
 
     def classify(self, text: str) -> Intent:

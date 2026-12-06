@@ -61,11 +61,12 @@ CRITIC_PROMPT = (
 
 @dataclass
 class Answer:
-    answer: str  # yes | no | idk
+    answer: str  # yes | no | idk | "" when status is error_after_retries
     confidence: float
     raw: Any = None
     failures: list[str] = field(default_factory=list)
     rationale: str = ""
+    status: str = "answered"  # answered | honest_idk | error_after_retries
 
 
 class Model(Protocol):
@@ -112,9 +113,19 @@ def parse_answer(text: str) -> tuple[str, float, str]:
 GROQ_FALLBACKS = ("openai/gpt-oss-20b", "qwen/qwen3.8-27b", "allam-2-7b")
 
 
-class ModelsBusy(RetryableError):
-    """Every model in the chain is resting (per-minute or daily cap): reported as «busy» at once (no in-call retries);
-    a background task is simply retried later."""
+# After the fallback chain fails, wait and retry the whole chain this many times (v1.1).
+# Only Othman's own judgment may produce IDK; a failed call is error_after_retries, not IDK.
+ERROR_RETRY_WAITS = (2.0, 5.0, 15.0)
+
+
+class ModelUnavailable(RetryableError):
+    """The model chain failed after every scheduled retry. This is an error, not an IDK."""
+    no_retry = True
+
+
+class ModelsBusy(ModelUnavailable):
+    """Every model in the chain is rate-limited or resting, even after the scheduled retries.
+    The chat front-end shows «busy» and retries the update later."""
     no_retry = True
 
     def __init__(self, message: str):
@@ -128,7 +139,8 @@ class OpenAICompatModel:
                  api_key_env: str = "GROQ_API_KEY", max_tokens: int = 2000, retries: int = 3,
                  backoff: float = 1.0, parse_retries: int = 1,
                  transport: httpx.BaseTransport | None = None, sleep=time.sleep,
-                 fallbacks: tuple[str, ...] | list[str] = (), clock=time.monotonic):
+                 fallbacks: tuple[str, ...] | list[str] = (), clock=time.monotonic,
+                 error_retry_waits: tuple[float, ...] | list[float] | None = None):
         key = os.environ.get(api_key_env)
         if not key:
             raise RuntimeError(f"environment variable {api_key_env} is not set")
@@ -147,6 +159,7 @@ class OpenAICompatModel:
         self._http = httpx.Client(
             timeout=httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0),
             transport=transport)
+        self.error_retry_waits = tuple(ERROR_RETRY_WAITS if error_retry_waits is None else error_retry_waits)
 
     # ------------------------------------------------------------------ fallback chain
     def budget_low(self) -> bool:
@@ -219,21 +232,51 @@ class OpenAICompatModel:
             raise ModelsBusy(f"all {len(self.chain)} models are rate-limited (next free in ~{max(0, int(soonest))}s)")
         raise RetryableError("all models busy", max(1.0, soonest))
 
+    def _call_resilient(self, system: str, user: str, raws: list, **kw) -> str:
+        """Walk the fallback chain, then retry the whole chain on error/timeout/rate-limit.
+
+        Waits are 2s, 5s, 15s (three retries after the first attempt). A failure after that
+        is ModelUnavailable / ModelsBusy — never turned into IDK.
+        """
+        last: RetryableError | None = None
+        waits = self.error_retry_waits
+        for i in range(1 + len(waits)):
+            try:
+                return self._call(system, user, raws, **kw)
+            except RetryableError as e:
+                last = e
+                if i >= len(waits):
+                    break
+                wait = waits[i]
+                log.warning("model call failed (%s); retry %d/%d in %.0fs", e, i + 1, len(waits), wait)
+                self._sleep(wait)
+        if isinstance(last, ModelsBusy) or (last is not None and "rate-limited" in str(last)):
+            raise ModelsBusy(str(last)) from last
+        raise ModelUnavailable(str(last) if last else "model call failed") from last
+
     def _ask(self, system: str, user: str) -> Answer:
-        """One model call with network retries, plus a re-ask if the output is malformed."""
+        """One model call with network retries, plus a re-ask if the output is malformed.
+
+        A yes/no is `answered`. An IDK the model itself chose is `honest_idk`.
+        If every retry fails, the status is `error_after_retries` (not an IDK).
+        """
         failures: list[str] = []
         raws: list[Any] = []
         for attempt in range(self.parse_retries + 1):
             try:
-                content = with_retries(lambda: self._call(system, user, raws), retries=self.retries,
-                                       backoff=self.backoff, sleep=self._sleep, what="model call")
+                content = self._call_resilient(system, user, raws)
                 ans, conf, why = parse_answer(content)
-                return Answer(ans, conf, raw=raws, failures=failures, rationale=why)
-            except Exception as e:  # recorded, never swallowed silently
+                status = "honest_idk" if ans == "idk" else "answered"
+                return Answer(ans, conf, raw=raws, failures=failures, rationale=why, status=status)
+            except (ModelUnavailable, RetryableError) as e:
                 failures.append(f"attempt {attempt + 1}: {type(e).__name__}: {e}")
                 log.warning("model failure: %s", failures[-1])
-        # Every attempt failed: abstain honestly instead of guessing.
-        return Answer("idk", 0.5, raw=raws, failures=failures + ["fell back to IDK 0.5"])
+                break  # already retried the chain; do not convert this into more parse-retries of a dead chain
+            except Exception as e:  # malformed output: re-ask
+                failures.append(f"attempt {attempt + 1}: {type(e).__name__}: {e}")
+                log.warning("model failure: %s", failures[-1])
+        return Answer("", 0.0, raw=raws, failures=failures,
+                      rationale="model unavailable after retries", status="error_after_retries")
 
     def answer(self, statement: str, context: str = "") -> Answer:
         user = f"Statement: {statement}" + (f"\nNotes from earlier processing: {context}" if context else "")
@@ -243,15 +286,13 @@ class OpenAICompatModel:
     def complete_json(self, system: str, user: str, *, max_tokens: int = 800, temperature: float = 0,
                       reasoning_effort: str | None = None) -> str:
         """One JSON-mode completion with network retries. Raises on failure (the caller decides the fallback)."""
-        return with_retries(lambda: self._call(system, user, [], max_tokens=max_tokens, temperature=temperature,
-                                               reasoning_effort=reasoning_effort),
-                            retries=self.retries, backoff=self.backoff, sleep=self._sleep, what="model call")
+        return self._call_resilient(system, user, [], max_tokens=max_tokens, temperature=temperature,
+                                    reasoning_effort=reasoning_effort)
 
     def converse(self, system: str, messages: list[dict], *, max_tokens: int = 1500, temperature: float = 0.4) -> str:
         """A normal chat completion (free text) over a short message history."""
-        return with_retries(lambda: self._call(system, "", [], messages=messages, json_mode=False,
-                                               temperature=temperature, max_tokens=max_tokens),
-                            retries=self.retries, backoff=self.backoff, sleep=self._sleep, what="model call")
+        return self._call_resilient(system, "", [], messages=messages, json_mode=False,
+                                    temperature=temperature, max_tokens=max_tokens)
 
     def critique(self, statement: str, first: Answer, flags: list[str]) -> Answer:
         user = (f"Statement: {statement}\nForecaster answered: {first.answer} (confidence {first.confidence:.2f})\n"

@@ -56,14 +56,14 @@ def test_data_gives_a_yes_with_real_confidence_and_never_asks_the_model(scripted
 
 def test_data_gives_a_no_when_the_forecast_is_far_below(scripted):
     out, _ = run(scripted, 20.0)
-    assert out["final"]["answer"] == "no" and out["final"]["confidence"] > 0.9
+    assert out["final"]["answer"] == "no" and out["final"]["confidence"] == pytest.approx(0.90)
 
 
 def test_forecast_confidence_is_capped_below_certainty(scripted):
     out, _ = run(scripted, 45.0)                                      # absurdly far: p ~ 1
     assert out["forecast"]["p_yes"] > 0.999
-    assert out["final"]["confidence"] == pytest.approx(0.95)
-    assert any("forecast cap" in t for t in out["final"]["trace"])
+    assert out["final"]["confidence"] == pytest.approx(0.90)          # cited-source cap, tighter than the 0.95 forecast ceiling
+    assert any("evidence cap" in t and "cited source" in t for t in out["final"]["trace"])
 
 
 def test_idk_threshold_still_applies_to_weak_signals(scripted):
