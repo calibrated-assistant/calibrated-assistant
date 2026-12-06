@@ -126,7 +126,8 @@ def build_cognition(model: Model, memory: Memory | None, *, critique: bool = Tru
         f = s.get("first") or {"answer": "idk", "confidence": 0.5, "rationale": s["plan"]["why"]}
         first = Answer(f["answer"], f["confidence"], rationale=f.get("rationale", ""))
         d = metacognize(objs["percept"], first, source=src, model=model, memory=memory, critique=critique,
-                        risky_cap=risky_cap, idk_threshold=idk_threshold, min_n=min_n)
+                        risky_cap=risky_cap, idk_threshold=idk_threshold, min_n=min_n,
+                        source_url=(s.get("source") or {}).get("resolution_url", ""))
         return {"final": {"answer": d.answer, "confidence": d.confidence, "trace": d.trace},
                 "first_source": src, "failures": list(s.get("failures", [])) + d.failures}
 

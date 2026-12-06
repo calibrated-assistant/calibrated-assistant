@@ -355,3 +355,44 @@ def test_unexpected_data_shape_is_unsupported_not_a_crash():
         estimate(OM_Q.format(k="27.0"), OM_URL, fx(lambda u: (200, {"daily": "oops"})), now=NOW)
     with pytest.raises(Unsupported):
         estimate(MEMPOOL_Q.format(k=72), MEMPOOL_URL, fx(lambda u: (200, {"nope": 1})), now=NOW)
+
+
+# ------------------------------------------------------------------ compound questions: A and B, A or B
+
+def test_split_compound_shapes():
+    from calibrated_assistant.forecast import Unsupported, split_compound
+    k, parts = split_compound("Will the CoinGecko USD price of ethereum be at least 2347 at 2026-10-24 23:00 GMT+2 and less than 2387?")
+    assert k == "and" and parts[0].endswith("at least 2347 at 2026-10-24 23:00 GMT+2?") and "less than 2387" in parts[1]
+    assert "at least" not in parts[1] and "2026-10-24 23:00 GMT+2" in parts[1]
+    k, parts = split_compound("Will A be at least 3 on 2026-01-02 and will B be at least 4 on 2026-01-03?")
+    assert parts == ["Will A be at least 3 on 2026-01-02?", "Will B be at least 4 on 2026-01-03?"]
+    assert split_compound("Will X be at least 3 on 2026-01-01?") is None
+    import pytest
+    with pytest.raises(Unsupported):
+        split_compound("Will X be above 1 and above 2 or below 0?")
+
+
+def test_combine_never_exceeds_the_smallest_part():
+    from calibrated_assistant.forecast import _combine
+    p, _ = _combine("and", [("ge", 10, 0.8), ("lt", 20, 0.7)], True)        # interval: 0.8 + 0.7 - 1
+    assert abs(p - 0.5) < 1e-9 and p <= 0.7
+    assert _combine("and", [("ge", 10, 0.8), ("ge", 20, 0.3)], True)[0] == 0.3          # the stricter bound
+    assert _combine("and", [("ge", 30, 0.2), ("lt", 20, 0.3)], True)[0] == 0.0          # empty interval
+    p, how = _combine("and", [("ge", 1, 0.8), ("ge", 2, 0.5)], False)
+    assert abs(p - 0.4) < 1e-9 and "independent" in how
+    assert _combine("or", [("ge", 10, 0.8), ("ge", 20, 0.3)], True)[0] == 0.8
+    assert abs(_combine("or", [("ge", 1, 0.5), ("ge", 2, 0.5)], False)[0] - 0.75) < 1e-9
+    assert abs(_combine("or", [("gt", 50, 0.2), ("lt", 10, 0.1)], True)[0] - 0.3) < 1e-9
+
+
+def test_compound_question_uses_both_clauses_end_to_end():
+    from datetime import datetime, timezone, timedelta
+    from calibrated_assistant import exam, forecast as fc
+    T = datetime(2026, 11, 20, 12, tzinfo=timezone.utc)
+    pts = [((T - timedelta(hours=h)).timestamp() * 1000, 100.0 * (1 + 0.002 * ((h * 7919) % 13 - 6))) for h in range(300, -1, -1)]
+    fx = lambda: exam.SnapshotFetcher(T, coins={"bitcoin": pts})
+    url = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd"
+    a = fc.estimate("Will the CoinGecko USD price of bitcoin be at least 99 at 2026-11-21 14:00 GMT+2?", url, fx(), now=T).p_yes
+    b = fc.estimate("Will the CoinGecko USD price of bitcoin be at least 101 at 2026-11-21 14:00 GMT+2?", url, fx(), now=T).p_yes
+    both = fc.estimate("Will the CoinGecko USD price of bitcoin be at least 99 at 2026-11-21 14:00 GMT+2 and less than 101?", url, fx(), now=T)
+    assert both.model == "compound" and abs(both.p_yes - (a - b)) < 1e-9 and both.p_yes <= min(a, 1 - b)

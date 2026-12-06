@@ -547,9 +547,111 @@ ADAPTERS: dict[str, Callable[[Question, PublicFetcher, datetime], Estimate]] = {
 }
 
 
+_LOWER = {"ge": True, "gt": True, "le": False, "lt": False}
+
+
+def split_compound(text: str) -> tuple[str, list[str]] | None:
+    """'... at least 10 ... and less than 20?' -> ('and', [text with only clause 1, text with only clause 2]).
+
+    None for a single comparison. Raises Unsupported when 'and' and 'or' are mixed (ambiguous without brackets).
+    """
+    ms = list(_COMPARE.finditer(text))
+    if len(ms) < 2:
+        return None
+    joins = []
+    clause_mode = False
+    for a, b in zip(ms, ms[1:]):
+        found = list(re.finditer(r"\b(and|or)\b", text[a.end():b.start()], re.I))
+        if not found:
+            raise Unsupported("two thresholds in one question without a clear 'and' / 'or'")
+        m = found[-1]
+        joins.append((m.group(1).lower(), a.end() + m.start()))
+        if re.match(r"\s*(will|is|does|do|would|has|have)\b", text[a.end() + m.end():b.start()], re.I):
+            clause_mode = True                     # "... and will B be ...": a second sentence
+    kinds = {j for j, _ in joins}
+    if len(kinds) > 1:
+        raise Unsupported("the question mixes 'and' with 'or'")
+    if clause_mode:
+        cuts = [pos for _, pos in joins]
+        segs = [text[:cuts[0]]] + [text[c + len(w):(cuts[i + 1] if i + 1 < len(cuts) else len(text))]
+                                    for i, (w, c) in enumerate(joins)]
+        parts = []
+        for sgm in segs:
+            sgm = sgm.strip().rstrip("?,;. ").strip()
+            parts.append(sgm[:1].upper() + sgm[1:] + "?")
+        return kinds.pop(), parts
+    parts = []
+    for i, keep in enumerate(ms):
+        cut = []                                   # spans to delete: every other clause and the word joining it
+        for j, other in enumerate(ms):
+            if j == i:
+                continue
+            if j > 0:
+                cut.append((joins[j - 1][1], other.end()))      # " and <clause j>"
+            else:
+                cut.append((other.start(), other.end()))         # first clause (its join word goes with the next one)
+                if i > 0:
+                    cut.append((joins[0][1], ms[1].start()))
+        out, pos = [], 0
+        for a, b in sorted(cut):
+            if a < pos:
+                a = pos
+            out.append(text[pos:a])
+            pos = max(pos, b)
+        out.append(text[pos:])
+        parts.append(re.sub(r"\s{2,}", " ", "".join(out)).replace(" ?", "?").strip())
+    return kinds.pop(), parts
+
+
+def _combine(kind: str, conds: list[tuple[str, float, float]], same_quantity: bool) -> tuple[float, str]:
+    """Probability of 'A and B' / 'A or B' from the parts. Never above min (and) / never below max (or)."""
+    ps = [p for _, _, p in conds]
+    if same_quantity:
+        lowers = [(k, p) for op, k, p in conds if _LOWER[op]]
+        uppers = [(k, p) for op, k, p in conds if not _LOWER[op]]
+        if kind == "and":
+            lo = min((p for _, p in lowers), default=1.0)      # the strictest lower bound
+            up = min((p for _, p in uppers), default=1.0)      # the strictest upper bound
+            if lowers and uppers:                               # an interval on ONE quantity: P(L) + P(U) - 1, floored at 0
+                return max(0.0, lo + up - 1.0), "same quantity, interval"
+            return min(lo, up), "same quantity, the stricter bound"
+        lo = max((p for _, p in lowers), default=0.0)
+        up = max((p for _, p in uppers), default=0.0)
+        if lowers and uppers:
+            return min(1.0, lo + up), "same quantity, union of two tails"
+        return max(lo, up), "same quantity, the looser bound"
+    if kind == "and":                                           # different quantities: independence, capped by min
+        prod = 1.0
+        for p in ps:
+            prod *= p
+        return min(prod, min(ps)), "independent parts (product)"
+    none = 1.0
+    for p in ps:
+        none *= (1 - p)
+    return max(1 - none, max(ps)), "independent parts (union)"
+
+
 def estimate(text: str, resolution_url: str, fx: PublicFetcher, *, resolution_rule: str = "",
              now: datetime | None = None) -> Estimate:
-    """Fetch current public data for one pool question and return P(yes). Raises Unsupported / FetchError."""
+    """Fetch current public data for one pool question and return P(yes). Raises Unsupported / FetchError.
+
+    A compound question ('A and B', 'A or B') is split into its conditions; each is estimated on its own and the
+    answer is YES only if all hold (and) / any holds (or). P(A and B) never exceeds the smallest part.
+    """
+    comp = split_compound(text)
+    if comp is not None:
+        kind, parts = comp
+        subs = [_estimate_one(t, resolution_url, fx, resolution_rule=resolution_rule, now=now) for t in parts]
+        conds = [(*parse_comparison(t), e.p_yes) for t, e in zip(parts, subs)]
+        bare = {" ".join(sorted(re.sub(r"[?,.;]", " ", _COMPARE.sub(" ", t)).lower().split())) for t in parts}   # same words = same quantity
+        p, how = _combine(kind, conds, same_quantity=len(bare) == 1)
+        return Estimate(p, f"compound ({kind}, {how}): " + " | ".join(e.summary for e in subs) + f" -> P(yes)={p:.3f}",
+                        "compound", {"kind": kind, "parts": parts, "part_p": [e.p_yes for e in subs], "how": how})
+    return _estimate_one(text, resolution_url, fx, resolution_rule=resolution_rule, now=now)
+
+
+def _estimate_one(text: str, resolution_url: str, fx: PublicFetcher, *, resolution_rule: str = "",
+                  now: datetime | None = None) -> Estimate:
     now = now or datetime.now(timezone.utc)
     host = (urlsplit(resolution_url or "").hostname or "").lower()
     fn = ADAPTERS.get(host)

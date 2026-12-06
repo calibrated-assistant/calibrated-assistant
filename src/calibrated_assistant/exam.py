@@ -371,10 +371,10 @@ class Agent:
     def __init__(self, *, risky_cap: float = 0.95, idk_threshold: float = 0.55):
         self.cap, self.idk = risky_cap, idk_threshold
 
-    def finalize(self, text: str, raw_p: float) -> tuple[str, float | None, float | None, str]:
+    def finalize(self, text: str, raw_p: float, url: str = "") -> tuple[str, float | None, float | None, str]:
         ans, conf = ("yes", raw_p) if raw_p >= 0.5 else ("no", 1.0 - raw_p)
         d = metacognize(perceive(text), Answer(ans, conf, rationale="exam"), source="data", model=None, memory=None,
-                        critique=False, risky_cap=self.cap, idk_threshold=self.idk)
+                        critique=False, risky_cap=self.cap, idk_threshold=self.idk, source_url=url)
         if d.answer == "idk":
             return "idk", None, None, d.trace[-1]
         return d.answer, round(d.confidence, 4), (d.confidence if d.answer == "yes" else 1 - d.confidence), d.trace[-1]
@@ -399,7 +399,7 @@ class Agent:
             it.answer, it.conf, it.p_yes, it.why = "idk", None, None, f"no usable information: {e}"
             return
         it.leaked = getattr(fx, "leaked", 0)
-        it.answer, it.conf, it.p_yes, it.why = self.finalize(it.text, it.raw_p)
+        it.answer, it.conf, it.p_yes, it.why = self.finalize(it.text, it.raw_p, it.url)
 
 
 # ------------------------------------------------------------------ the agent's own logic layer (filter 4)
@@ -809,7 +809,7 @@ def run_exam(*, seed: int = 7, now: datetime | None = None, cache_dir: Path | st
         except fc.Unsupported as e:
             coherence.append({"spec": s.sid, "skipped": str(e)})
             continue
-        fin = {k: agent.finalize("Will the statement hold?", v) for k, v in ev.items()}
+        fin = {k: agent.finalize("Will the statement hold?", v, s.url) for k, v in ev.items()}
         coherence.append({"spec": s.sid, "k1": k1, "k2": k2, "raw": ev, "final_p_yes": {k: v[2] for k, v in fin.items()}})
     stability = []
     stab_specs = specs[:]
@@ -826,7 +826,7 @@ def run_exam(*, seed: int = 7, now: datetime | None = None, cache_dir: Path | st
         for label, text, url in variants:
             try:
                 raw = agent.raw(text, url, s.now, s.fx())
-                _a, _c, p, _w = agent.finalize(text, raw)
+                _a, _c, p, _w = agent.finalize(text, raw, url)
             except fc.Unsupported as e:
                 raw, p = None, None
                 _w = str(e)

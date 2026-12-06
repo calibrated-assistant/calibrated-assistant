@@ -35,9 +35,25 @@ class Decision:
     failures: list[str] = field(default_factory=list)
 
 
+SOFT_CAP = 0.75     # cap for weak sources: Wikipedia pageviews and the model's own memory with no source behind it
+_WEAK_HOSTS = ("wikimedia.org", "wikipedia.org")
+
+
+def weak_source(source: str, source_url: str = "") -> str | None:
+    """Why this answer rests on a weak source (and gets the 0.75 cap), or None."""
+    if source == "model":
+        return "model memory, no source"
+    if source == "data":
+        from urllib.parse import urlsplit
+        host = (urlsplit(source_url or "").hostname or "").lower()
+        if any(host == h or host.endswith("." + h) for h in _WEAK_HOSTS):
+            return "Wikipedia"
+    return None
+
+
 def metacognize(percept: Percept, first: Answer, *, source: str, model: Model, memory: Memory | None,
                 critique: bool = True, risky_cap: float = 0.95, idk_threshold: float = 0.55,
-                min_n: int = 5) -> Decision:
+                min_n: int = 5, soft_cap: float = SOFT_CAP, source_url: str = "") -> Decision:
     ans, conf = first.answer, first.confidence
     d = Decision(ans, conf, [f"first answer: {ans} @ {conf:.2f} (source={source})"])
     if source == "tool":
@@ -63,6 +79,10 @@ def metacognize(percept: Percept, first: Answer, *, source: str, model: Model, m
         d.answer, d.confidence = "idk", 0.5
         return d
 
+    weak = weak_source(source, source_url)
+    if weak and conf > soft_cap:
+        d.trace.append(f"weak-source cap ({weak}): {conf:.2f} capped to {soft_cap:.2f}")
+        conf = soft_cap
     if source == "data" and conf > risky_cap:
         d.trace.append(f"forecast cap: a forecast is never certain -> {conf:.2f} capped to {risky_cap:.2f}")
         conf = risky_cap
