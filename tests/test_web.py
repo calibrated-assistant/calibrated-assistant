@@ -97,7 +97,7 @@ def test_ask_returns_seven_steps_and_strips_secrets(tmp_path):
 def test_ask_tool_path(tmp_path):
     c = _app(tmp_path)
     r = c.post("/api/ask", json={"statement": "The number 91 is prime."}).json()
-    assert r["answer"] == "no" and r["source"] == "tool" and r["confidence"] == 1
+    assert r["answer"] == "no" and r["source"] == "tool" and r["confidence"] == 0.98
 
 
 def test_memory_and_results(tmp_path):

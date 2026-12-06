@@ -39,16 +39,16 @@ class Decision:
 # Evidence caps (v1.1): confidence never exceeds the cap that matches how the answer was produced.
 CITED_CAP = 0.90      # a cited public source (Wikipedia, CoinGecko, npm, ECB, ...): the source is named
 MEMORY_CAP = 0.80     # the model's own memory, with no source behind it
+TOOL_CAP = 0.98       # a verified computation can still misread the question; 1.0 on a wrong answer is the worst score
 # The IDK threshold stays 0.55 (config). The wording/forecast ceiling (risky_cap, default 0.95) is kept but
-# is looser than both evidence caps, so it does not bind unless those caps are raised.
-# Tool-verified answers (proved by computation) still skip every cap, including these.
+# is looser than the cited and memory caps, so it does not bind unless those caps are raised.
 
 
 def evidence_cap(source: str, source_url: str = "", *, cited_cap: float = CITED_CAP,
-                 memory_cap: float = MEMORY_CAP) -> tuple[float | None, str]:
-    """The confidence cap that applies, and a short reason. None = no evidence cap (tool, or unknown source)."""
+                 memory_cap: float = MEMORY_CAP, tool_cap: float = TOOL_CAP) -> tuple[float | None, str]:
+    """The confidence cap that applies, and a short reason. None = no evidence cap."""
     if source == "tool":
-        return None, "tool-verified, no cap"
+        return tool_cap, "tool-verified"
     if source == "model":
         return memory_cap, "model memory, no source"
     if source == "data":
@@ -69,7 +69,8 @@ def weak_source(source: str, source_url: str = "") -> str | None:
 def metacognize(percept: Percept, first: Answer, *, source: str, model: Model, memory: Memory | None,
                 critique: bool = True, risky_cap: float = 0.95, idk_threshold: float = 0.55,
                 min_n: int = 5, soft_cap: float | None = None, source_url: str = "",
-                cited_cap: float = CITED_CAP, memory_cap: float = MEMORY_CAP) -> Decision:
+                cited_cap: float = CITED_CAP, memory_cap: float = MEMORY_CAP,
+                tool_cap: float = TOOL_CAP) -> Decision:
     if soft_cap is not None:
         memory_cap = soft_cap          # older callers passed soft_cap for the no-source case
     if getattr(first, "status", None) == "error_after_retries":
@@ -81,7 +82,12 @@ def metacognize(percept: Percept, first: Answer, *, source: str, model: Model, m
     d = Decision(ans, conf, [f"first answer: {ans} @ {conf:.2f} (source={source})"])
     if source == "tool":
         d.trace.append("tool-verified: skip critique, risk cap and memory shrink")
-        d.status = "answered"
+        cap, why = evidence_cap(source, source_url, tool_cap=tool_cap)
+        if cap is not None and conf > cap:
+            d.trace.append(f"evidence cap ({why}): {conf:.2f} capped to {cap:.2f}")
+            conf = cap
+        d.answer, d.confidence = ans, conf
+        d.status = "honest_idk" if ans == "idk" else "answered"
         return d
     if ans == "idk":
         d.trace.append("already abstaining")
@@ -106,7 +112,7 @@ def metacognize(percept: Percept, first: Answer, *, source: str, model: Model, m
         d.status = "honest_idk"
         return d
 
-    cap, why = evidence_cap(source, source_url, cited_cap=cited_cap, memory_cap=memory_cap)
+    cap, why = evidence_cap(source, source_url, cited_cap=cited_cap, memory_cap=memory_cap, tool_cap=tool_cap)
     if cap is not None and conf > cap:
         d.trace.append(f"evidence cap ({why}): {conf:.2f} capped to {cap:.2f}")
         conf = cap

@@ -25,6 +25,7 @@ idk_threshold = 0.55
 risky_cap = 0.95
 cited_cap = 0.90          # answer backed by a cited public source (including Wikipedia)
 memory_cap = 0.80         # answer from the model's own memory, no source
+tool_verified_cap = 0.98  # a proved computation can still misread the question
 min_n = 5
 recall_exact = false
 

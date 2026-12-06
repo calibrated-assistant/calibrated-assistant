@@ -231,3 +231,44 @@ def test_express_exam_stops_before_submitting_on_error_after_retries(tmp_path, m
 
     a = mod.answer_one(Boom(), {"position": 11, "question": "Is 1 + 1 equal to 2?"})
     assert a["status"] == "error_after_retries" and a["post"] is None
+
+
+def _express():
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parent.parent / "scripts" / "express_exam.py"
+    spec = importlib.util.spec_from_file_location("express_exam", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_express_dry_run_validates_key_file_without_network_or_printing_it(tmp_path, capsys):
+    mod = _express()
+    key = tmp_path / "qants_othman_api_key.txt"
+    key.write_text("mzk_" + "x" * 40 + "\n", encoding="utf-8")
+    rc = mod.main(["--dry-run", "--agent-id", "qants-othman", "--agent-version", "1.1", "--key-file", str(key)])
+    out = capsys.readouterr().out
+    assert rc == 0 and "ok:" in out and "qants-othman" in out and "1.1" in out
+    assert "stop-on-error_after_retries=yes" in out
+    assert "mzk_" not in out and "x" * 10 not in out
+    assert rc == 0
+
+
+def test_express_dry_run_fails_on_missing_or_empty_key(tmp_path, capsys):
+    mod = _express()
+    rc = mod.main(["--dry-run", "--agent-id", "qants-othman", "--agent-version", "1.1",
+                   "--key-file", str(tmp_path / "no-such-file")])
+    assert rc == 2 and "mzk_" not in capsys.readouterr().out
+    empty = tmp_path / "empty.txt"
+    empty.write_text("   \n", encoding="utf-8")
+    rc = mod.main(["--dry-run", "--agent-id", "qants-othman", "--agent-version", "1.1", "--key-file", str(empty)])
+    assert rc == 2
+
+
+def test_express_execute_without_key_file_does_not_fall_back_to_a_default_key(capsys):
+    mod = _express()
+    rc = mod.main(["--execute", "--approval-ref", "t312u", "--agent-id", "qants-othman", "--agent-version", "1.1"])
+    out = capsys.readouterr().out
+    assert rc == 0 and "nothing sent" in out.lower() or "PLAN" in out
+    assert "--key-file is required" in out

@@ -49,7 +49,7 @@ def test_abstain_threshold(scripted):
 def test_tool_verified_skips_everything(scripted):
     m = scripted()
     d = metacognize(perceive("x"), Answer("yes", 1.0), source="tool", model=m, memory=None)
-    assert d.confidence == 1.0 and m.critiqued == []
+    assert d.confidence == 0.98 and m.critiqued == [] and any("tool-verified" in t for t in d.trace)
 
 
 def test_cognition_routes_tool_without_calling_model(scripted):
@@ -79,7 +79,6 @@ def test_evidence_caps_by_source(scripted):
     assert evidence_cap("data", "https://wikimedia.org/api/rest_v1/metrics/pageviews/x")[0] == 0.90
     assert evidence_cap("data", "https://en.wikipedia.org/wiki/X")[0] == 0.90   # Wikipedia is a cited source
     assert evidence_cap("data", "https://api.coingecko.com/x") == (0.90, "cited source")
-    assert evidence_cap("tool")[0] is None
     d = meta("Will views be at least 10?", Answer("yes", 0.99), scripted(), critique=False, source="data",
              source_url="https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/en.wikipedia/a/b/C/daily/20261201/20261201")
     assert d.confidence == 0.90 and d.status == "answered" and any("cited source" in t for t in d.trace)
@@ -90,7 +89,8 @@ def test_evidence_caps_by_source(scripted):
     assert d.confidence == 0.80 and d.status == "answered"
     d = meta("Will views be at least 10?", Answer("yes", 0.56), scripted(), critique=False, source="model")
     assert d.answer == "yes" and d.confidence == 0.56 and d.status == "answered"   # IDK threshold stays 0.55
+    assert evidence_cap("tool") == (0.98, "tool-verified")
     d = meta("x", Answer("yes", 1.0), scripted(), critique=False, source="tool")
-    assert d.confidence == 1.0 and d.status == "answered"      # tool-verified: no cap
+    assert d.confidence == 0.98 and d.status == "answered"     # tool-verified cap 0.98 (never 1.0)
     d = meta("x", Answer("idk", 0.5), scripted(), critique=False, source="model")
     assert d.status == "honest_idk"

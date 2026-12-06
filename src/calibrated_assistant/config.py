@@ -36,6 +36,7 @@ class Config:
     risky_cap: float = 0.95        # cap for statements with warning signs (absolutes, superlatives); also a forecast ceiling
     cited_cap: float = 0.90        # cap when the answer is backed by a cited public source (incl. Wikipedia)
     memory_cap: float = 0.80       # cap when the answer is from the model's own memory, no source
+    tool_verified_cap: float = 0.98  # cap when a tool proved the answer; never 1.0 (a misread question is still possible)
     min_n: int = 5                 # resolved answers needed before memory adjusts confidence
     recall_exact: bool = False     # opt-in: remember exact past statements (memorises answer keys!)
 
@@ -51,6 +52,8 @@ class Config:
             raise ConfigError("idk_threshold/risky_cap must be within [0.5, 1] and min_n >= 1")
         if not (0.5 <= self.cited_cap <= 1.0) or not (0.5 <= self.memory_cap <= 1.0):
             raise ConfigError("cited_cap/memory_cap must be within [0.5, 1]")
+        if not (0.5 <= self.tool_verified_cap <= 1.0):
+            raise ConfigError("tool_verified_cap must be within [0.5, 1]")
         if self.mcp_timeout <= 0 or self.backoff < 0 or self.model_max_tokens < 1:
             raise ConfigError("mcp_timeout/model_max_tokens must be > 0 and backoff >= 0")
         return self
@@ -65,7 +68,8 @@ _TOML_MAP = {("model", "spec"): "model", ("model", "max_tokens"): "model_max_tok
              ("brain", "memory_path"): "memory_path", ("brain", "use_memory"): "use_memory",
              ("brain", "critique"): "critique", ("brain", "idk_threshold"): "idk_threshold",
              ("brain", "risky_cap"): "risky_cap", ("brain", "cited_cap"): "cited_cap",
-             ("brain", "memory_cap"): "memory_cap", ("brain", "min_n"): "min_n",
+             ("brain", "memory_cap"): "memory_cap", ("brain", "tool_verified_cap"): "tool_verified_cap",
+             ("brain", "min_n"): "min_n",
              ("brain", "recall_exact"): "recall_exact"}
 
 

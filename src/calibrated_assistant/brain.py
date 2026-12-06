@@ -56,7 +56,7 @@ class Thought(TypedDict, total=False):
 
 def build_cognition(model: Model, memory: Memory | None, *, critique: bool = True, risky_cap: float = 0.95,
                     idk_threshold: float = 0.55, min_n: int = 5, recall_exact: bool = False,
-                    cited_cap: float = 0.90, memory_cap: float = 0.80,
+                    cited_cap: float = 0.90, memory_cap: float = 0.80, tool_verified_cap: float = 0.98,
                     fetcher_factory=PublicFetcher, now=None):
     # keep rich objects out of the (JSON-saved) state: closures hold them
     objs: dict = {}
@@ -133,7 +133,7 @@ def build_cognition(model: Model, memory: Memory | None, *, critique: bool = Tru
                        status=f.get("status") or s.get("answer_status") or "answered")
         d = metacognize(objs["percept"], first, source=src, model=model, memory=memory, critique=critique,
                         risky_cap=risky_cap, idk_threshold=idk_threshold, min_n=min_n,
-                        cited_cap=cited_cap, memory_cap=memory_cap,
+                        cited_cap=cited_cap, memory_cap=memory_cap, tool_cap=tool_verified_cap,
                         source_url=(s.get("source") or {}).get("resolution_url", ""))
         return {"final": {"answer": d.answer, "confidence": d.confidence, "trace": d.trace, "status": d.status},
                 "first_source": src, "failures": list(s.get("failures", [])) + d.failures}

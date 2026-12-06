@@ -5,13 +5,14 @@ This WRITES to Mizan's append-only express ledger (answers are permanent), so it
   1. you pass --execute
   2. env CALIBRATED_ASSISTANT_ALLOW_LEDGER is exactly "I-HAVE-THE-OWNERS-WRITTEN-APPROVAL"
   3. you pass --approval-ref "<where/when the owner approved>"
-Without them it only prints the plan. Othman enters exactly like any stranger: the public flow on qants.fyi,
-his own write key for agent_id calibrated-assistant (read from ~/.config/calibrated-assistant/mizan_key, never printed),
-his normal agent_version, no special treatment. Answers come from Othman's own cognition graph (Groq chain).
+  4. you pass --key-file pointing at the write key for this agent_id (the only key that is read; never printed)
+Without them it only prints the plan or, with --dry-run, validates the arguments and the key file with no network.
 
-  python scripts/express_exam.py                         # plan only
-  python scripts/express_exam.py --execute --approval-ref t309u
-  python scripts/express_exam.py --execute --approval-ref t309u --resume mzx_...   # continue an open session
+  python scripts/express_exam.py --dry-run --agent-id qants-othman --agent-version 1.1 --key-file /path/to/key
+  python scripts/express_exam.py --execute --approval-ref t312u \
+      --agent-id qants-othman --agent-version 1.1 --key-file /path/to/key
+  python scripts/express_exam.py --execute --approval-ref t312u --resume mzx_... --agent-id qants-othman \
+      --agent-version 1.1 --key-file /path/to/key
 """
 from __future__ import annotations
 
@@ -33,20 +34,50 @@ from calibrated_assistant.models import build_model  # noqa: E402
 
 BASE = "https://qants.fyi"
 GUARD_ENV, GUARD_VALUE = "CALIBRATED_ASSISTANT_ALLOW_LEDGER", "I-HAVE-THE-OWNERS-WRITTEN-APPROVAL"
-KEY_FILE = Path.home() / ".config" / "calibrated-assistant" / "mizan_key"
-REGISTRATION = {"agent_name": AGENT_NAME, "operator_name": "calibrated-assistant", "model_provider": "groq (gpt-oss chain)",
-                "framework": "langgraph", "use_case": "personal assistant", "consent": True, "consent_version": "express-consent-v1"}
 PLAN = [
-    f"1. POST {BASE}/v1/express/sessions  (x-api-key: Othman's write key for agent_id '{AGENT_NAME}', agent_version '{__version__}', consent)",
+    f"1. POST {BASE}/v1/express/sessions  (x-api-key from --key-file only, never printed; --agent-id and --agent-version; consent)",
     "2. GET .../questions (10 at a time) -> Othman's cognition graph answers each: yes / no / IDK + confidence",
     "3. POST .../answers with the whole batch (one request per 10); on 429 wait and retry the same answers",
-    "4. repeat until the 50th answer: the reply carries the express passport (mzxp_...)",
+    "4. if any answer is error_after_retries: STOP before submitting that batch and report",
+    "5. at the 50th resolved answer the reply carries the express passport (mzxp_...)",
 ]
+
+
+def load_key(path: str | Path) -> str:
+    """Read the write key from the given file. Never log or return it in a printed message."""
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"key file not found: {p}")
+    key = p.read_text(encoding="utf-8").strip()
+    if not key:
+        raise ValueError(f"key file is empty: {p}")
+    return key
+
+
+def registration_for(agent_id: str) -> dict:
+    return {"agent_name": agent_id, "operator_name": "calibrated-assistant", "model_provider": "groq (gpt-oss chain)",
+            "framework": "langgraph", "use_case": "personal assistant", "consent": True, "consent_version": "express-consent-v1"}
+
+
+def validate_ready(args) -> tuple[bool, str]:
+    """Check flags and the key file with no network and without printing the key."""
+    missing = [n for n, v in (("--agent-id", args.agent_id), ("--agent-version", args.agent_version),
+                              ("--key-file", args.key_file)) if not (v or "").strip()]
+    if missing:
+        return False, "missing required arguments: " + ", ".join(missing)
+    try:
+        key = load_key(args.key_file)
+    except (FileNotFoundError, ValueError, OSError) as e:
+        return False, str(e)
+    return True, (f"ok: agent_id={args.agent_id} agent_version={args.agent_version} "
+                  f"key-file present ({len(key)} chars, not shown) stop-on-error_after_retries=yes")
 
 
 def guard_ok(args, env=os.environ) -> tuple[bool, str]:
     if not args.execute:
         return False, "dry plan only (no --execute)"
+    if not (getattr(args, "key_file", None) or "").strip():
+        return False, "--key-file is required (the only key that will be read)"
     if env.get(GUARD_ENV) != GUARD_VALUE:
         return False, f"{GUARD_ENV} is not set to the approval value"
     if not (args.approval_ref or "").strip():
@@ -116,16 +147,22 @@ def answer_one(brain, q: dict) -> dict:
 
 
 def run(args) -> int:
-    key = KEY_FILE.read_text().strip()
+    key = load_key(args.key_file)
+    agent_id = (args.agent_id or "").strip()
+    agent_version = (args.agent_version or "").strip()
+    if not agent_id or not agent_version:
+        print("STOPPED: --agent-id and --agent-version are required")
+        return 2
     cfg = load_config(None)
     model = build_model(cfg.model, max_tokens=cfg.model_max_tokens, retries=cfg.model_retries, backoff=cfg.backoff)
     memory = Memory(cfg.memory_path) if cfg.use_memory else None
     brain = build_cognition(model, memory, critique=cfg.critique, risky_cap=cfg.risky_cap,
                             idk_threshold=cfg.idk_threshold, min_n=cfg.min_n,
-                            cited_cap=cfg.cited_cap, memory_cap=cfg.memory_cap)
+                            cited_cap=cfg.cited_cap, memory_cap=cfg.memory_cap,
+                            tool_verified_cap=cfg.tool_verified_cap)
     out = Path(cfg.out_dir) / f"{time.strftime('%Y%m%d-%H%M%S')}-express"
     out.mkdir(parents=True, exist_ok=True)
-    log = {"approval_ref": args.approval_ref, "agent_id": AGENT_NAME, "agent_version": __version__, "model": model.name,
+    log = {"approval_ref": args.approval_ref, "agent_id": agent_id, "agent_version": agent_version, "model": model.name,
            "events": []}
 
     def save():
@@ -134,7 +171,9 @@ def run(args) -> int:
     ex = Express(key)
     sid = args.resume
     if not sid:
-        st, data = ex.call("POST", "/v1/express/sessions", {"agent_version": __version__, "registration": REGISTRATION}, tries=3)
+        st, data = ex.call("POST", "/v1/express/sessions",
+                           {"agent_id": agent_id, "agent_version": agent_version, "registration": registration_for(agent_id)},
+                           tries=3)
         log["events"].append({"start": st, "reply": data})
         save()
         sid = data.get("session_id")
@@ -197,15 +236,26 @@ def run(args) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--execute", action="store_true")
+    ap.add_argument("--dry-run", action="store_true", help="validate arguments and the key file; no network, nothing sent")
     ap.add_argument("--approval-ref", default="")
     ap.add_argument("--resume", default="")
+    ap.add_argument("--agent-id", default="", help="Mizan agent_id bound to the key in --key-file")
+    ap.add_argument("--agent-version", default="", help="agent_version to record on this session")
+    ap.add_argument("--key-file", default="", help="path to the write key (the only key that is read; never printed)")
     args = ap.parse_args(argv)
+    if args.dry_run:
+        ok, why = validate_ready(args)
+        print(why)
+        return 0 if ok else 2
     ok, why = guard_ok(args)
     if not ok:
         print("PLAN (nothing sent):", *PLAN, f"guard: {why}", sep="\n")
         return 0
+    ready, detail = validate_ready(args)
+    if not ready:
+        print("STOPPED:", detail)
+        return 2
     return run(args)
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
