@@ -152,6 +152,8 @@ $wrapper = @'
 # Othman bot (primary on this PC): runs the bot and restarts it if it stops. Written by install-othman-bot.ps1.
 $ErrorActionPreference = 'Continue'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
+# The scheduled task starts in System32; run from bot-data so relative paths (memory, notes) are writable.
+$data = Join-Path $dir 'bot-data'; New-Item -ItemType Directory -Force -Path $data | Out-Null; Set-Location $data
 $s = Get-Content -Raw -Encoding UTF8 (Join-Path $dir 'settings.json') | ConvertFrom-Json
 $cfg = Get-Content -Raw -Encoding UTF8 (Join-Path $dir 'install.json') | ConvertFrom-Json
 foreach ($p in $s.PSObject.Properties) { Set-Item -Path ("Env:" + $p.Name) -Value ([string]$p.Value) }
