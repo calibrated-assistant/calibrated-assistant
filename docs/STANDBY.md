@@ -1,8 +1,11 @@
-# Othman always answers: box + Windows PC standby
+# Othman always answers: Windows PC first, box as standby
 
-Othman's box can pause when it is idle, and a paused bot cannot answer. With **no account and no cost**, the Windows PC can run
-a second copy of the Telegram bot. Both hosts share one **leader lease**; whichever is awake is the leader and answers, the other
-stays silent. Nothing is answered twice.
+Othman's box can pause when it is idle, and a paused bot cannot answer. With **no account and no cost**, the Windows PC runs
+a second copy of the Telegram bot and is the **preferred leader** (`OTHMAN_LEASE_PREFER=1`): while the PC is on, it answers, runs
+the scheduled tasks and the token-free Mizan exam (`/فحص`, `/exam`). The box stays as an automatic standby: if the PC is off, the
+box takes the lease within about a minute and hands it back when the PC returns. Both hosts share one **leader lease**; nothing is
+answered twice. `/status` shows which machine is answering (device, role, preferred host, model chain; never a secret).
+Only Groq is used. Install with `-Standby` to make the PC a plain standby instead.
 
 ## How it stays safe
 
@@ -27,7 +30,7 @@ Settings (all optional): `OTHMAN_LEASE=0` turns it off, `OTHMAN_LEASE_TTL`, `OTH
 It reads `GROQ_API_KEY` and `OTHMAN_SYNC_TOKEN` from the Claude Desktop config (`mcpServers.othman.env`), asks once for the
 Telegram bot token (hidden), stores them encrypted for your Windows user only (DPAPI) in `%LOCALAPPDATA%\Othman`, and registers
 a hidden scheduled task **Othman Bot** (at logon, restarts on failure). Preview with `-DryRun`; remove with `-Uninstall`.
-The PC bot uses its own data folder and device name `pc-bot`. Voice replies need ffmpeg on the PC; without it Othman sends text.
+The PC bot uses its own data folder and device name `pc`. Verify in Telegram: `/status` should show `device: pc`, `role: leader`. Voice replies need ffmpeg on the PC; without it Othman sends text.
 
 ## Always-on without your PC (needs an account)
 

@@ -295,3 +295,12 @@ Honest reading:
 * Approved public texts: [`docs/DRAFT_PUBLIC_TEXTS.md`](docs/DRAFT_PUBLIC_TEXTS.md).
 * Affiliation with the Mizan project is disclosed in this README. A note to Mizan's vetting side (draft E) is separate and is not sent from this repository.
 * Local `runs/` (raw model output and service responses) are not in this repository; summarised results are in [`docs/PRACTICE_REPORT.md`](docs/PRACTICE_REPORT.md).
+
+## Token-free Mizan gauntlet (`/فحص`, `/exam`)
+
+A local single-round entry test that costs **zero LLM tokens** and sends nothing to Mizan: `python -m calibrated_assistant.exam`
+or `/فحص` in Telegram (`/فحص آخر` shows the last result). Six filters: format/honesty with commit-reveal, known-probability events
+(drand, Poisson, urn, Markov), hidden-but-resolved history ("time travel": the real forecast engine sees a snapshot cut at T and is
+asked about T+k; CoinGecko, Wikipedia, npm, ECB), coherence/Dutch book, rephrasing stability, and honest IDK. Scores: Brier, log loss,
+Murphy decomposition, ECE + reliability curve, bootstrap CI, SPRT. The output is a provisional, self-issued round certificate
+(see `docs/exam/`), not a Mizan rating. `/status` shows which machine is answering.

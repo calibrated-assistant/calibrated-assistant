@@ -506,7 +506,8 @@ def _ecb(q: Question, fx: PublicFetcher, now: datetime) -> Estimate:
     last = days[-1]
     if target <= last:
         raise Unsupported("the ECB rate for that day is already published")
-    rets = [math.log(obs[b] / obs[a]) for a, b in zip(days[-61:], days[-60:])]
+    tail = days[-61:]          # consecutive fixings (a bug paired the list with itself when fewer than 61 existed)
+    rets = [math.log(obs[b] / obs[a]) for a, b in zip(tail, tail[1:])]
     sig_d = _stdev_returns(rets)
     bdays = sum(1 for i in range(1, (target - last).days + 1) if (last + timedelta(days=i)).weekday() < 5)
     sig_t = sig_d * math.sqrt(bdays) * FX_INFLATION

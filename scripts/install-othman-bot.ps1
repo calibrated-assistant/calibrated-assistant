@@ -1,10 +1,13 @@
 <#
 .SYNOPSIS
-  Install Othman's Telegram bot as a standby host on this Windows PC (no account, no cost).
+  Install Othman's Telegram bot on this Windows PC as the PRIMARY host (no account, no cost, Groq only).
 
 .DESCRIPTION
-  Othman's box can pause when idle. With this installed, whichever of the two hosts (box or this PC) is awake
-  holds a short leader lease and answers; the other stays silent. Nothing is answered twice.
+  With this installed this PC is Othman's preferred leader (OTHMAN_LEASE_PREFER=1): while it is on, it answers, runs the
+  scheduled tasks and the token-free Mizan exam (/فحص). The box stays as an automatic standby: if this PC is off or asleep,
+  the box takes the lease after about a minute, and hands it back when this PC returns. Nothing is answered twice.
+  Only Groq is used (GROQ_API_KEY); no Grok Bot or other provider key is read or stored. Use -Standby to make this PC
+  a plain standby again instead of the primary.
 
   What it does (and nothing else):
     1. finds uvx (from your Claude Desktop config, or PATH);
@@ -17,6 +20,8 @@
 
 .PARAMETER OwnerId
   Your Telegram numeric user id (not a secret). It tells this host who the owner is, so nobody can pair it by /start.
+.PARAMETER Standby
+  Do not prefer this PC: it only answers when the other host is away (the old behaviour).
 .PARAMETER DryRun
   Show the plan and check the inputs; change nothing.
 .PARAMETER Uninstall
@@ -25,11 +30,12 @@
 [CmdletBinding()]
 param(
   [string]$OwnerId,
-  [string]$Device = 'pc-bot',
+  [string]$Device = 'pc',
   [string]$SyncRepo = 'calibrated-assistant/othman-knowledge',
   [string]$Source = 'https://github.com/calibrated-assistant/calibrated-assistant/archive/refs/heads/main.zip',
   [string]$ConfigPath,
   [string]$InstallDir = (Join-Path $(if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [IO.Path]::GetTempPath() }) 'Othman'),
+  [switch]$Standby,
   [switch]$DryRun,
   [switch]$Uninstall
 )
@@ -91,7 +97,8 @@ if ($Uninstall) {
   exit 0
 }
 
-Write-Host "`n  Othman: standby bot on this PC$(if ($DryRun) { '  [DRY RUN, nothing is changed]' })`n"
+$Role = $(if ($Standby) { 'standby' } else { 'PRIMARY (preferred leader)' })
+Write-Host "`n  Othman: $Role bot on this PC$(if ($DryRun) { '  [DRY RUN, nothing is changed]' })`n"
 
 # ---------------------------------------------------------------- inputs
 if (-not $OwnerId) { $OwnerId = Read-Host 'Your Telegram numeric user id' }
@@ -115,7 +122,8 @@ if ($DryRun) {
   Say ("GROQ_API_KEY: " + $(if ($groq) { 'found' } else { 'missing (will ask)' }))
   Say ("OTHMAN_SYNC_TOKEN: " + $(if ($sync) { 'found' } else { 'missing (will ask)' }))
   Say ("Telegram bot token: " + $(if ($tg) { 'found in environment' } else { 'will ask once (hidden)' }))
-  Say "Would install to $InstallDir, device '$Device', owner $OwnerId, sync repo $SyncRepo"
+  Say "Would install to $InstallDir, device '$Device', role $Role, owner $OwnerId, sync repo $SyncRepo"
+  Say "LLM provider: Groq only (GROQ_API_KEY); nothing else is read"
   Say "Would register scheduled task '$TaskName' (hidden, at logon, restart on failure)"
   exit 0
 }
@@ -136,11 +144,12 @@ New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
 $settings = [ordered]@{
   OTHMAN_OWNER_ID = $OwnerId; OTHMAN_SYNC = 'github'; OTHMAN_SYNC_REPO = $SyncRepo; OTHMAN_SYNC_DEVICE = $Device
   OTHMAN_DATA_DIR = $dataDir; OTHMAN_BOOKS = (Join-Path $dataDir 'books')
+  OTHMAN_LEASE_PREFER = $(if ($Standby) { '0' } else { '1' })
 }
 $settings | ConvertTo-Json | Set-Content -Encoding UTF8 -Path (Join-Path $InstallDir 'settings.json')
 
 $wrapper = @'
-# Othman standby bot: runs the bot and restarts it if it stops. Written by install-othman-bot.ps1.
+# Othman bot (primary on this PC): runs the bot and restarts it if it stops. Written by install-othman-bot.ps1.
 $ErrorActionPreference = 'Continue'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $s = Get-Content -Raw -Encoding UTF8 (Join-Path $dir 'settings.json') | ConvertFrom-Json
@@ -179,8 +188,10 @@ $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnB
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
 Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $set -Principal $principal `
-  -Description "Othman Telegram bot: standby host (leader lease, no duplicate replies)" -Force | Out-Null
+  -Description "Othman Telegram bot: this PC (preferred leader unless installed with -Standby; no duplicate replies)" -Force | Out-Null
 Start-ScheduledTask -TaskName $TaskName
 Say "Done. 'Othman Bot' starts at every logon, hidden, and restarts itself."
 Say "Logs: $InstallDir\bot.err.log   |   Remove: re-run with -Uninstall"
-Say "Check: the log should say 'lease: standby' (box is leading) or 'now the leader'."
+Say "Check (about a minute after it starts): in Telegram send  /status  to Othman."
+Say $(if ($Standby) { "It should say 'device: $Device' and role standby or leader." } else { "It should say 'device: $Device', 'role: leader' and 'preferred host: yes'. The box then stays as standby." })
+Say "Logs: $InstallDir\bot.err.log (look for 'now the leader')"

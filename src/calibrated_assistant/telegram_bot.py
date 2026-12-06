@@ -450,6 +450,8 @@ TEXT = {
                  "/think السؤال: فكّر بعمق (فرضيات، دليل، أقوى اعتراض، مراجعة) بثقة محسوبة\n"
                  "/تأمل أو /reflect الموضوع: أعلى درجة: تأمل وإلهام بأفكار وتشبيهات، كلها فرضيات\n"
                  "/details: كيف فكّرت أو تأملت بالتفصيل (آخر مرة، أو /details الرقم)\n"
+                 "/فحص أو /exam: فحص ميزان محلي بجولة وحدة، بدون أي توكن (/فحص آخر: آخر نتيجة)\n"
+                 "/status أو /حالة: على أي جهاز عم أشتغل، وهل أنا القائد\n"
                  "/reset: امسح سياق المحادثة\n\n"
                  "بقدر أسمع ملاحظة صوتية وأردّ عليك بنص وبصوت. "
                  "ابعتلي ملف PDF أو TXT أو MD أو EPUB (حدّ 20 ميغا) بخزّنه عندي، وبعدين اسألني منه. "
@@ -526,6 +528,8 @@ TEXT = {
                  "/think QUESTION: think deeply (hypotheses, evidence, strongest objection, revision) with calibrated confidence\n"
                  "/reflect TOPIC: the top level: contemplation, ideas with analogies, all labelled hypotheses\n"
                  "/details: the full chain of the last deep answer or contemplation (or /details <id>)\n"
+                 "/exam (or /فحص): the local single-round Mizan exam, zero tokens (/exam last: latest result)\n"
+                 "/status: which machine is answering and whether it leads\n"
                  "/reset: clear the chat context\n\n"
                  "I can listen to a voice note and reply with both text and a voice note. "
                  "Send me a PDF, TXT, MD or EPUB (20 MB limit) and I'll store it, then answer questions from it with a page citation. "
@@ -848,6 +852,8 @@ class TelegramBot:
         self._slow_at = -1e9
         # threaded=True: polling never waits for a model call. Updates go into an ordered inbox and one handler thread.
         self.threaded = threaded
+        self._exam_lock = threading.Lock()
+        self._started = time.time()
         self.announce = announce                # run_bot: show the keyboard / menu once on start
         self.lease = lease                      # optional leader lease (several hosts, one answers)
         self._was_leader = False
@@ -1103,6 +1109,10 @@ class TelegramBot:
         elif cmd == "/reset":
             self.history.pop(cid, None)
             self.api.send_message(cid, t["reset"])
+        elif cmd in ("/exam", "/فحص", "/فحص_ميزان"):
+            self._exam(cid, args, lang)
+        elif cmd in ("/status", "/حالة", "/الحالة"):
+            self.api.send_message(cid, self._status_text(lang))
         elif cmd == "/pool":
             self.api.send_typing(cid)
             detail = int(args[0]) if args and args[0].isdigit() else None
@@ -1524,6 +1534,64 @@ class TelegramBot:
             self.audit.append("task_add", origin="telegram", task=task.id, kind=kind, scheduled=False)
         self.api.send_message(cid, THINK_TEXT[lang]["ack_" + mode].format(id=task.id),
                               reply_markup=ui.task_cancel_markup(task.id))
+
+    # ---------------------------------------------------------------- token-free exam and /status
+
+    def _exam(self, cid: int, args: list[str], lang: str) -> None:
+        """/فحص or /exam: the single-round Mizan gauntlet. No LLM, nothing sent to Mizan; only public history is read."""
+        from . import exam as exammod
+        ar = lang == "ar"
+        if args and args[0].lower() in ("last", "آخر", "اخر", "اخير"):
+            last = exammod.last_summary()
+            self.api.send_message(cid, last or ("ما في فحص محفوظ لهلأ. اكتب /فحص." if ar else "No saved exam yet. Send /exam."))
+            return
+        if not self._exam_lock.acquire(blocking=False):
+            self.api.send_message(cid, "الفحص شغّال هلأ، لحظات وبرجعلك." if ar else "The exam is already running.")
+            return
+        self.api.send_message(cid, ("🧪 بلّشت فحص ميزان محلي: بدون أي توكن وبدون ما أبعت إشي لميزان. بياخد دقيقة تقريباً (أول مرة بنزّل تاريخ عام)."
+                                    if ar else "🧪 Starting the local Mizan exam: no tokens, nothing sent to Mizan. About a minute the first time."))
+
+        def work() -> None:
+            try:
+                rep = exammod.run_exam()
+                exammod.save_report(rep, exammod.exam_dir())
+                text = exammod.summary_ar(rep)
+                if self.audit:
+                    self.audit.append("exam", origin="telegram", passed=rep["overall_pass"], sha=rep["report_sha256"][:12], tokens=0)
+            except Exception as e:  # noqa: BLE001 - never let the exam kill the bot
+                log.warning("exam failed: %s", type(e).__name__)
+                text = (f"الفحص ما خلص ({type(e).__name__}). جرّب كمان شوي." if ar else f"The exam failed ({type(e).__name__}).")
+            finally:
+                self._exam_lock.release()
+            try:
+                self.api.send_message(cid, text)
+            except Exception as e:  # noqa: BLE001
+                log.warning("exam reply failed: %s", type(e).__name__)
+        if self.threaded:
+            threading.Thread(target=work, name="othman-exam", daemon=True).start()
+        else:
+            work()
+
+    def _status_text(self, lang: str) -> str:
+        """Which machine is answering, whether it leads, and which model chain it uses. Never any secret."""
+        import platform
+        dev = (self.sync.device if self.sync is not None else os.environ.get("OTHMAN_SYNC_DEVICE") or "local")
+        model = getattr(self.assistant, "model", None)
+        chain = getattr(model, "chain", None)
+        mname = getattr(model, "name", "?")
+        host = mname.split(":")[0] if ":" in mname else mname
+        if self.lease is None:
+            role, holder, pref = "single (no lease)", dev, False
+        else:
+            role = "leader" if self.lease.is_leader() else "standby"
+            holder, pref = self.lease.holder or "?", self.lease.prefer
+        up = int(time.time() - self._started)
+        osname = {"Windows": "Windows PC", "Linux": "Linux box"}.get(platform.system(), platform.system())
+        rows = [("device", dev), ("os", osname), ("role", role), ("lease holder", holder), ("preferred host", "yes" if pref else "no"),
+                ("llm host", host), ("model chain", " > ".join(chain) if chain else mname),
+                ("grok bot tokens", "none (Groq only)" if "groq" in host.lower() else "check"), ("uptime", f"{up // 3600}h {up % 3600 // 60}m")]
+        head = "📟 حالة عثمان" if lang == "ar" else "📟 Othman status"
+        return head + "\n" + "\n".join(f"{k}: {v}" for k, v in rows)
 
     def _details(self, args: list[str], lang: str) -> str:
         t = None
