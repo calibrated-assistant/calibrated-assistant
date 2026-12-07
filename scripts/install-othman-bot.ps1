@@ -22,6 +22,11 @@
   Your Telegram numeric user id (not a secret). It tells this host who the owner is, so nobody can pair it by /start.
 .PARAMETER Standby
   Do not prefer this PC: it only answers when the other host is away (the old behaviour).
+.PARAMETER Semantic
+  Also install the local embeddings extra (calibrated-assistant[semantic]: fastembed + sqlite-vec, CPU only, about
+  190 MB of packages plus a 0.22 GB model on first use) and turn on hybrid search (OTHMAN_SEMANTIC=1).
+.PARAMETER Sandbox
+  Turn on the isolated Python sandbox (/run, /skill_test). Off unless you pass this (OTHMAN_SANDBOX=1).
 .PARAMETER DryRun
   Show the plan and check the inputs; change nothing.
 .PARAMETER Uninstall
@@ -36,6 +41,8 @@ param(
   [string]$ConfigPath,
   [string]$InstallDir = (Join-Path $(if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [IO.Path]::GetTempPath() }) 'Othman'),
   [switch]$Standby,
+  [switch]$Semantic,
+  [switch]$Sandbox,
   [switch]$DryRun,
   [switch]$Uninstall
 )
@@ -146,6 +153,17 @@ $settings = [ordered]@{
   OTHMAN_DATA_DIR = $dataDir; OTHMAN_BOOKS = (Join-Path $dataDir 'books')
   OTHMAN_LEASE_PREFER = $(if ($Standby) { '0' } else { '1' })
 }
+# keep settings the owner added by hand (OTHMAN_SANDBOX, OTHMAN_SEMANTIC, OTHMAN_EXTRA_SITES, OTHMAN_STRONG_MODEL...)
+$oldSettings = Join-Path $InstallDir 'settings.json'
+if (Test-Path $oldSettings) {
+  try {
+    $old = Get-Content -Raw -Encoding UTF8 $oldSettings | ConvertFrom-Json
+    foreach ($p in $old.PSObject.Properties) { if (-not $settings.Contains($p.Name)) { $settings[$p.Name] = [string]$p.Value } }
+  } catch { }
+}
+if ($Semantic) { $settings['OTHMAN_SEMANTIC'] = '1' }
+if ($Sandbox) { $settings['OTHMAN_SANDBOX'] = '1' }
+if ($Semantic -and $Source -notmatch '\[semantic\]') { $Source = "calibrated-assistant[semantic] @ $Source" }
 $settings | ConvertTo-Json | Set-Content -Encoding UTF8 -Path (Join-Path $InstallDir 'settings.json')
 
 $wrapper = @'

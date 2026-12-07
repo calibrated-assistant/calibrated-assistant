@@ -14,6 +14,8 @@ The repository and package remain [`calibrated-assistant`](https://github.com/ca
 
 **Live static demo (no API key, no live model):** [calibrated-assistant.github.io/calibrated-assistant](https://calibrated-assistant.github.io/calibrated-assistant/)
 
+> **New (7 Dec 2026):** role layer and three modes, skills library, isolated Python sandbox (off by default), owner-named extra sites, model routing with a zero-spend default, and optional local semantic search. See [docs/UPGRADE_2026-12-07.md](docs/UPGRADE_2026-12-07.md).
+
 ## Architecture (brain-*inspired*, not a brain simulation)
 
 The module names borrow from neuroscience as *design metaphors*. This is ordinary Python plus one language model organised into
