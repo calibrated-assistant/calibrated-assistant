@@ -6,7 +6,8 @@ future. This is the smallest safe way to give it eyes:
 
   * HTTP GET only. No other verb exists in this file.
   * https only, default port only, no credentials in URLs, no redirects followed.
-  * A fixed ALLOWLIST of public hosts. Anything else is refused *before* any network call.
+  * A fixed ALLOWLIST of public hosts, plus only the hosts the owner names (OTHMAN_EXTRA_SITES or sites.json).
+    Anything else is refused *before* any network call.
   * No API keys, no cookies, no Authorization header, ever (we never read environment secrets here).
     Anything a stranger could not fetch anonymously is out of reach by design.
   * A timeout, a response-size cap and a per-question fetch budget.
@@ -38,6 +39,8 @@ ALLOWED_HOSTS = frozenset({
     "mempool.space",           # Bitcoin block data
 })
 
+from .sites import allowed_hosts, extra_hosts, rejected_extra_hosts, valid_extra_host  # noqa: E402,F401
+
 USER_AGENT = "calibrated-assistant/0.3 (+https://github.com/calibrated-assistant/calibrated-assistant; read-only public data)"
 DEFAULT_TIMEOUT = 10.0
 DEFAULT_MAX_BYTES = 3_000_000
@@ -67,7 +70,7 @@ def check_url(url: str) -> str:
     if p.fragment:
         raise FetchError("fragments are not allowed")
     host = (p.hostname or "").lower()
-    if host not in ALLOWED_HOSTS:
+    if host not in ALLOWED_HOSTS and host not in extra_hosts():
         raise FetchError(f"host not on the allowlist: {host or '?'}")
     return host
 

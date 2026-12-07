@@ -1,0 +1,16 @@
+{
+ "name": "compound-claim-probability",
+ "problem": "A question that joins several conditions (A and B, A or B) and needs one confidence.",
+ "steps": [
+  "Split the statement into its conditions.",
+  "Give each part its own probability.",
+  "P(A and B) is never above the smallest part; P(A or B) is never below the largest.",
+  "Report the combined number and the weakest part."
+ ],
+ "code": "def p_and(*ps):\n    # upper bound without independence: the weakest part\n    return min(ps)\n\ndef p_and_independent(*ps):\n    out = 1.0\n    for p in ps:\n        out *= p\n    return out\n\nparts = [0.9, 0.8, 0.7]\nprint('upper bound', p_and(*parts))\nprint('if independent', round(p_and_independent(*parts), 3))\n",
+ "tags": [
+  "calibration",
+  "probability",
+  "compound"
+ ]
+}

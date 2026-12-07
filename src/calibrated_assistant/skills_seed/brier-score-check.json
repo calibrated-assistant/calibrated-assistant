@@ -1,0 +1,16 @@
+{
+ "name": "brier-score-check",
+ "problem": "Checking how well calibrated a batch of resolved yes/no answers was.",
+ "steps": [
+  "List each answer's probability that the statement is true and the real outcome (1 true, 0 false).",
+  "Brier = mean of (p - outcome)^2; lower is better, 0.25 is a coin flip.",
+  "Group by confidence bucket and compare the average confidence with the hit rate.",
+  "Write one concrete adjustment for the worst bucket."
+ ],
+ "code": "rows = [(0.9, 1), (0.8, 0), (0.6, 1), (0.95, 1), (0.7, 0)]\nbrier = sum((p - o) ** 2 for p, o in rows) / len(rows)\nprint('Brier', round(brier, 4))\nfor lo, hi in ((0.5, 0.7), (0.7, 0.9), (0.9, 1.01)):\n    b = [(p, o) for p, o in rows if lo <= p < hi]\n    if b:\n        print(f'{lo:.1f}-{min(hi,1):.1f}: avg conf {sum(p for p,_ in b)/len(b):.2f}, hit rate {sum(o for _,o in b)/len(b):.2f}')\n",
+ "tags": [
+  "calibration",
+  "brier",
+  "reflection"
+ ]
+}

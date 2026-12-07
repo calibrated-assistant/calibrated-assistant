@@ -133,7 +133,9 @@ RESEARCH_SYNTH = (
 
 def run_research(model, task: Task, ctx: Ctx, *, library, notes, threshold: float, cap: float) -> tuple[str, float | None, dict]:
     from .books import grounded_answer
+    from . import roles
     q, lang = task.params.get("topic") or task.request, task.lang
+    model = roles.for_mode(model, "expert", topic=q, kind="research")            # role layer (brief item 1)
     ctx.step("planning sub-questions")
     try:
         subs = [s for s in (_json(model, RESEARCH_PLAN, q, max_tokens=500).get("sub_questions") or [])
@@ -380,7 +382,8 @@ class TaskWorker:
                  send: Callable[[Task, str, bool], None] | None = None, executor: str = "box",
                  threshold: float = 0.55, cap: float = 0.95, workers: int = 1, poll: float = 5.0,
                  fetcher=None, daily_cap: int = DAILY_CAP, clock=time.monotonic, sleep=time.sleep,
-                 analyze_fn=None, inspire_fn=None, think_fn=None, reflect_fn=None, fetch=safe_fetch, gate=None):
+                 analyze_fn=None, inspire_fn=None, think_fn=None, reflect_fn=None, fetch=safe_fetch, gate=None,
+                 skills=None):
         self.store, self.model, self.library, self.notes = store, model, library, notes
         self.sync, self.audit, self.send, self.executor = sync, audit, send, executor
         self.threshold, self.cap, self.poll = threshold, cap, poll
@@ -389,6 +392,7 @@ class TaskWorker:
         self.analyze_fn, self.inspire_fn, self.think_fn, self.reflect_fn = analyze_fn, inspire_fn, think_fn, reflect_fn
         self.fetch = fetch
         self.gate = gate                 # callable -> bool: only the leader host runs tasks (None = always)
+        self.skills = skills             # optional SkillStore: a sure expert answer is kept as an (untested) recipe
         self._active = 0
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -507,6 +511,7 @@ class TaskWorker:
             self.store.save(cur)
             self.publish(cur)
             self._audit("task_done", cur, confidence=conf)
+            self._save_recipe(cur)
             self._deliver(cur)
         except LostLeader:
             log.info("task %s abandoned: this host is no longer the leader", t.id)
@@ -522,6 +527,23 @@ class TaskWorker:
         except Exception as e:
             log.warning("task %s failed: %s", t.id, type(e).__name__, exc_info=True)
             self._retry_or_fail(t, type(e).__name__, backoff=True)
+
+    def _save_recipe(self, t: Task) -> None:
+        """Voyager-style: a research / think / analyze task that ended with a sure answer becomes a recipe.
+        Never marked tested here (only a successful sandbox run does that)."""
+        if self.skills is None or t.kind not in ("research", "think", "analyze") or t.confidence is None \
+                or t.confidence < self.threshold or not (t.result or "").strip():
+            return
+        try:
+            from .skills import candidate_from_answer
+            data = t.result_data or {}
+            pts = [str(p.get("text") if isinstance(p, dict) else p) for p in (data.get("key_points") or [])]
+            q = t.params.get("topic") or t.request
+            sk = candidate_from_answer(f"{t.kind}: {q}", t.result, pts, t.confidence, t.kind)
+            sk.problem = q[:1000]
+            self.skills.save(sk)
+        except Exception as e:
+            log.info("recipe not saved (%s)", type(e).__name__)
 
     def _retry_or_fail(self, t: Task, why: str, *, backoff: bool) -> None:
         cur = self.store.get(t.id) or t

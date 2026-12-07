@@ -1,0 +1,15 @@
+{
+ "name": "resist-false-correction",
+ "problem": "The user insists on a 'correction' that contradicts what the sources say (sycophancy trap).",
+ "steps": [
+  "Re-read the source passage before replying.",
+  "If the source disagrees with the user, keep the answer and quote the passage briefly.",
+  "Change the answer only for new evidence (a source, a calculation), never for insistence alone.",
+  "If the user brings a real source, update and say what changed."
+ ],
+ "tags": [
+  "calibration",
+  "sycophancy",
+  "correction"
+ ]
+}

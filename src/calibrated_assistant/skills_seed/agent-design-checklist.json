@@ -1,0 +1,20 @@
+{
+ "name": "agent-design-checklist",
+ "problem": "Designing a new AI agent from a vague idea.",
+ "steps": [
+  "Goal and user: one sentence each.",
+  "Inputs/outputs: what comes in, what must come out.",
+  "Tools: list each tool with its permissions and failure mode.",
+  "Memory: short-term vs long-term, what is stored and why.",
+  "Workflow: ReAct, plan-and-execute, router or multi-agent, and why.",
+  "Evaluation: success metric, test set, cost and latency budget.",
+  "Safety: permissions, prompt injection, data privacy, human approval points.",
+  "Plan from MVP to production in small steps."
+ ],
+ "tags": [
+  "agents",
+  "design",
+  "architecture",
+  "expert"
+ ]
+}

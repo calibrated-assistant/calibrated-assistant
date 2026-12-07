@@ -1,0 +1,15 @@
+{
+ "name": "idk-without-source",
+ "problem": "Answering a factual question (numbers, dates, prices, recent events) when no local source or record covers it.",
+ "steps": [
+  "Search the library and remembered facts first.",
+  "If nothing covers it, say «ما بعرف» plainly and name what is missing.",
+  "Offer the best guess only if asked, clearly labelled as a guess with a low confidence.",
+  "Never invent a source, page, figure or URL."
+ ],
+ "tags": [
+  "calibration",
+  "idk",
+  "sources"
+ ]
+}

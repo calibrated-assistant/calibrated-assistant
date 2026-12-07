@@ -130,9 +130,50 @@ def _note_has_entity(note, entities: list[str]) -> bool:
     return any(e.casefold() in hay for e in entities)
 
 
+def _semantic_hits(index, question: str, *, library, notes, k: int, top: float = 0.0) -> list[tuple[Hit, float]]:
+    """Vector hits as (Hit, bonus). Empty on any problem: the keyword search then stands alone."""
+    from . import semantic
+    from .notes import note_basis
+    try:
+        semantic.ensure_synced(index, library=library, notes=notes, skills=semantic_skills())
+        found = index.search(question, k=k, kinds=("chunk", "note"))
+    except Exception as e:
+        log.warning("semantic search skipped (%s)", type(e).__name__)
+        return []
+    by_note = {}
+    if notes is not None and any(v.kind == "note" for v in found):
+        by_note = {n.id: n for n in notes.list(limit=5000)}
+    out = []
+    top_cos = max((v.cosine for v in found), default=0.0)
+    for v in found:
+        b = semantic.bonus(v.cosine, index.model, top, top_cos, tuning=getattr(index, "tuning", None))
+        if b <= 0:
+            continue
+        if v.kind == "chunk" and library is not None:
+            basis = getattr(library, "_basis", {}).get(v.ref, "file")
+            out.append((Hit(v.ref, v.title, v.locator, v.text, 0.0, v.ordinal, basis), b))
+        elif v.kind == "note" and v.ref in by_note:
+            n = by_note[v.ref]
+            out.append((Hit(f"note:{n.id}", n.topic or "remembered fact", "note", n.fact, 0.0, 0,
+                            note_basis(n, library)), b))
+    return out
+
+
+def semantic_skills():
+    """The recipes store to keep in the vector index (None when unavailable)."""
+    try:
+        from .skills import default_store
+        return default_store()
+    except Exception:
+        return None
+
+
 def search_knowledge(question: str, *, library: Library | None = None, notes=None,
-                     model=None, k: int = 8, min_note_overlap: int = 2) -> list[Hit]:
-    """Search sources and remembered facts with the original question and its English expansion."""
+                     model=None, k: int = 8, min_note_overlap: int = 2, semantic=None) -> list[Hit]:
+    """Search sources and remembered facts with the original question and its English expansion.
+
+    With OTHMAN_SEMANTIC=1 (or an index passed as `semantic`), vector hits are ADDED: a passage found by both gets
+    its keyword score plus a similarity bonus; a passage only the vectors found enters with the bonus alone."""
     from .notes import note_basis
 
     has_lib = library is not None and library.list()
@@ -189,6 +230,19 @@ def search_knowledge(question: str, *, library: Library | None = None, notes=Non
                 keep(Hit(book_id=f"note:{n.id}", title=n.topic or "remembered fact",
                          locator="note", text=n.fact, score=5.0, ordinal=i,
                          basis=note_basis(n, library)), 0.0)
+
+    if semantic is None:
+        from .semantic import shared_index
+        semantic = shared_index()
+    if semantic is not None and semantic is not False:
+        top = max((h.score for h in merged.values()), default=0.0)
+        for h, b in _semantic_hits(semantic, question, library=library, notes=notes, k=max(k, 8), top=top):
+            key = (h.book_id, h.locator)
+            cur = merged.get(key)
+            base = cur.score if cur is not None else 0.0
+            src = cur if cur is not None else h
+            merged[key] = Hit(src.book_id, src.title, src.locator, src.text, round(base + b, 4), src.ordinal,
+                              getattr(src, "basis", "file"))
 
     hits = sorted(merged.values(), key=lambda h: -h.score)
     if len(named) >= 2:

@@ -69,7 +69,7 @@ from .sync import build_sync, safe_call, safe_pull
 from .paths import PathError, app_data_dir, books_dir, ensure_dir, notes_path, resolve_under, sources_dir, audit_path, tasks_path
 from . import tasks as taskmod
 from .explore import analyze as run_analysis, inspire as run_inspiration
-from .webtool import ALLOWED_HOSTS, FetchError, PublicFetcher, check_url
+from .webtool import ALLOWED_HOSTS, FetchError, PublicFetcher, allowed_hosts, check_url
 
 log = logging.getLogger(__name__)
 
@@ -265,6 +265,16 @@ EXPENSIVE = {"othman_ask", "othman_pool_preview", "othman_add_source", "othman_a
              "othman_task_add"}
 
 
+def _sandbox_on() -> bool:
+    from .sandbox import enabled
+    return enabled()
+
+
+def _semantic_on() -> bool:
+    from .semantic import enabled
+    return enabled()
+
+
 class ToolError(RuntimeError):
     """A problem the model should see (bad arguments, rate limit, upstream failure). Becomes isError=true."""
 
@@ -357,7 +367,7 @@ class OthmanService:
             try:
                 check_url(url)
             except FetchError as e:
-                raise ToolError(f"resolution_url refused: {e}. Allowed hosts: {', '.join(sorted(ALLOWED_HOSTS))}") from None
+                raise ToolError(f"resolution_url refused: {e}. Allowed hosts: {', '.join(sorted(allowed_hosts()))}") from None
             state["source"] = {"resolution_url": url, "resolution_rule": rule}
         t = self._brain().invoke(state)
         return self._shape(t)
@@ -705,7 +715,7 @@ class OthmanService:
         return out
 
     # -- othman_about
-    def about(self, args: dict) -> dict:
+    def about(self, args: dict) -> dict:  # noqa: C901
         return {"name": DISPLAY_NAME, "agent_id": AGENT_NAME, "version": __version__, "model": getattr(self.model, "name", "?"),
                 "model_is_stub": bool(getattr(self.model, "is_stub", False)), "idk_threshold": self.cfg.idk_threshold,
                 "confidence_cap": self.cfg.risky_cap, "read_only": not bool(getattr(self, "allow_write", True)),
@@ -713,7 +723,10 @@ class OthmanService:
                 "sources_folder": str(self.sources_root) if self.sources_root else None,
                 "sync": self.sync.status() if self.sync is not None else {"enabled": False},
                 "data_dir": str(app_data_dir()),
-                "public_hosts_read": sorted(ALLOWED_HOSTS),
+                "public_hosts_read": sorted(allowed_hosts()),
+                "modes": {"calibration": "othman_ask (role never applied)", "expert": "othman_analyze, research, think",
+                          "inspiration": "othman_inspire, reflect (tagged ideas, not facts)"},
+                "sandbox_enabled": _sandbox_on(), "semantic_search": _semantic_on(),
                 "tools": sorted(t["name"] for t in visible_tools(bool(getattr(self, "allow_write", True)))),
                 "public_base_url": (os.environ.get("OTHMAN_PUBLIC_BASE_URL") or "").rstrip("/") or None,
                 "cannot": ["submit answers to the Mizan ledger", "run the Mizan practice test", "issue or read API keys"],

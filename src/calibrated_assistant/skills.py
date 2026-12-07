@@ -1,0 +1,254 @@
+"""Skills library, Voyager-style (the owner's brief, item 3).
+
+Every solution that worked (an agent design, a script, an analysis method) is kept as a recipe:
+name, problem, steps, code, when it worked. Before any expert task Othman searches the recipes and the best
+matches are shown to the model as reusable know-how.
+
+A recipe is marked TESTED only by `test_skill()` / `save_tested()`, i.e. only after its exact code ran in the
+sandbox (sandbox.py) and exited 0. The proof is the SHA-256 of the code at test time: editing the code later
+drops the mark automatically. Writing "tested": true into a file by hand does not count.
+
+Storage: one JSON file per recipe in <data dir>/skills/. A few starter recipes ship with the package
+(skills_seed/, never marked tested); a saved recipe with the same name replaces a starter one.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from importlib import resources
+from pathlib import Path
+
+from .books import BM25, tokens
+
+log = logging.getLogger(__name__)
+
+MAX_SKILLS = 500
+MAX_FIELD = 6000
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _sha(code: str) -> str:
+    return hashlib.sha256((code or "").encode("utf-8")).hexdigest()
+
+
+def slug(name: str) -> str:
+    s = re.sub(r"[^\w\-]+", "-", (name or "").strip().lower(), flags=re.U).strip("-")
+    return s[:60] or "skill"
+
+
+@dataclass
+class Skill:
+    name: str
+    problem: str
+    steps: list[str] = field(default_factory=list)
+    code: str = ""
+    worked_when: str = ""
+    origin: str = "owner"           # owner | task | seed
+    created_at: str = ""
+    tested_at: str = ""
+    tested_code_sha: str = ""
+    tags: list[str] = field(default_factory=list)
+
+    @property
+    def id(self) -> str:
+        return slug(self.name)
+
+    @property
+    def tested(self) -> bool:
+        return bool(self.code.strip()) and bool(self.tested_code_sha) and self.tested_code_sha == _sha(self.code)
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["id"], d["tested"] = self.id, self.tested
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Skill":
+        steps = d.get("steps") or []
+        if isinstance(steps, str):
+            steps = [s.strip() for s in steps.splitlines() if s.strip()]
+        return cls(name=str(d.get("name") or "")[:120], problem=str(d.get("problem") or "")[:MAX_FIELD],
+                   steps=[str(s)[:600] for s in steps][:20], code=str(d.get("code") or "")[:MAX_FIELD],
+                   worked_when=str(d.get("worked_when") or "")[:300], origin=str(d.get("origin") or "owner"),
+                   created_at=str(d.get("created_at") or ""), tested_at=str(d.get("tested_at") or ""),
+                   tested_code_sha=str(d.get("tested_code_sha") or ""),
+                   tags=[str(t)[:40] for t in (d.get("tags") or [])][:10])
+
+    def search_text(self) -> str:
+        return " ".join([self.name, self.problem, " ".join(self.steps), " ".join(self.tags)])
+
+    def render(self, lang: str = "ar") -> str:
+        mark = ("✅ مجرَّبة بالصندوق" if self.tested else "🧪 مش مجرَّبة") if lang == "ar" else \
+            ("✅ tested in the sandbox" if self.tested else "🧪 not tested")
+        out = [f"🧩 {self.name} ({mark})", f"{'المشكلة' if lang == 'ar' else 'Problem'}: {self.problem}"]
+        if self.steps:
+            out.append("الخطوات:" if lang == "ar" else "Steps:")
+            out += [f"{i}. {s}" for i, s in enumerate(self.steps, 1)]
+        if self.code.strip():
+            out.append(("الكود:" if lang == "ar" else "Code:") + "\n" + self.code.strip()[:1500])
+        if self.worked_when:
+            out.append(f"{'متى نجحت' if lang == 'ar' else 'Worked'}: {self.worked_when}")
+        return "\n".join(out)
+
+
+class SkillError(ValueError):
+    pass
+
+
+class SkillStore:
+    def __init__(self, root: Path | str, *, seeds: bool = True):
+        self.root = Path(root)
+        self.seeds = seeds
+
+    def _seed_skills(self) -> list[Skill]:
+        if not self.seeds:
+            return []
+        out = []
+        try:
+            for f in resources.files(__package__).joinpath("skills_seed").iterdir():
+                if f.name.endswith(".json"):
+                    s = Skill.from_dict(json.loads(f.read_text(encoding="utf-8")))
+                    s.origin, s.tested_code_sha, s.tested_at = "seed", "", ""
+                    out.append(s)
+        except (OSError, ValueError) as e:
+            log.info("seed skills unreadable (%s)", type(e).__name__)
+        return out
+
+    def _own(self) -> list[Skill]:
+        if not self.root.is_dir():
+            return []
+        out = []
+        for p in sorted(self.root.glob("*.json")):
+            try:
+                out.append(Skill.from_dict(json.loads(p.read_text(encoding="utf-8"))))
+            except (OSError, ValueError):
+                log.warning("skipping unreadable skill file %s", p.name)
+        return out
+
+    def list(self) -> list[Skill]:
+        own = self._own()
+        names = {s.id for s in own}
+        return own + [s for s in self._seed_skills() if s.id not in names]
+
+    def get(self, name: str) -> Skill | None:
+        key = slug(name)
+        return next((s for s in self.list() if s.id == key or s.name == name), None)
+
+    def save(self, skill: Skill, *, keep_test: bool = False) -> Skill:
+        if not skill.name.strip() or not skill.problem.strip():
+            raise SkillError("a recipe needs a name and a problem")
+        if not keep_test:
+            skill.tested_code_sha, skill.tested_at = "", ""     # only the sandbox may mark a recipe tested
+        if not skill.created_at:
+            skill.created_at = _now()
+        own = self._own()
+        if skill.id not in {s.id for s in own} and len(own) >= MAX_SKILLS:
+            raise SkillError(f"the skills library is full ({MAX_SKILLS})")
+        self.root.mkdir(parents=True, exist_ok=True)
+        d = asdict(skill)
+        (self.root / f"{skill.id}.json").write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+        return skill
+
+    def delete(self, name: str) -> bool:
+        p = self.root / f"{slug(name)}.json"
+        if p.is_file():
+            p.unlink()
+            return True
+        return False
+
+    def search(self, query: str, k: int = 3) -> list[tuple[Skill, float]]:
+        items = self.list()
+        q = tokens(query)
+        if not items or not q:
+            return []
+        scores = BM25([tokens(s.search_text()) for s in items]).scores(q)
+        scores = self._add_semantic(query, items, scores)
+        ranked = sorted(zip(items, scores), key=lambda x: -x[1])
+        return [(s, round(sc, 3)) for s, sc in ranked if sc > 0][:k]
+
+
+    def _add_semantic(self, query: str, items: list[Skill], scores: list[float]) -> list[float]:
+        """Hybrid: with OTHMAN_SEMANTIC=1 a recipe the vectors find gets a bonus on top of its keyword score."""
+        try:
+            from . import semantic
+            idx = semantic.shared_index()
+            if idx is None:
+                return scores
+            semantic.ensure_synced(idx, skills=self)
+            found = idx.search(query, k=5, kinds=("skill",))
+        except Exception as e:
+            log.info("semantic skill search skipped (%s)", type(e).__name__)
+            return scores
+        pos = {s.id: i for i, s in enumerate(items)}
+        top, top_cos = max(scores, default=0.0), max((v.cosine for v in found), default=0.0)
+        out = list(scores)
+        for v in found:
+            if v.ref in pos:
+                out[pos[v.ref]] += semantic.bonus(v.cosine, idx.model, top, top_cos)
+        return out
+
+
+def default_store(env=None) -> SkillStore:
+    from .paths import app_data_dir
+    return SkillStore(app_data_dir(env) / "skills")
+
+
+def context_for(store: SkillStore, topic: str, k: int = 3) -> str:
+    """The block shown to the model before an expert task ("" when nothing matches)."""
+    found = store.search(topic, k=k)
+    if not found:
+        return ""
+    lines = ["SAVED SKILLS (recipes that worked before; reuse them when they fit, adapt them otherwise. "
+             "'tested' means the code really ran in the sandbox and succeeded; 'untested' was never run):"]
+    for s, _ in found:
+        steps = "; ".join(s.steps[:6])
+        lines.append(f"- {s.name} [{'tested' if s.tested else 'untested'}]: {s.problem[:300]}"
+                     + (f" Steps: {steps[:600]}" if steps else ""))
+    return "\n".join(lines)
+
+
+def save_tested(store: SkillStore, skill: Skill, result) -> Skill:
+    """Save `skill` marked tested, given a sandbox RunResult for exactly this code. Refuses a failed run."""
+    if result is None or not getattr(result, "ok", False):
+        raise SkillError("the code did not run successfully in the sandbox, so the recipe cannot be marked tested")
+    if getattr(result, "code_sha", None) not in (None, _sha(skill.code)):
+        raise SkillError("the sandbox ran different code")
+    skill.tested_code_sha, skill.tested_at = _sha(skill.code), _now()
+    if not skill.worked_when:
+        skill.worked_when = f"ran in the sandbox {skill.tested_at}"
+    return store.save(skill, keep_test=True)
+
+
+def test_skill(store: SkillStore, name: str, *, runner=None, env=None):
+    """Run a recipe's code in the sandbox; mark it tested only when it succeeds. Returns (skill, result)."""
+    from . import sandbox
+    s = store.get(name)
+    if s is None:
+        raise SkillError(f"no recipe named {name!r}")
+    if not s.code.strip():
+        raise SkillError("this recipe has no code to run")
+    run = runner or (lambda code: sandbox.run_python(code, env=env))
+    result = run(s.code)
+    if getattr(result, "ok", False):
+        s.origin = "owner" if s.origin == "seed" else s.origin
+        s = save_tested(store, s, result)
+    return s, result
+
+
+def candidate_from_answer(question: str, answer: str, key_points: list[str], confidence: float | None,
+                          kind: str) -> Skill:
+    """A recipe draft from a successful expert task (never tested; code is whatever code block the answer had)."""
+    m = re.search(r"```(?:python|py)?\s*\n(.*?)```", answer or "", re.S)
+    when = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    return Skill(name=(question or "recipe").strip().splitlines()[0][:80], problem=(question or "").strip()[:1000],
+                 steps=[p for p in key_points if p][:8] or [(answer or "").strip()[:500]],
+                 code=(m.group(1).strip() if m else ""), origin="task",
+                 worked_when=f"{kind} task {when}" + (f", confidence {round(100 * confidence)}%" if confidence else ""),
+                 tags=[kind])

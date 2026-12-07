@@ -115,7 +115,7 @@ def test_inspire_is_labelled_ideas_not_facts_and_does_not_write_memory(tmp_path)
     assert notes.count() == before
     assert fake.temperatures[0] == 0.7   # creative pass; a later translation pass runs at 0
     text = format_inspiration(result)
-    assert text.startswith("أفكار، مش حقائق")
+    assert text.startswith("💡 أفكار لا حقائق") and "أفكار، مش حقائق" in text   # brief item 1: inspiration is tagged
     assert "ثقة" not in text and "confidence" not in text.lower() and "%" not in text
     assert "جريء" in text and "سهل" in text
     assert any(i.sparked_by and "Arboria" in i.sparked_by for i in result.ideas)
@@ -128,7 +128,7 @@ def test_inspire_clamps_count_and_stub_is_honest():
     result = inspire(JsonFake(payload), "brainstorm widgets", n=99, lang="en")
     assert len(result.ideas) == 10
     text = format_inspiration(result)
-    assert text.startswith("Ideas, not facts") and "not saved" in text
+    assert text.startswith("💡 أفكار لا حقائق\nIdeas, not facts") and "not saved" in text
     stub = inspire(StubModel(), "brainstorm widgets", lang="en")
     assert "language model" in format_inspiration(stub)
     stub_ar = analyze(StubModel(), "حلّل السوق", lang="ar")

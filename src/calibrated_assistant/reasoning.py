@@ -281,6 +281,8 @@ def think(model, question: str, *, library=None, notes=None, lang: str = "ar", t
           cap: float = GLOBAL_CAP, samples: int = 2, budget_s: float = DEEP_BUDGET_S, effort: str = "high",
           step: Callable[[str], None] | None = None, clock=time.monotonic) -> Thought:
     step = step or (lambda m: None)
+    from . import roles
+    model = roles.for_mode(model, "expert", topic=question, kind="think")       # role layer (brief item 1)
     lang = lang if lang in T else "en"
     tt = T[lang]
     cap = min(cap, GLOBAL_CAP)
@@ -509,6 +511,8 @@ def contemplate(model, question: str, *, library=None, notes=None, lang: str = "
                 cap: float = GLOBAL_CAP, budget_s: float = REFLECT_BUDGET_S, step: Callable[[str], None] | None = None,
                 clock=time.monotonic) -> Thought:
     step = step or (lambda m: None)
+    from . import roles
+    model = roles.for_mode(model, "inspiration", topic=question, kind="reflect")   # role layer; ideas, not facts
     lang = lang if lang in RT else "en"
     rt = RT[lang]
     budget = _Budget(budget_s, clock)
@@ -554,7 +558,7 @@ def contemplate(model, question: str, *, library=None, notes=None, lang: str = "
         prob = min(prob, INFERENCE_CAP - 0.05)
     prob = round(prob, 2)
 
-    out = [f"✨ {syn.get('insight', '').strip()}", "", rt["ideas"]]
+    out = [f"💡 {roles.IDEAS_TAG}", f"✨ {syn.get('insight', '').strip()}", "", rt["ideas"]]
     for n, i in enumerate(ideas, 1):
         an = str(i.get("analogy") or "").strip()
         out.append(f"{n}. {i['idea'].strip()}" + (f" — {rt['analogy']}: {an}" if an else ""))
@@ -581,7 +585,7 @@ def contemplate(model, question: str, *, library=None, notes=None, lang: str = "
          f"6. Synthesis: {syn.get('insight', '')}",
          f"7. Critique: weakness: {crit.get('weakness', '')}; risk: {crit.get('risk', '')}; "
          f"model probability {crit.get('probability')} -> {pct(prob)} (ideas capped at {pct(INFERENCE_CAP)})"]
-    data = {"mode": "reflect", "ideas": ideas, "strongest": syn.get("strongest"), "probability": prob,
+    data = {"mode": "reflect", "label": roles.IDEAS_TAG, "ideas": ideas, "strongest": syn.get("strongest"), "probability": prob,
             "support": support}
     # a contemplation never claims a fact: confidence is about "worth trying", reported, but labelled hypothesis
     return Thought("reflect", "\n".join(out).strip(), prob if prob >= threshold else None, "\n".join(d), data)

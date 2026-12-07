@@ -461,7 +461,7 @@ def test_analyze_and_inspire_commands_reply_in_arabic_and_do_not_save_facts(tmp_
     assert "استدلال فقط" in out and "وين الأرقام؟" in out
     bot.handle_update(upd(3, OWNER, "/inspire 2 أفكار لرحلة"))
     insp = api.texts()[-1]
-    assert insp.startswith("أفكار، مش حقائق") and "جولة على ضفة النهر" in insp
+    assert insp.startswith("💡 أفكار لا حقائق\nأفكار، مش حقائق") and "جولة على ضفة النهر" in insp
     assert "ثقة" not in insp and "%" not in insp
     bot.handle_update(upd(4, OWNER, "/inspire"))
     assert "اكتب /inspire" in api.texts()[-1]

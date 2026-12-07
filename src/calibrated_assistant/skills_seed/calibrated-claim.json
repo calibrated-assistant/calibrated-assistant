@@ -1,0 +1,15 @@
+{
+ "name": "calibrated-claim",
+ "problem": "Giving a confidence number without saying exactly what it is the probability of (vague claims like 'our agent is better' at 90%).",
+ "steps": [
+  "Write the one exact, checkable claim first (who, what, measured how, by when).",
+  "Name the source that supports it, or say there is none.",
+  "Give the confidence for that exact claim only; no source means at most 0.80 from memory, 0.70 for pure reasoning.",
+  "Below 0.55 say «ما بعرف» / I don't know and what would settle it."
+ ],
+ "tags": [
+  "calibration",
+  "confidence",
+  "claim"
+ ]
+}

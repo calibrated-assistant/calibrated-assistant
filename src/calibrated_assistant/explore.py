@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 from .books import REAL_SOURCE_KINDS, Hit, Library
 from .notes import note_basis
 from .retrieve import search_knowledge
+from . import roles
 from .webtool import FetchError, PublicFetcher, check_url
 
 THRESHOLD_DEFAULT, CAP_DEFAULT = 0.55, 0.95
@@ -135,6 +136,7 @@ class Inspiration:
     def to_dict(self) -> dict:
         d = asdict(self)
         d["kind"] = "ideas"
+        d["label"] = roles.IDEAS_TAG
         d["disclaimer"] = _disclaimer(self.lang)
         d["formatted"] = format_inspiration(self)
         return d
@@ -384,6 +386,7 @@ def analyze(model, topic: str, *, library: Library | None = None, notes=None,
     if getattr(model, "complete_json", None) is None and getattr(model, "is_stub", False):
         msg = "ما عندي نموذج لغوي شغّال، فما بقدر أحلّل هلأ." if lang == "ar" else "I have no language model, so I cannot analyse this right now."
         return Analysis(topic, lang, [], msg, 0.5, True, [], "", fetches=fetches, stub=True)
+    model = roles.for_mode(model, "expert", topic=topic, kind="analyze")     # role layer (brief item 1)
     excerpts = _blocks(hits, labels)
     user = f"Topic:\n{topic}\n\nExcerpts:\n{excerpts or '(none)'}\n\n{LANG_RULE[lang]}"
     try:
@@ -442,6 +445,7 @@ def inspire(model, topic: str, *, n: int = DEFAULT_IDEAS, library: Library | Non
     hits, _, labels = gather_context(topic, library=library, notes=notes, fetcher_factory=None, model=model)
     if getattr(model, "complete_json", None) is None and getattr(model, "is_stub", False):
         return Inspiration(topic, lang, [], stub=True)
+    model = roles.for_mode(model, "inspiration", topic=topic, kind="inspire")   # role layer; ideas, not facts
     excerpts = _blocks(hits, labels)
     user = (f"Topic:\n{topic}\nNumber of ideas wanted: {n}\n\nExcerpts (optional sparks):\n{excerpts or '(none)'}"
             f"\n\n{LANG_RULE[lang]}")
@@ -541,7 +545,7 @@ def format_inspiration(result: Inspiration) -> str:
     if not result.ideas:
         return ("ما قدرت أطلّع أفكار هلأ. جرّب كمان شوي." if lang == "ar"
                 else "I could not produce ideas right now. Please try again shortly.")
-    lines = [_disclaimer(lang), ""]
+    lines = [f"💡 {roles.IDEAS_TAG}", _disclaimer(lang), ""]
     if lang == "ar":
         lines.append(f"أفكار عن: {_clip(result.topic, 160)}")
     else:

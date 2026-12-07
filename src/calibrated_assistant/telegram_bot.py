@@ -62,7 +62,7 @@ from .voice import (LEVANTINE_VOICES, MAX_AUDIO_SECONDS, VoiceError, parse_voice
                     resolve_voice_name, speakable, spoken_command, spoken_version, synthesize, transcribe)
 from . import tasks as taskmod
 from .reasoning import force_mode, route
-from . import friend, ui
+from . import friend, tg_extras, ui
 from .ui import MAIN_KEYBOARD
 
 log = logging.getLogger(__name__)
@@ -452,7 +452,7 @@ TEXT = {
                  "/details: كيف فكّرت أو تأملت بالتفصيل (آخر مرة، أو /details الرقم)\n"
                  "/فحص أو /exam: فحص ميزان محلي بجولة وحدة، بدون أي توكن (/فحص آخر: آخر نتيجة)\n"
                  "/status أو /حالة: على أي جهاز عم أشتغل، وهل أنا القائد\n"
-                 "/reset: امسح سياق المحادثة\n\n"
+                 "/reset: امسح سياق المحادثة" + tg_extras.HELP_AR + "\n\n"
                  "بقدر أسمع ملاحظة صوتية وأردّ عليك بنص وبصوت. "
                  "ابعتلي ملف PDF أو TXT أو MD أو EPUB (حدّ 20 ميغا) بخزّنه عندي، وبعدين اسألني منه. "
                  "بجاوب من مقاطع الكتاب وبذكر الصفحة، وإذا الجواب مش موجود بقولك «ما بعرف» وما بألف. "
@@ -831,7 +831,7 @@ def format_memory(lang: str, overall, cats: list) -> str:
 
 # ---------------------------------------------------------------- the bot
 
-class TelegramBot:
+class TelegramBot(tg_extras.ExtrasMixin):
     def __init__(self, api, owners: OwnerStore, assistant: Assistant, offsets: OffsetStore, *,
                  library: Library | None = None, notes=None, sync=None, tasks=None, audit=None, threaded: bool = False,
                  lease=None, announce: bool = False,
@@ -1038,6 +1038,8 @@ class TelegramBot:
             return
         if cmd:
             self.pending.pop(cid, None)
+            if self._extra_command(cid, cmd, text.split()[1:], lang, raw=text):   # /mode /skills /run /sites /models
+                return
             self._command(cid, cmd, text.split()[1:], lang)
             return
         if text.strip() in ui.BUTTON_MODES:
@@ -1860,6 +1862,22 @@ class TelegramBot:
 
 # ---------------------------------------------------------------- process entry point
 
+def _warm_semantic(library, notes, skills) -> None:
+    """With OTHMAN_SEMANTIC=1, build / refresh the vector index in the background so the first question is not slow."""
+    from . import semantic
+    idx = semantic.shared_index()
+    if idx is None:
+        return
+
+    def work():
+        try:
+            semantic.ensure_synced(idx, library=library, notes=notes, skills=skills)
+            log.info("semantic index ready (%d items, %s)", idx.count(), "sqlite-vec" if idx.vec else "numpy")
+        except Exception as e:
+            log.warning("semantic index not built (%s); keyword search only", type(e).__name__)
+    threading.Thread(target=work, name="semantic-warmup", daemon=True).start()
+
+
 def _lock_exclusive(f) -> bool:
     """One bot process per state dir (Linux flock; Windows msvcrt)."""
     try:
@@ -1948,7 +1966,8 @@ def run_bot(cfg, *, env: dict | None = None, state_dir: Path | None = None, owne
             executor=(sync.device if sync is not None else "box"), threshold=cfg.idk_threshold, cap=cfg.risky_cap,
             workers=int(env.get("OTHMAN_TASK_WORKERS") or 1),
             gate=(lease.is_leader if lease is not None else None),
-            daily_cap=int(env.get("OTHMAN_TASK_DAILY_CAP") or taskmod.DAILY_CAP))
+            daily_cap=int(env.get("OTHMAN_TASK_DAILY_CAP") or taskmod.DAILY_CAP),
+            skills=bot._skills())
 
     def _term(signum, frame):
         raise SystemExit(0)
@@ -1957,6 +1976,7 @@ def run_bot(cfg, *, env: dict | None = None, state_dir: Path | None = None, owne
         lease.on_acquire = bot.worker.adopt
     if lease is not None:
         lease.can_yield = bot.idle
+    _warm_semantic(library, notes, bot._skills())
     log.info("starting Othman on Telegram: model=%s, read-only, one owner%s", model.name,
              f", leader lease via {type(lease.store).__name__}" if lease is not None else "")
     try:
