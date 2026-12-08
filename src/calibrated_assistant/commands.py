@@ -2,12 +2,19 @@
 
 Off unless OTHMAN_COMMANDS=1. The work folder is OTHMAN_WORK_DIR, by default ~/Desktop/Othman/work.
 
-* No shell, ever: a command is split into words and run directly, so |, >, &, ; and $( ) mean nothing and are
-  refused outright, instead of being passed along.
-* Paths: every argument that looks like a path must resolve inside the work folder. Anything outside it (an absolute
-  path elsewhere, .., ~, another drive) is REFUSED. It cannot be approved either.
+* No shell, ever: a command is split into words (backslashes kept, so Windows paths survive) and run directly;
+  |, >, &, ; and $( ) mean nothing and are refused outright, instead of being passed along.
+* Paths: the program itself, every argument that looks like a path, the value of every --opt=VALUE / -oVALUE, and
+  the argument after --git-dir, --work-tree, -C, --output and -o must resolve inside the work folder. Anything
+  outside it (an absolute path elsewhere, .., ~, another drive) is REFUSED. It cannot be approved either.
+* Never, not even with approval: interpreters and shells (python, py, powershell, pwsh, cmd, bash, sh, wsl, node,
+  perl, ruby, ...), script files (.bat, .cmd, .ps1, ...), and git -c / --exec-path / config. There is no isolation
+  here, so an interpreter could reach anywhere on the PC.
+* git runs with GIT_CEILING_DIRECTORIES set to the work folder's PARENT, so it never uses a repository above the
+  work folder. (Setting it to the work folder itself does not stop git from searching above it when started
+  there; tests/test_stage2.py proves both.)
 * Read-only commands run at once. They are implemented here in Python (ls/dir, cat/type, head, tail, wc,
-  grep/findstr, tree), plus a few read-only subcommands of git and version checks.
+  grep/findstr, tree), plus a few read-only subcommands of git.
 * Everything else (anything that writes, deletes, installs, or reaches the network, or that this file does not know)
   waits for the owner's «وافق / ارفض» button in Telegram, which shows the full command. Only the owner's click runs
   it (policy.check_action), it expires after 10 minutes, and it runs exactly the stored words.
@@ -21,8 +28,8 @@ import json
 import os
 import re
 import secrets
-import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -39,13 +46,20 @@ APPROVAL_TTL = 600.0
 MAX_CMD_CHARS = 500
 _SHELL_META = re.compile(r"[|&;<>`$]|\$\(")
 READ_BUILTINS = {"ls", "dir", "cat", "type", "head", "tail", "wc", "grep", "findstr", "tree", "pwd"}
-READ_EXTERNAL = {  # program -> allowed first arguments (read-only); [] = only these exact version flags
+READ_EXTERNAL = {  # program -> allowed first arguments (read-only)
     "git": {"status", "log", "diff", "show", "branch", "rev-parse", "ls-files"},
-    "python": {"--version", "-V"},
-    "py": {"--version", "-V"},
-    "node": {"--version", "-v"},
     "pip": {"list", "show", "--version"},
 }
+# refused even with the owner's approval: no isolation here, so any of these could reach anywhere on the PC
+NEVER_PROGRAMS = {"python", "python3", "pythonw", "py", "pyw", "powershell", "pwsh", "cmd", "command", "bash", "sh",
+                  "zsh", "dash", "fish", "wsl", "wslhost", "node", "deno", "bun", "perl", "ruby", "php", "lua",
+                  "java", "javaw", "cscript", "wscript", "mshta", "rundll32", "regsvr32", "msiexec", "start",
+                  "runas", "schtasks", "at", "reg", "env", "sudo", "su", "xargs", "nohup", "timeout", "busybox"}
+NEVER_EXTENSIONS = (".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".lnk",
+                    ".scr", ".msi", ".com", ".py", ".pyw", ".sh")
+GIT_NEVER = {"-c", "--exec-path", "--config-env", "config", "submodule", "filter-branch", "difftool", "mergetool"}
+PATH_OPTIONS = {"--git-dir", "--work-tree", "-C", "--output", "-o", "--file", "-f", "--directory", "--prefix",
+                "--namespace", "--attr-source"}
 _ENV_KEEP = ("PATH", "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "HOME", "USERPROFILE",
              "LANG", "LC_ALL")
 
@@ -80,6 +94,31 @@ class Plan:
     text: str = ""
 
 
+def split_words(text: str) -> list[str]:
+    """Split like a command line WITHOUT treating backslash as an escape (Windows paths keep their \\).
+    Quotes group words: "my file.txt" -> my file.txt. An unclosed quote is an error."""
+    words, cur, quote, have = [], [], "", False
+    for ch in text:
+        if quote:
+            if ch == quote:
+                quote = ""
+            else:
+                cur.append(ch)
+        elif ch in "\"'":
+            quote, have = ch, True
+        elif ch.isspace():
+            if cur or have:
+                words.append("".join(cur))
+            cur, have = [], False
+        else:
+            cur.append(ch)
+    if quote:
+        raise ValueError("unclosed quote")
+    if cur or have:
+        words.append("".join(cur))
+    return words
+
+
 def _looks_like_path(arg: str) -> bool:
     return bool(arg) and not arg.startswith("-") and (
         "/" in arg or "\\" in arg or arg.startswith(("~", ".")) or re.match(r"^[A-Za-z]:", arg) is not None
@@ -90,10 +129,43 @@ def inside(work: Path, arg: str) -> bool:
     if arg.startswith("~") or re.match(r"^[A-Za-z]:", arg) or arg.startswith(("/", "\\")):
         return False
     try:
-        (work / arg).resolve().relative_to(work)
+        (work / arg.replace("\\", "/")).resolve().relative_to(work)
         return True
     except ValueError:
         return False
+
+
+def _option_paths(argv: list) -> list[str]:
+    """Every path hidden in an option: --opt=VALUE, -oVALUE, and the word after a known path option."""
+    out = []
+    for i, a in enumerate(argv[1:], 1):
+        if a.startswith("--") and "=" in a:
+            out.append(a.split("=", 1)[1])
+        elif a.startswith("-") and not a.startswith("--") and len(a) > 2 and not a[1:].isdigit():
+            out.append(a[2:])                              # -oFILE, -CDIR
+        if a in PATH_OPTIONS and i + 1 < len(argv):
+            out.append(argv[i + 1])
+    return out
+
+
+def _subcommand(argv: list) -> str:
+    """The first real word after the program, skipping global options and their values (git -C DIR status)."""
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a in PATH_OPTIONS:
+            i += 2
+            continue
+        if a.startswith("-") and a not in ("--version",):
+            i += 1
+            continue
+        return a
+    return ""
+
+
+def _program_name(word: str) -> str:
+    name = re.split(r"[\\/]", word)[-1].lower()
+    return name[:-4] if name.endswith(".exe") else name
 
 
 def plan(command: str, work: Path) -> Plan:
@@ -106,21 +178,29 @@ def plan(command: str, work: Path) -> Plan:
     if _SHELL_META.search(text):
         return Plan([], "refused", "shell operators (| > < & ; $ `) are not allowed: there is no shell", text)
     try:
-        argv = shlex.split(text, posix=True)
+        argv = split_words(text)
     except ValueError:
         return Plan([], "refused", "could not read the command (quotes)", text)
+    if not argv:
+        return Plan([], "refused", "empty command", text)
     if policy.secret_kind(text):
         return Plan([], "refused", "the command contains a secret", text)
-    for a in argv[1:]:
-        if _looks_like_path(a) and not inside(work, a):
+    first = argv[0]
+    if ("/" in first or "\\" in first or re.match(r"^[A-Za-z]:", first)) and not inside(work, first):
+        return Plan(argv, "refused", f"program outside the work folder: {first}", text)
+    prog = _program_name(first)
+    if prog in NEVER_PROGRAMS or first.lower().endswith(NEVER_EXTENSIONS):
+        return Plan(argv, "refused", f"never allowed, even with approval: {prog} (an interpreter, shell or script "
+                                     "could reach outside the work folder)", text)
+    if prog == "git" and any(a in GIT_NEVER or a.startswith(("--exec-path", "--config-env")) for a in argv[1:]):
+        return Plan(argv, "refused", "never allowed, even with approval: git -c / --exec-path / config", text)
+    for a in [x for x in argv[1:] if _looks_like_path(x)] + _option_paths(argv):
+        if a and not inside(work, a):
             return Plan(argv, "refused", f"path outside the work folder: {a}", text)
-    prog = argv[0].lower()
-    if prog.endswith(".exe"):
-        prog = prog[:-4]
     if prog in READ_BUILTINS:
         return Plan(argv, "read", "read-only", text)
     allowed = READ_EXTERNAL.get(prog)
-    if allowed is not None and len(argv) >= 2 and argv[1] in allowed:
+    if allowed is not None and _subcommand(argv) in allowed:
         if prog == "git" and any(a in ("--output", "-o") or a.startswith("--output=") for a in argv):
             return Plan(argv, "approval", "writes a file", text)
         return Plan(argv, "read", "read-only", text)
@@ -134,7 +214,7 @@ def _files(work: Path, args: list) -> list[Path]:
     for a in args:
         if a.startswith("-"):
             continue
-        p = (work / a).resolve()
+        p = (work / a.replace("\\", "/")).resolve()
         if p.is_file():
             out.append(p)
         else:
@@ -152,14 +232,14 @@ def run_builtin(argv: list, work: Path) -> tuple[int, str]:
     if prog == "pwd":
         return 0, "."
     if prog in ("ls", "dir"):
-        target = (work / (paths[0] if paths else ".")).resolve()
+        target = (work / (paths[0].replace("\\", "/") if paths else ".")).resolve()
         if not target.is_dir():
             return 1, "not a folder"
         rows = [f"{'<dir> ' if p.is_dir() else ''}{p.name}" + ("" if p.is_dir() else f"  {p.stat().st_size} B")
                 for p in sorted(target.iterdir())]
         return 0, "\n".join(rows) or "(empty)"
     if prog == "tree":
-        base = (work / (paths[0] if paths else ".")).resolve()
+        base = (work / (paths[0].replace("\\", "/") if paths else ".")).resolve()
         rows = []
         for p in sorted(base.rglob("*"))[:300]:
             rows.append("  " * (len(p.relative_to(base).parts) - 1) + p.name + ("/" if p.is_dir() else ""))
@@ -217,10 +297,38 @@ class Result:
     killed: bool = False
 
 
-def _child_env() -> dict:
-    """Only what a program needs to start: no API keys, no tokens, nothing secret-shaped."""
+def _child_env(prog: str = "", work: Path | None = None) -> dict:
+    """Only what a program needs to start: no API keys, no tokens, nothing secret-shaped. For git: never a
+    repository above the work folder, and no hooks or fsmonitor programs."""
     env = {k: v for k, v in os.environ.items() if k in _ENV_KEEP}
-    return {k: v for k, v in env.items() if not policy.secret_kind(v)}
+    env = {k: v for k, v in env.items() if not policy.secret_kind(v)}
+    if prog == "git" and work is not None:
+        env["GIT_CEILING_DIRECTORIES"] = str(Path(work).parent)     # git checks the work folder, never above it
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env.update({"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.hooksPath",
+                    "GIT_CONFIG_VALUE_0": str(Path(work) / ".othman-no-hooks"), "GIT_CONFIG_KEY_1": "core.fsmonitor",
+                    "GIT_CONFIG_VALUE_1": "false"})
+    return env
+
+
+def kill_tree(proc: subprocess.Popen) -> None:
+    """Kill a process AND everything it started: taskkill /T /F on Windows, the whole process group elsewhere."""
+    if proc.poll() is not None:
+        return
+    if sys.platform == "win32":
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)       # started with start_new_session=True
+        except (OSError, ProcessLookupError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 class Runner:
@@ -228,6 +336,7 @@ class Runner:
         self.work, self.log_path, self.timeout, self.clock = Path(work), Path(log_path), timeout, clock
         self.pending: dict[str, Pending] = {}
         self._procs: dict[str, subprocess.Popen] = {}
+        self._killed: set[str] = set()
         self._lock = threading.Lock()
 
     def _log(self, **rec) -> None:
@@ -280,7 +389,7 @@ class Runner:
 
     def _execute(self, argv: list, rid: str) -> Result:
         t0 = self.clock()
-        prog = argv[0].lower().removesuffix(".exe")
+        prog = _program_name(argv[0])
         if prog in READ_BUILTINS:
             try:
                 code, out = run_builtin(argv, self.work)
@@ -292,7 +401,8 @@ class Runner:
             return self._result(127, f"program not found: {argv[0]}", t0)
         kw = {"creationflags": 0x00000200} if sys.platform == "win32" else {"start_new_session": True}
         try:
-            proc = subprocess.Popen([exe] + argv[1:], cwd=self.work, env=_child_env(), stdin=subprocess.DEVNULL,
+            proc = subprocess.Popen([exe] + argv[1:], cwd=self.work, env=_child_env(prog, self.work),
+                                    stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kw)
         except OSError as e:
             return self._result(126, f"could not start: {type(e).__name__}", t0)
@@ -303,12 +413,13 @@ class Runner:
             out, _ = proc.communicate(timeout=self.timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            proc.kill()
+            kill_tree(proc)
             out, _ = proc.communicate()
         finally:
             with self._lock:
                 self._procs.pop(rid, None)
-        killed = proc.returncode is not None and proc.returncode < 0 and not timed_out
+                killed = rid in self._killed and not timed_out
+                self._killed.discard(rid)
         r = self._result(proc.returncode, (out or b"").decode("utf-8", errors="replace"), t0)
         r.timed_out, r.killed = timed_out, killed
         return r
@@ -319,14 +430,12 @@ class Runner:
         return Result(code == 0, code, out[:MAX_OUTPUT], self.clock() - t0, truncated=trunc)
 
     def kill_all(self) -> list[str]:
-        """/stop: kill every running command at once. Returns their ids."""
+        """/stop: kill every running command AND its child processes at once. Returns their ids."""
         with self._lock:
             procs = dict(self._procs)
+            self._killed.update(procs)
         for proc in procs.values():
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            kill_tree(proc)
         return list(procs)
 
     def running(self) -> int:

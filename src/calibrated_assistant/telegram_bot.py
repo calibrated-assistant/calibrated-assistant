@@ -1503,6 +1503,11 @@ class TelegramBot(tg_extras.ExtrasMixin):
             return "ممنوع رموز الشِل (| > < & ; $). بشغّل أمر واحد بس، بدون شِل."
         if reason.startswith("path outside the work folder"):
             return "هاد المسار برّا مجلد العمل، وما بلمس إشي براته أبداً: " + reason.split(": ", 1)[-1]
+        if reason.startswith("program outside the work folder"):
+            return "هاد البرنامج برّا مجلد العمل، فما بشغّله أبداً: " + reason.split(": ", 1)[-1]
+        if reason.startswith("never allowed"):
+            return ("هاد ممنوع ولا حتى بموافقتك: المفسّرات والشِل والسكربتات (زي python و powershell و cmd و .bat) "
+                    "وأوامر git -c و config، لأنه ما في صندوق معزول هون وبيقدروا يوصلوا لأي مكان بالجهاز.")
         return self._CMD_REASON_AR.get(reason, reason)
 
     def _cmd(self, cid: int, text: str, lang: str) -> None:

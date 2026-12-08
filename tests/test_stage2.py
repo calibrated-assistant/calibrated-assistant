@@ -3,6 +3,7 @@ capabilities generated from the switched-on features."""
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import threading
 import time
@@ -18,13 +19,15 @@ PY = sys.executable
 
 # ------------------------------------------------------------------ 1. commands: classification
 
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX programs (mkdir, sleep, printf)")
+
+
 @pytest.mark.parametrize("cmd,kind", [
     ("ls", "read"), ("dir", "read"), ("cat notes.txt", "read"), ("type notes.txt", "read"), ("head -n 3 a.txt", "read"),
-    ("grep agent notes.txt", "read"), ("git status", "read"), ("git log -3", "read"), ("python --version", "read"),
-    ("pip list", "read"),
+    ("grep agent notes.txt", "read"), ("git status", "read"), ("git log -3", "read"), ("pip list", "read"),
     ("rm notes.txt", "approval"), ("del notes.txt", "approval"), ("pip install requests", "approval"),
     ("git push", "approval"), ("git commit -m x", "approval"), ("curl example.com", "approval"),
-    ("mkdir new", "approval"), ("python script.py", "approval"), ("format", "approval"),
+    ("mkdir new", "approval"), ("format", "approval"), ("tools\\mine.exe run", "approval"),
     ("ls | rm x", "refused"), ("cat a > b", "refused"), ("echo $(whoami)", "refused"), ("ls; rm x", "refused"),
     ("cat ../secret.txt", "refused"), ("cat C:\\Windows\\win.ini", "refused"), ("cat /etc/passwd", "refused"),
     ("cat ~/x", "refused"), ("rm ../../x", "refused"), ("echo gsk_abcdefghijklmnopqrstuvwxyz1", "refused"),
@@ -37,6 +40,47 @@ def test_every_command_is_read_approval_or_refused(cmd, kind, tmp_path):
 def test_a_path_outside_the_folder_is_refused_even_for_an_approval_command(tmp_path):
     p = cm.plan("rm ../outside.txt", tmp_path)
     assert p.kind == "refused" and "outside" in p.reason
+
+
+# point 1: the program itself
+@pytest.mark.parametrize("cmd", ["..\\x.exe", "C:\\x\\y.exe", "/usr/bin/rm x", "../tools/run", "~/bin/tool"])
+def test_a_program_path_outside_the_work_folder_is_refused_not_offered_for_approval(cmd, tmp_path):
+    p = cm.plan(cmd, tmp_path)
+    assert p.kind == "refused" and "program outside" in p.reason
+
+
+# point 2: paths hidden in options
+@pytest.mark.parametrize("cmd", ["git --git-dir=../repo status", "git --work-tree=C:\\x status", "git -C .. status",
+                                 "git --work-tree /etc status", "sort --output=../out a.txt", "sort -o ../out a.txt",
+                                 "sort -o../out a.txt", "tool -C/etc x", "tool --file=~/x"])
+def test_paths_inside_options_are_checked(cmd, tmp_path):
+    p = cm.plan(cmd, tmp_path)
+    assert p.kind == "refused" and "outside the work folder" in p.reason
+    assert cm.plan("git -C sub status", tmp_path).kind == "read"           # inside the folder is fine
+
+
+# point 3: never, not even with approval
+@pytest.mark.parametrize("cmd", ["python --version", "python script.py", "py -3 x.py", "powershell -c dir",
+                                 "pwsh -File x.ps1", "cmd /c dir", "bash -c ls", "wsl ls", "node -e 1", "run.bat",
+                                 "tools\\setup.cmd", "deploy.ps1", "git -c core.pager=x log",
+                                 "git --exec-path=/tmp status", "git config alias.x !rm", "C:\\Python\\python.exe -V"])
+def test_interpreters_shells_scripts_and_git_config_are_never_allowed(cmd, tmp_path):
+    p = cm.plan(cmd, tmp_path)
+    assert p.kind == "refused", (cmd, p.kind, p.reason)
+
+
+# point 5: Windows paths keep their backslashes
+def test_splitting_keeps_backslashes_and_quotes(tmp_path):
+    assert cm.split_words("type sub\\file.txt") == ["type", "sub\\file.txt"]
+    assert cm.split_words('cat "my notes\\a b.txt" x') == ["cat", "my notes\\a b.txt", "x"]
+    assert cm.split_words("grep '' f") == ["grep", "", "f"]
+    with pytest.raises(ValueError):
+        cm.split_words('cat "open')
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "file.txt").write_text("inside sub")
+    r = cm.Runner(tmp_path, tmp_path / "l.jsonl")
+    _, _, res = r.request("type sub\\file.txt", requested_by="owner_telegram")
+    assert res.ok and "inside sub" in res.output
 
 
 # ------------------------------------------------------------------ 1. commands: running
@@ -62,30 +106,31 @@ def test_read_only_runs_at_once_and_is_logged(runner):
     assert _log(runner)[0]["requested_by"] == "owner_telegram"
 
 
+@posix_only
 def test_anything_else_waits_for_the_owners_click_and_runs_exactly_that(runner):
-    code = "print(open('made.txt','w').write('x') and 'done')"
-    p, pend, res = runner.request(f'{PY} -c "{code}"', requested_by="othman_task")
-    assert res is None and pend is not None and not (runner.work / "made.txt").exists()
+    p, pend, res = runner.request("mkdir made", requested_by="othman_task")
+    assert res is None and pend is not None and not (runner.work / "made").exists()
     for by, clicked in (("scheduler", True), ("othman", True), ("owner_telegram_click", False)):
         runner.pending[pend.id] = pend                   # put it back after each refused try
         _, res, status = runner.decide(pend.id, approve=True, by=by, owner_clicked=clicked)
-        assert status == "denied" and res is None and not (runner.work / "made.txt").exists()
+        assert status == "denied" and res is None and not (runner.work / "made").exists()
     runner.pending[pend.id] = pend
     _, res, status = runner.decide(pend.id, approve=True, by="owner_telegram_click", owner_clicked=True)
-    assert status == "approved" and res.ok and "done" in res.output and (runner.work / "made.txt").exists()
+    assert status == "approved" and res.ok and (runner.work / "made").is_dir()
     assert runner.decide(pend.id, approve=True, by="owner_telegram_click", owner_clicked=True)[2] == "unknown"
     decisions = [x["decision"] for x in _log(runner)]
     assert decisions[0] == "waiting_for_owner" and decisions[-1] == "approved" and decisions.count("denied_not_owner") == 3
 
 
+@posix_only
 def test_rejected_and_expired_requests_never_run(tmp_path):
     work = tmp_path / "w"
     work.mkdir()
     now = [0.0]
     r = cm.Runner(work, tmp_path / "l.jsonl", clock=lambda: now[0])
-    _, pend, _ = r.request(f'{PY} -c "open(\'a\',\'w\')"', requested_by="owner_telegram")
+    _, pend, _ = r.request("mkdir a", requested_by="owner_telegram")
     assert r.decide(pend.id, approve=False, by="owner_telegram_click", owner_clicked=True)[2] == "rejected"
-    _, pend, _ = r.request(f'{PY} -c "open(\'b\',\'w\')"', requested_by="owner_telegram")
+    _, pend, _ = r.request("mkdir b", requested_by="owner_telegram")
     now[0] = cm.APPROVAL_TTL + 1
     assert r.decide(pend.id, approve=True, by="owner_telegram_click", owner_clicked=True)[2] == "expired"
     assert not (work / "a").exists() and not (work / "b").exists()
@@ -93,39 +138,80 @@ def test_rejected_and_expired_requests_never_run(tmp_path):
 
 def _approve(r, text):
     _, pend, _ = r.request(text, requested_by="owner_telegram")
+    assert pend is not None, text
     return r.decide(pend.id, approve=True, by="owner_telegram_click", owner_clicked=True)[1]
 
 
+@posix_only
 def test_time_limit_output_cap_redaction_and_no_secrets_in_the_childs_environment(runner, monkeypatch):
     runner.timeout = 1
-    res = _approve(runner, f'{PY} -c "__import__(\'time\').sleep(5)"')
+    res = _approve(runner, "sleep 5")
     assert res.timed_out and not res.ok
     runner.timeout = 10
-    res = _approve(runner, f'{PY} -c "print(\'x\' * 20000)"')
+    res = _approve(runner, "seq 1 20000")
     assert res.truncated and len(res.output) <= cm.MAX_OUTPUT
-    res = _approve(runner, f'{PY} -c "print(\'gs\' + \'k_\' + \'a\' * 30)"')
+    res = _approve(runner, "printf %s%s gs k_" + "a" * 30)
     assert "gsk_" not in res.output and "redacted" in res.output
     monkeypatch.setenv("GROQ_API_KEY", "gsk_" + "b" * 30)
     monkeypatch.setenv("OTHMAN_TELEGRAM_BOT_TOKEN", "123456789:" + "c" * 35)
-    res = _approve(runner, f'{PY} -c "print(sorted(__import__(\'os\').environ))"')
+    res = _approve(runner, "printenv")
     assert "GROQ_API_KEY" not in res.output and "TELEGRAM" not in res.output
 
 
-def test_kill_all_stops_a_running_command_at_once(runner):
+# point 4: git never uses a repository above the work folder
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_git_is_bounded_to_the_work_folder(tmp_path):
+    import subprocess
+    outer = tmp_path / "outer"
+    work = outer / "work"
+    work.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(outer)], check=True)
+    r = cm.Runner(work, tmp_path / "l.jsonl")
+    _, _, res = r.request("git rev-parse --show-toplevel", requested_by="owner_telegram")
+    assert not res.ok and "not a git repository" in res.output                # the outer repo is invisible
+    env = cm._child_env("git", work)
+    assert env["GIT_CEILING_DIRECTORIES"] == str(work.parent)
+    # why the PARENT: with the work folder itself as the ceiling, git started there still finds the outer repo
+    leak = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=work, capture_output=True, text=True,
+                          env={**env, "GIT_CEILING_DIRECTORIES": str(work)})
+    assert leak.returncode == 0
+    subprocess.run(["git", "init", "-q", str(work)], check=True)
+    _, _, res = r.request("git rev-parse --show-toplevel", requested_by="owner_telegram")
+    assert res.ok and Path(res.output.strip()).resolve() == work.resolve()     # a repo IN the folder works
+
+
+# point 6: /stop kills the whole process tree
+@posix_only
+def test_kill_all_kills_the_whole_process_tree(runner):
+    import os
     runner.timeout = 30
+    pidfile = runner.work / "child.pid"
+    # a parent that starts a grandchild and waits; argv is passed to _execute directly because python itself is
+    # (rightly) never allowed through plan(): this test is about kill_tree only
+    script = ("import subprocess, sys, time\n"
+              f"c = subprocess.Popen(['sleep', '60'])\nopen({str(pidfile)!r}, 'w').write(str(c.pid))\ntime.sleep(60)\n")
     out = {}
-    _, pend, _ = runner.request(f'{PY} -c "__import__(\'time\').sleep(20)"', requested_by="owner_telegram")
-    th = threading.Thread(target=lambda: out.update(r=runner.decide(pend.id, approve=True, by="owner_telegram_click",
-                                                                  owner_clicked=True)[1]))
+    th = threading.Thread(target=lambda: out.update(r=runner._execute([PY, "-c", script], "tree1")))
     th.start()
-    for _ in range(50):
-        if runner.running():
+    for _ in range(100):
+        if pidfile.exists() and pidfile.read_text():
             break
         time.sleep(0.05)
+    child = int(pidfile.read_text())
     t0 = time.monotonic()
-    assert len(runner.kill_all()) == 1
+    assert runner.kill_all() == ["tree1"]
     th.join(10)
-    assert time.monotonic() - t0 < 5 and not out["r"].ok
+    assert time.monotonic() - t0 < 5 and out["r"].killed and not out["r"].ok
+    time.sleep(0.2)
+    try:
+        os.kill(child, 0)
+        gone = False
+    except ProcessLookupError:
+        gone = True
+    if not gone:                                       # a zombie waiting for its reaper counts as dead
+        st = Path(f"/proc/{child}/stat")
+        gone = not st.exists() or st.read_text().split()[2] == "Z"
+    assert gone, "the grandchild survived /stop"
 
 
 # ------------------------------------------------------------------ 1. commands from Telegram
@@ -152,6 +238,7 @@ def _bot(tmp_path, monkeypatch, *, commands_on=True):
     return bot, api, model, OWNER, upd
 
 
+@posix_only
 def test_telegram_cmd_read_runs_and_a_change_shows_the_full_command_with_two_buttons(tmp_path, monkeypatch):
     from test_buttons import cb
     bot, api, _, OWNER, upd = _bot(tmp_path, monkeypatch)
@@ -159,13 +246,15 @@ def test_telegram_cmd_read_runs_and_a_change_shows_the_full_command_with_two_but
     assert "✅ خلص" in api.texts()[-1] and "hello agent" in api.texts()[-1]
     bot.handle_update(upd(2, OWNER, "/cmd cat ../x"))
     assert "🚫" in api.texts()[-1] and "برّا مجلد العمل" in api.texts()[-1]
-    text = f'{PY} -c "open(\'n.txt\',\'w\').write(\'1\')"'
+    bot.handle_update(upd(21, OWNER, "/cmd python x.py"))
+    assert "🚫" in api.texts()[-1] and "ولا حتى بموافقتك" in api.texts()[-1]
+    text = "mkdir newdir"
     bot.handle_update(upd(3, OWNER, "/cmd " + text))
     assert text in api.texts()[-1] and "موافقتك" in api.texts()[-1]
     data = [b["callback_data"] for row in api.markups[-1]["inline_keyboard"] for b in row]
     assert data[0].startswith("a|") and data[1].startswith("r|")
     bot.handle_update(cb(4, OWNER, data[0]))
-    assert "✅ خلص" in api.texts()[-1] and (bot.commands.work / "n.txt").exists()
+    assert "✅ خلص" in api.texts()[-1] and (bot.commands.work / "newdir").is_dir()
 
 
 def test_telegram_cmd_is_off_unless_switched_on(tmp_path, monkeypatch):
