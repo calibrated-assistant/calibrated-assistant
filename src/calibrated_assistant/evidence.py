@@ -23,16 +23,17 @@ from pathlib import Path
 
 REQUIRED_FIELDS = ("inputs", "model", "code_version", "result", "evidence", "limits")
 GENESIS = "0" * 64
-KINDS = {"study", "skill_test", "exam_commit", "exam_attempt", "error_analysis", "reverify", "level_passed",
+KINDS = {"study", "skill_test", "task_attempt", "exam_attempt", "error_analysis", "reverify", "level_passed",
+         "cert_issued",
          # reserved for later phases (ACADEMY_SPEC 4.2)
-         "build_run", "build_report", "cert_issued", "mizan_submission"}
+         "build_run", "build_report", "mizan_submission"}
 # The academy's own version. NOT the package __version__: that one is sent to Mizan with every pool answer
 # (pool.py), so changing it would change Mizan's records. It changes only with the owner's approval.
 ACADEMY_VERSION = "academy-1.0"
-FINGERPRINT_MODULES = ("academy.py", "evidence.py", "skills.py", "sandbox.py", "scoring.py")
+FINGERPRINT_MODULES = ("academy.py", "certify.py", "evidence.py", "skills.py", "sandbox.py", "scoring.py")
 
 
-class LedgerError(ValueError):
+class LedgerError(RuntimeError):
     pass
 
 

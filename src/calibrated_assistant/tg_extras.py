@@ -77,7 +77,7 @@ def models_text(model, lang: str) -> str:
 
 
 def academy_text(lang: str, *, academy=None, skills=None) -> str:
-    """Read-only academy card: the level (derived from evidence), what the next level still needs. Never runs exams."""
+    """Read-only academy card: the level (derived from evidence) and the last practical exam. Never runs anything."""
     from . import academy as ac
     ar = lang == "ar"
     try:
@@ -94,29 +94,21 @@ def academy_text(lang: str, *, academy=None, skills=None) -> str:
         lines.append("⚠️ سجل الأدلة مكسور، وما بنعتمد أي نتيجة لحد ما ينصلح." if ar else "⚠️ The evidence ledger is broken.")
     for lv in st["levels"]:
         title = lv["title_ar"] if ar else lv["title_en"]
-        if lv["passed"]:
-            mark = "✅"
-        elif lv["n"] == cur + 1 and lv["available"]:
-            mark = "📖"
-        else:
-            mark = "🔒"
+        mark = "✅" if lv["passed"] else ("📖" if lv["n"] == cur + 1 and lv["available"] else "🔒")
         extra = ""
-        if lv["attempts"]:
-            extra = (f" · محاولات {lv['attempts']}، آخر علامة {round(100 * (lv['last_score'] or 0))}%" if ar else
-                     f" · {lv['attempts']} attempts, last {round(100 * (lv['last_score'] or 0))}%")
+        last = lv["last"]
+        if last:
+            extra = (f" · آخر امتحان: {last['tasks_passed']}/{last['tasks']} مهمات، {last['attempts_used']} محاولة، "
+                     f"معايرة {last['brier']}" if ar else
+                     f" · last exam: {last['tasks_passed']}/{last['tasks']} tasks, {last['attempts_used']} attempts, "
+                     f"Brier {last['brier']}")
         lines.append(f"{mark} {lv['n']}. {title}{extra}")
     nxt = next((lv for lv in st["levels"] if lv["n"] == cur + 1), None)
     if nxt and nxt["available"]:
-        lv = ac.level(nxt["n"])
-        lines.append("\nللمستوى الجاي ناقصني:" if ar else "\nStill needed for the next level:")
-        store = acad.skills
-        for name in lv.skills:
-            s = store.get(name)
-            lines.append(f"• {name}: " + (skillmod.status_label(s.status, lang) if s else
-                                          ("ما انبنت لسا" if ar else "not built yet")))
-        passed_exam = not any("exam" in r for r in nxt["reasons"])
-        lines.append(("• الامتحان: " + ("✅ ناجح" if passed_exam else "لسا ما نجحت فيه")) if ar else
-                     ("• Exam: " + ("✅ passed" if passed_exam else "not passed yet")))
+        rule = ac.level(nxt["n"]).exam
+        lines.append((f"\nالمستوى الجاي: امتحان {rule.tasks} مهمات عملية، كل مهمة بتنبني بالصندوق المعزول وبتنحكم "
+                      f"باختبارات مخفية، وإلها {rule.max_attempts} محاولات. لازم كل المهمات تنجح وثقتي تكون معايَرة.")
+                     if ar else f"\nNext: {rule.tasks} practical tasks, hidden tests, {rule.max_attempts} attempts each.")
     elif nxt:
         lines.append(f"\nالمستوى {nxt['n']} بيفتح بالمرحلة {nxt['phase']}." if ar else
                      f"\nLevel {nxt['n']} opens in phase {nxt['phase']}.")
