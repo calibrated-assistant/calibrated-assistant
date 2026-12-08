@@ -4,6 +4,12 @@ Every solution that worked (an agent design, a script, an analysis method) is ke
 name, problem, steps, code, when it worked. Before any expert task Othman searches the recipes and the best
 matches are shown to the model as reusable know-how.
 
+Every recipe has exactly one status, derived (never written by hand) from its current code:
+  LEARNED  - no runnable code: written know-how only, never evidence of practical skill
+  TESTED   - SHA-256 of the current code == the hash recorded when that code last PASSED in the sandbox
+  FAILED   - SHA-256 of the current code == the hash recorded when that code last FAILED in the sandbox
+  UNTESTED - code that never ran, or code edited since its last run (an edit voids any earlier result)
+
 A recipe is marked TESTED only by `test_skill()` / `save_tested()`, i.e. only after its exact code ran in the
 sandbox (sandbox.py) and exited 0. The proof is the SHA-256 of the code at test time: editing the code later
 drops the mark automatically. Writing "tested": true into a file by hand does not count.
@@ -26,6 +32,8 @@ from .books import BM25, tokens
 
 log = logging.getLogger(__name__)
 
+LEARNED, UNTESTED, TESTED, FAILED = "LEARNED", "UNTESTED", "TESTED", "FAILED"
+STATUSES = (LEARNED, UNTESTED, TESTED, FAILED)
 MAX_SKILLS = 500
 MAX_FIELD = 6000
 
@@ -55,18 +63,35 @@ class Skill:
     tested_at: str = ""
     tested_code_sha: str = ""
     tags: list[str] = field(default_factory=list)
+    failed_at: str = ""
+    failed_code_sha: str = ""
 
     @property
     def id(self) -> str:
         return slug(self.name)
 
     @property
+    def status(self) -> str:
+        if not self.code.strip():
+            return LEARNED
+        sha = _sha(self.code)
+        if self.tested_code_sha and self.tested_code_sha == sha:
+            return TESTED
+        if self.failed_code_sha and self.failed_code_sha == sha:
+            return FAILED
+        return UNTESTED
+
+    @property
     def tested(self) -> bool:
-        return bool(self.code.strip()) and bool(self.tested_code_sha) and self.tested_code_sha == _sha(self.code)
+        return self.status == TESTED
+
+    @property
+    def code_sha(self) -> str:
+        return _sha(self.code)
 
     def to_dict(self) -> dict:
         d = asdict(self)
-        d["id"], d["tested"] = self.id, self.tested
+        d["id"], d["tested"], d["status"] = self.id, self.tested, self.status
         return d
 
     @classmethod
@@ -79,14 +104,14 @@ class Skill:
                    worked_when=str(d.get("worked_when") or "")[:300], origin=str(d.get("origin") or "owner"),
                    created_at=str(d.get("created_at") or ""), tested_at=str(d.get("tested_at") or ""),
                    tested_code_sha=str(d.get("tested_code_sha") or ""),
-                   tags=[str(t)[:40] for t in (d.get("tags") or [])][:10])
+                   tags=[str(t)[:40] for t in (d.get("tags") or [])][:10],
+                   failed_at=str(d.get("failed_at") or ""), failed_code_sha=str(d.get("failed_code_sha") or ""))
 
     def search_text(self) -> str:
         return " ".join([self.name, self.problem, " ".join(self.steps), " ".join(self.tags)])
 
     def render(self, lang: str = "ar") -> str:
-        mark = ("✅ مجرَّبة بالصندوق" if self.tested else "🧪 مش مجرَّبة") if lang == "ar" else \
-            ("✅ tested in the sandbox" if self.tested else "🧪 not tested")
+        mark = status_label(self.status, lang)
         out = [f"🧩 {self.name} ({mark})", f"{'المشكلة' if lang == 'ar' else 'Problem'}: {self.problem}"]
         if self.steps:
             out.append("الخطوات:" if lang == "ar" else "Steps:")
@@ -116,6 +141,7 @@ class SkillStore:
                 if f.name.endswith(".json"):
                     s = Skill.from_dict(json.loads(f.read_text(encoding="utf-8")))
                     s.origin, s.tested_code_sha, s.tested_at = "seed", "", ""
+                    s.failed_code_sha, s.failed_at = "", ""
                     out.append(s)
         except (OSError, ValueError) as e:
             log.info("seed skills unreadable (%s)", type(e).__name__)
@@ -146,6 +172,7 @@ class SkillStore:
             raise SkillError("a recipe needs a name and a problem")
         if not keep_test:
             skill.tested_code_sha, skill.tested_at = "", ""     # only the sandbox may mark a recipe tested
+            skill.failed_code_sha, skill.failed_at = "", ""
         if not skill.created_at:
             skill.created_at = _now()
         own = self._own()
@@ -218,16 +245,46 @@ def save_tested(store: SkillStore, skill: Skill, result) -> Skill:
     """Save `skill` marked tested, given a sandbox RunResult for exactly this code. Refuses a failed run."""
     if result is None or not getattr(result, "ok", False):
         raise SkillError("the code did not run successfully in the sandbox, so the recipe cannot be marked tested")
-    if getattr(result, "code_sha", None) not in (None, _sha(skill.code)):
+    if (getattr(result, "code_sha", None) or None) not in (None, _sha(skill.code)):
         raise SkillError("the sandbox ran different code")
     skill.tested_code_sha, skill.tested_at = _sha(skill.code), _now()
+    skill.failed_code_sha, skill.failed_at = "", ""
     if not skill.worked_when:
         skill.worked_when = f"ran in the sandbox {skill.tested_at}"
     return store.save(skill, keep_test=True)
 
 
-def test_skill(store: SkillStore, name: str, *, runner=None, env=None):
-    """Run a recipe's code in the sandbox; mark it tested only when it succeeds. Returns (skill, result)."""
+def save_failed(store: SkillStore, skill: Skill, result) -> Skill:
+    """Record that exactly this code FAILED in the sandbox (clears any earlier pass)."""
+    if (getattr(result, "code_sha", None) or None) not in (None, _sha(skill.code)):
+        raise SkillError("the sandbox ran different code")
+    skill.failed_code_sha, skill.failed_at = _sha(skill.code), _now()
+    skill.tested_code_sha, skill.tested_at = "", ""
+    return store.save(skill, keep_test=True)
+
+
+def status_label(status: str, lang: str = "ar") -> str:
+    ar = {LEARNED: "📘 معرفة فقط (LEARNED)", UNTESTED: "🧪 مش مجرَّبة (UNTESTED)",
+          TESTED: "✅ مجرَّبة بالصندوق (TESTED)", FAILED: "❌ فشلت بالصندوق (FAILED)"}
+    en = {LEARNED: "📘 knowledge only (LEARNED)", UNTESTED: "🧪 not tested (UNTESTED)",
+          TESTED: "✅ tested in the sandbox (TESTED)", FAILED: "❌ failed in the sandbox (FAILED)"}
+    return (ar if lang == "ar" else en).get(status, status)
+
+
+def _result_digest(result) -> dict:
+    g = lambda k, d=None: getattr(result, k, d)
+    out, err = str(g("stdout", "") or ""), str(g("stderr", "") or "")
+    return {"ok": bool(g("ok", False)), "exit_code": g("exit_code"), "timed_out": bool(g("timed_out", False)),
+            "seconds": round(float(g("seconds", 0) or 0), 2), "error": str(g("error", "") or ""),
+            "stdout_sha": hashlib.sha256(out.encode()).hexdigest(), "stdout_tail": out[-1500:],
+            "stderr_tail": err[-1500:]}
+
+
+def test_skill(store: SkillStore, name: str, *, runner=None, env=None, ledger=None, model: str = "none"):
+    """Run a recipe's code in the sandbox; TESTED when it succeeds, FAILED when it does not. Returns (skill, result).
+
+    With `ledger` (evidence.Ledger) every run, pass or fail, is written as a `skill_test` record with the six
+    required fields (ACADEMY_SPEC 3.1, condition 3)."""
     from . import sandbox
     s = store.get(name)
     if s is None:
@@ -236,9 +293,20 @@ def test_skill(store: SkillStore, name: str, *, runner=None, env=None):
         raise SkillError("this recipe has no code to run")
     run = runner or (lambda code: sandbox.run_python(code, env=env))
     result = run(s.code)
+    s.origin = "owner" if s.origin == "seed" else s.origin
     if getattr(result, "ok", False):
-        s.origin = "owner" if s.origin == "seed" else s.origin
         s = save_tested(store, s, result)
+    else:
+        s = save_failed(store, s, result)
+    if ledger is not None:
+        ledger.append("skill_test", f"skill:{s.id}",
+                      inputs={"skill": s.id, "code_sha": _sha(s.code), "code": s.code, "has_assert": "assert" in s.code},
+                      model=model or "none",
+                      result={"passed": bool(getattr(result, "ok", False)), "status": s.status},
+                      evidence=_result_digest(result),
+                      limits={"sandbox": getattr(result, "limits", None) or {},
+                              "profile": getattr(result, "profile", "stdlib"),
+                              "note": "exit 0 only proves the code ran; the asserts inside it are the actual check"})
     return s, result
 
 

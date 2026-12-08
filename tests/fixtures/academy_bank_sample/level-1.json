@@ -1,0 +1,202 @@
+{
+ "bank_id": "sample-NOT-FOR-CERTIFICATION",
+ "level": 1,
+ "version": "test",
+ "tasks": [
+  {
+   "id": "s-add",
+   "type": "task",
+   "title": "SAMPLE add",
+   "topic": "sample",
+   "brief": "SAMPLE: add(a, b) returns a + b.",
+   "entry": [
+    "add"
+   ],
+   "examples": [
+    {
+     "expr": "add(1, 2)",
+     "expect": 3
+    }
+   ],
+   "hidden": [
+    {
+     "id": "s-add-0",
+     "name": "ints",
+     "expr": "add(2, 3)",
+     "expect": 5
+    },
+    {
+     "id": "s-add-1",
+     "name": "floats",
+     "expr": "add(0.5, 0.25)",
+     "expect": 0.75
+    },
+    {
+     "id": "s-add-2",
+     "name": "negatives",
+     "expr": "add(-1, -1)",
+     "expect": -2
+    }
+   ],
+   "tol": 1e-09
+  },
+  {
+   "id": "s-rev",
+   "type": "task",
+   "title": "SAMPLE rev",
+   "topic": "sample",
+   "brief": "SAMPLE: rev(xs) returns a reversed copy of the list.",
+   "entry": [
+    "rev"
+   ],
+   "examples": [
+    {
+     "expr": "rev([1, 2])",
+     "expect": [
+      2,
+      1
+     ]
+    }
+   ],
+   "hidden": [
+    {
+     "id": "s-rev-0",
+     "name": "three",
+     "expr": "rev([1, 2, 3])",
+     "expect": [
+      3,
+      2,
+      1
+     ]
+    },
+    {
+     "id": "s-rev-1",
+     "name": "empty",
+     "expr": "rev([])",
+     "expect": []
+    },
+    {
+     "id": "s-rev-2",
+     "name": "does not mutate",
+     "expr": "(lambda x: (rev(x), x)[1])([1, 2])",
+     "expect": [
+      1,
+      2
+     ]
+    }
+   ],
+   "tol": 1e-09
+  },
+  {
+   "id": "s-square",
+   "type": "task",
+   "title": "SAMPLE square",
+   "topic": "sample",
+   "brief": "SAMPLE: square(x) returns x * x.",
+   "entry": [
+    "square"
+   ],
+   "examples": [
+    {
+     "expr": "square(2)",
+     "expect": 4
+    }
+   ],
+   "hidden": [
+    {
+     "id": "s-square-0",
+     "name": "pos",
+     "expr": "square(3)",
+     "expect": 9
+    },
+    {
+     "id": "s-square-1",
+     "name": "neg",
+     "expr": "square(-4)",
+     "expect": 16
+    },
+    {
+     "id": "s-square-2",
+     "name": "zero",
+     "expr": "square(0)",
+     "expect": 0
+    }
+   ],
+   "tol": 1e-09
+  },
+  {
+   "id": "s-words",
+   "type": "task",
+   "title": "SAMPLE words",
+   "topic": "sample",
+   "brief": "SAMPLE: words(s) counts whitespace-separated words.",
+   "entry": [
+    "words"
+   ],
+   "examples": [
+    {
+     "expr": "words('a b')",
+     "expect": 2
+    }
+   ],
+   "hidden": [
+    {
+     "id": "s-words-0",
+     "name": "spaces",
+     "expr": "words('a  b   c')",
+     "expect": 3
+    },
+    {
+     "id": "s-words-1",
+     "name": "empty",
+     "expr": "words('')",
+     "expect": 0
+    },
+    {
+     "id": "s-words-2",
+     "name": "newlines",
+     "expr": "words('a\\nb')",
+     "expect": 2
+    }
+   ],
+   "tol": 1e-09
+  },
+  {
+   "id": "s-safe_div",
+   "type": "task",
+   "title": "SAMPLE safe_div",
+   "topic": "sample",
+   "brief": "SAMPLE: safe_div(a, b) returns a / b; raises ValueError when b == 0.",
+   "entry": [
+    "safe_div"
+   ],
+   "examples": [
+    {
+     "expr": "safe_div(4, 2)",
+     "expect": 2.0
+    }
+   ],
+   "hidden": [
+    {
+     "id": "s-safe_div-0",
+     "name": "basic",
+     "expr": "safe_div(9, 3)",
+     "expect": 3.0
+    },
+    {
+     "id": "s-safe_div-1",
+     "name": "zero divisor",
+     "expr": "safe_div(1, 0)",
+     "raises": "ValueError"
+    },
+    {
+     "id": "s-safe_div-2",
+     "name": "fraction",
+     "expr": "safe_div(1, 4)",
+     "expect": 0.25
+    }
+   ],
+   "tol": 1e-09
+  }
+ ]
+}

@@ -7,7 +7,8 @@ import time
 
 from . import roles, routing, sandbox, skills as skillmod, webtool
 
-EXTRA_COMMANDS = ("/mode", "/modes", "/skills", "/skill", "/skill_save", "/skill_test", "/run", "/sites", "/models")
+EXTRA_COMMANDS = ("/mode", "/modes", "/skills", "/skill", "/skill_save", "/skill_test", "/run", "/sites", "/models",
+                  "/academy", "/الأكاديمية", "/اكاديمية")
 LAST_RUN_TTL = 3600.0
 
 HELP_AR = ("\n\nأوامر جديدة:\n"
@@ -16,7 +17,8 @@ HELP_AR = ("\n\nأوامر جديدة:\n"
            "/skill_save الاسم | المشكلة: احفظ آخر حل كوصفة (مجرَّبة بس إذا آخر كود اشتغل بالصندوق ونجح)\n"
            "/skill_test الاسم: شغّل كود الوصفة بالصندوق المعزول\n"
            "/run الكود: شغّل كود Python بالصندوق المعزول (مطفي إلا إذا OTHMAN_SANDBOX=1)\n"
-           "/sites: المواقع المسموح أقرأ منها · /models: توجيه النماذج")
+           "/sites: المواقع المسموح أقرأ منها · /models: توجيه النماذج\n"
+           "/academy: الأكاديمية: مستواي وشو ناقصني للمستوى الجاي (قراءة فقط)")
 
 
 def _code_from(text: str) -> str:
@@ -74,6 +76,47 @@ def models_text(model, lang: str) -> str:
             f"Used today: ~{st['used_today_tokens']} of {st['daily_cap_tokens']} tokens.")
 
 
+def academy_text(lang: str, *, academy=None, skills=None) -> str:
+    """Read-only academy card: the level (derived from evidence) and the last practical exam. Never runs anything."""
+    from . import academy as ac
+    ar = lang == "ar"
+    try:
+        acad = academy or ac.default_academy(runner=None)
+        if skills is not None and academy is None:
+            acad.skills = skills
+        st = acad.status()
+    except Exception as e:
+        return (f"🎓 الأكاديمية مش جاهزة على هالجهاز ({type(e).__name__}). البنك لازم يكون بـ ~/QANTS-Academy/bank"
+                if ar else f"🎓 The academy is not set up on this machine ({type(e).__name__}).")
+    cur = st["current_level"]
+    lines = [f"🎓 أكاديمية QANTS: المستوى الحالي {cur} من 8" if ar else f"🎓 QANTS Academy: level {cur} of 8"]
+    if not st["ledger_ok"]:
+        lines.append("⚠️ سجل الأدلة مكسور، وما بنعتمد أي نتيجة لحد ما ينصلح." if ar else "⚠️ The evidence ledger is broken.")
+    for lv in st["levels"]:
+        title = lv["title_ar"] if ar else lv["title_en"]
+        mark = "✅" if lv["passed"] else ("📖" if lv["n"] == cur + 1 and lv["available"] else "🔒")
+        extra = ""
+        last = lv["last"]
+        if last:
+            extra = (f" · آخر امتحان: {last['tasks_passed']}/{last['tasks']} مهمات، {last['attempts_used']} محاولة، "
+                     f"معايرة {last['brier']}" if ar else
+                     f" · last exam: {last['tasks_passed']}/{last['tasks']} tasks, {last['attempts_used']} attempts, "
+                     f"Brier {last['brier']}")
+        lines.append(f"{mark} {lv['n']}. {title}{extra}")
+    nxt = next((lv for lv in st["levels"] if lv["n"] == cur + 1), None)
+    if nxt and nxt["available"]:
+        rule = ac.level(nxt["n"]).exam
+        lines.append((f"\nالمستوى الجاي: امتحان {rule.tasks} مهمات عملية، كل مهمة بتنبني بالصندوق المعزول وبتنحكم "
+                      f"باختبارات مخفية، وإلها {rule.max_attempts} محاولات. لازم كل المهمات تنجح وثقتي تكون معايَرة.")
+                     if ar else f"\nNext: {rule.tasks} practical tasks, hidden tests, {rule.max_attempts} attempts each.")
+    elif nxt:
+        lines.append(f"\nالمستوى {nxt['n']} بيفتح بالمرحلة {nxt['phase']}." if ar else
+                     f"\nLevel {nxt['n']} opens in phase {nxt['phase']}.")
+    lines.append("\nالمستوى بينحسب من الأدلة بس، مش من كلامي. الامتحانات بتنعمل من الكمبيوتر." if ar else
+                 "\nThe level comes from evidence only. Exams run on the PC.")
+    return "\n".join(lines)
+
+
 class ExtrasMixin:
     """Mixed into TelegramBot. Needs self.api, self.history, self.assistant."""
 
@@ -103,10 +146,11 @@ class ExtrasMixin:
             else:
                 lines = [("مكتبة المهارات:" if ar else "Skills library:")]
                 for s in items[:40]:
-                    mark = "✅" if s.tested else "🧪"
-                    lines.append(f"{mark} {s.name}: {s.problem[:80]}")
-                lines.append("✅ مجرَّبة بالصندوق · 🧪 مش مجرَّبة. /skill الاسم للتفاصيل." if ar else
-                             "✅ tested in the sandbox · 🧪 not tested. /skill name for details.")
+                    mark = {"TESTED": "✅", "FAILED": "❌", "LEARNED": "📘"}.get(s.status, "🧪")
+                    lines.append(f"{mark} {s.name} [{s.status}]: {s.problem[:80]}")
+                lines.append("✅ مجرَّبة بالصندوق · ❌ فشلت · 🧪 مش مجرَّبة · 📘 معرفة بلا كود. /skill الاسم للتفاصيل."
+                             if ar else "✅ tested in the sandbox · ❌ failed · 🧪 not tested · 📘 knowledge, no code. "
+                             "/skill name for details.")
                 say("\n".join(lines))
         elif cmd == "/skill":
             s = self._skills().get(rest.strip()) if rest.strip() else None
@@ -117,6 +161,8 @@ class ExtrasMixin:
             say(self._skill_test(rest.strip(), lang))
         elif cmd == "/run":
             say(self._run_code(cid, _code_from(rest), lang))
+        elif cmd in ("/academy", "/الأكاديمية", "/اكاديمية"):
+            say(academy_text(lang, skills=self._skills()))
         return True
 
     def _run_code(self, cid: int, code: str, lang: str) -> str:
@@ -174,6 +220,7 @@ class ExtrasMixin:
             s, r = skillmod.test_skill(self._skills(), name)
         except skillmod.SkillError as e:
             return str(e)
-        head = (f"✅ الوصفة «{s.name}» صارت مجرَّبة." if s.tested else f"❌ الوصفة «{s.name}» ضلّت مش مجرَّبة.") if ar \
-            else (f"✅ «{s.name}» is now tested." if s.tested else f"❌ «{s.name}» stays untested.")
+        head = (f"✅ الوصفة «{s.name}» صارت مجرَّبة (TESTED)." if s.tested else
+                f"❌ الوصفة «{s.name}» فشلت بالصندوق (FAILED). صلّح الكود وجرّب مرة ثانية.") if ar \
+            else (f"✅ «{s.name}» is now TESTED." if s.tested else f"❌ «{s.name}» FAILED in the sandbox.")
         return head + "\n" + sandbox.format_result(r, lang)

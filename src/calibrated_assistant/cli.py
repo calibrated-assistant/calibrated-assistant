@@ -7,6 +7,8 @@
   calibrated-assistant ingest RUN_DIR             reflect: write a saved, scored run into long-term memory
   calibrated-assistant report RUN_DIR             render a markdown report from a saved run
   calibrated-assistant ui                         local web UI on 127.0.0.1 (no ledger buttons)
+  calibrated-assistant academy ACTION ...          QANTS Agent Academy (docs/ACADEMY_SPEC.md): curriculum, status,
+                                                  study, skill-test, exam, analyze, reverify, promote, verify-ledger
   calibrated-assistant telegram                   Telegram chat bot (read-only; token from OTHMAN_TELEGRAM_BOT_TOKEN; scripts/telegram_bot.sh)
 """
 from __future__ import annotations
@@ -172,6 +174,97 @@ def cmd_report(cfg, a) -> int:
     return 0
 
 
+def cmd_academy(cfg, a) -> int:
+    """The academy never submits anything to Mizan; see docs/ACADEMY_SPEC.md."""
+    from . import academy as ac, certify
+    act = a.action
+    if act == "curriculum":
+        for lv in ac.CURRICULUM:
+            print(f"{lv.n}. {lv.title_en} / {lv.title_ar}  (phase {lv.phase}; needs {', '.join(lv.needs)})")
+            print(f"   topics: {', '.join(lv.objectives)}")
+            if lv.exam:
+                print(f"   exam: {lv.exam.tasks} practical tasks, hidden tests, {lv.exam.max_attempts} attempts each, "
+                      f"pass ratio {lv.exam.min_pass_ratio}, Brier <= {lv.exam.max_brier}")
+            if lv.projects:
+                print(f"   projects: {', '.join(lv.projects)}")
+        return 0
+    if act == "host":
+        print(f"this machine's id: {certify.machine_id()}")
+        print("on the owner's PC only: set OTHMAN_ACADEMY_OWNER_HOST to this value in settings.json")
+        return 0
+    acad = ac.default_academy()
+    if act == "verify-ledger":
+        ok, bad = acad.ledger.verify()
+        print(f"ledger {'OK' if ok else f'BROKEN at record {bad}'}: {acad.ledger.path} ({len(acad.ledger.records())} records)")
+        return 0 if ok else 1
+    if act == "status":
+        st = acad.status()
+        print(f"current level: {st['current_level']}  (derived from evidence)  ledger: "
+              f"{'OK' if st['ledger_ok'] else 'BROKEN'}")
+        for lv in st["levels"]:
+            mark = "PASSED" if lv["passed"] else ("open" if lv["available"] else f"phase {lv['phase']}")
+            last = lv["last"]
+            print(f"{lv['n']}. {lv['title_en']}: {mark}; exams {lv['exams']}"
+                  + (f", last {last['tasks_passed']}/{last['tasks']} tasks in {last['attempts_used']} attempts, "
+                     f"Brier {last['brier']}" if last else ""))
+            if not lv["passed"] and lv["available"]:
+                for r in lv["reasons"]:
+                    print(f"     - {r}")
+        return 0
+    if act == "study":
+        print(acad.record_study(int(a.args[0]), " ".join(a.args[1:]), a.source or [])["id"])
+        return 0
+    if act == "skill-test":
+        s, r = acad.skill_test(" ".join(a.args))
+        from . import sandbox, skills as skmod
+        print(skmod.status_label(s.status, "en"))
+        print(sandbox.format_result(r, "en"))
+        return 0 if s.tested else 1
+    if act == "exam":
+        model = _model(cfg)
+        ex = acad.take_exam(int(a.args[0]), ac.model_solver(model), model_name=ac.model_name(model), seed=a.seed,
+                            host=certify.machine_id())
+        r = ex["result"]
+        print(f"{ex['id']}: {'PASSED' if r['passed'] else 'FAILED'}  tasks {r['tasks_passed']}/{r['tasks']}  "
+              f"attempts {r['attempts_used']}  first-try {r['first_try_passes']}  Brier {r['brier']}")
+        for t in ex["evidence"]["tasks"]:
+            print(f"  {'PASS' if t['passed'] else 'FAIL'} {t['task']}: {t['final_tests']} hidden tests, "
+                  f"{t['attempts']} attempt(s)")
+        if not r["passed"]:
+            print(f"next: calibrated-assistant academy analyze {ex['id']}")
+        return 0 if r["passed"] else 1
+    if act == "analyze":
+        r = acad.analyze(a.args[0])
+        print(json.dumps(r["result"], ensure_ascii=False, indent=1))
+        print(json.dumps(r["evidence"], ensure_ascii=False, indent=1))
+        return 0
+    if act == "reverify":
+        r = acad.reverify(a.args[0])
+        print(json.dumps(r["result"], ensure_ascii=False))
+        return 0 if r["result"]["match"] else 1
+    if act == "promote":
+        r = acad.promote(int(a.args[0]))
+        print(f"{r['id']}: level {a.args[0]} passed; evidence {', '.join(r['refs'])}")
+        return 0
+    if act == "certify":
+        model = _model(cfg)
+        n, host, name = int(a.args[0]), certify.owner_host(), ac.model_name(model)
+        problems, _ = certify.check(acad, n, expected_model=name, host=host)
+        if problems:                                    # show what is missing before asking for any approval
+            raise certify.CertError("cannot certify:\n- " + "\n- ".join(problems))
+        approval = certify.confirm_on_terminal(n, host)   # the owner types the phrase at this machine's keyboard
+        cert = certify.issue(acad, n, expected_model=name, host=host, approval=approval,
+                             out_dir=acad.ledger.path.parent / "certificates")
+        print(json.dumps(cert, ensure_ascii=False, indent=1))
+        return 0
+    if act == "verify-cert":
+        cert = json.loads(Path(a.args[0]).read_text(encoding="utf-8"))
+        res = certify.verify(cert, acad)
+        print("certificate OK" if res["ok"] else "certificate NOT valid:\n- " + "\n- ".join(res["problems"]))
+        return 0 if res["ok"] else 1
+    raise ac.AcademyError(f"unknown academy action {act!r}")
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="calibrated-assistant", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -198,6 +291,13 @@ def main(argv: list[str] | None = None) -> int:
     ui.add_argument("--host", default="127.0.0.1")
     ui.add_argument("--port", type=int, default=8765)
     ui.set_defaults(fn=cmd_ui)
+    ac_p = sub.add_parser("academy", help="QANTS Agent Academy (never submits to Mizan)")
+    ac_p.add_argument("action", choices=("curriculum", "host", "status", "study", "skill-test", "exam", "analyze",
+                                         "reverify", "promote", "certify", "verify-cert", "verify-ledger"))
+    ac_p.add_argument("args", nargs="*")
+    ac_p.add_argument("--seed", type=int)
+    ac_p.add_argument("--source", action="append", help="study: a source id (repeatable)")
+    ac_p.set_defaults(fn=cmd_academy)
     sub.add_parser("telegram", help="Othman as a Telegram bot (long polling, read-only, one paired owner)").set_defaults(fn=cmd_telegram)
     a = p.parse_args(argv)
     _setup_logging(a.verbose)
