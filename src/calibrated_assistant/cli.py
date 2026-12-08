@@ -248,8 +248,13 @@ def cmd_academy(cfg, a) -> int:
         return 0
     if act == "certify":
         model = _model(cfg)
-        cert = certify.issue(acad, int(a.args[0]), expected_model=ac.model_name(model), host=certify.owner_host(),
-                             owner_approval=a.approve, out_dir=acad.ledger.path.parent / "certificates")
+        n, host, name = int(a.args[0]), certify.owner_host(), ac.model_name(model)
+        problems, _ = certify.check(acad, n, expected_model=name, host=host)
+        if problems:                                    # show what is missing before asking for any approval
+            raise certify.CertError("cannot certify:\n- " + "\n- ".join(problems))
+        approval = certify.confirm_on_terminal(n, host)   # the owner types the phrase at this machine's keyboard
+        cert = certify.issue(acad, n, expected_model=name, host=host, approval=approval,
+                             out_dir=acad.ledger.path.parent / "certificates")
         print(json.dumps(cert, ensure_ascii=False, indent=1))
         return 0
     if act == "verify-cert":
@@ -292,7 +297,6 @@ def main(argv: list[str] | None = None) -> int:
     ac_p.add_argument("args", nargs="*")
     ac_p.add_argument("--seed", type=int)
     ac_p.add_argument("--source", action="append", help="study: a source id (repeatable)")
-    ac_p.add_argument("--approve", action="store_true", help="certify: the owner's explicit approval")
     ac_p.set_defaults(fn=cmd_academy)
     sub.add_parser("telegram", help="Othman as a Telegram bot (long polling, read-only, one paired owner)").set_defaults(fn=cmd_telegram)
     a = p.parse_args(argv)

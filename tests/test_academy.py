@@ -19,9 +19,10 @@ from calibrated_assistant import sandbox
 from calibrated_assistant import skills as sk
 
 SAMPLE = Path(__file__).parent / "fixtures" / "academy_bank_sample"
+GEN = Path(__file__).parent / "fixtures" / "academy_bank_gen"
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX sandbox limits path")
 MODEL = "api.groq.com:openai/gpt-oss-120b"
-HOST = "a1b2c3d4e5f6a7b8"
+HOST = certify.machine_id()          # the tests run "on the owner's machine"
 
 GOOD = {"s-add": "def add(a, b):\n    return a + b\n",
         "s-rev": "def rev(xs):\n    return list(reversed(xs))\n",
@@ -52,7 +53,7 @@ def learner(task, history):
     """Wrong first, then reads the feedback (test names only) and fixes the code."""
     if not history:
         return {"diagnosis": "first attempt", "fix": "", "code": BUGGY[task["id"]], "p_pass": 0.3}
-    names = [f["name"] for f in history[-1]["failed"]]
+    names = [f["test"] for f in history[-1]["failed"]]
     return {"diagnosis": f"tests {names} failed: my logic was wrong", "fix": "rewrote the function",
             "code": GOOD[task["id"]], "p_pass": 0.85}
 
@@ -61,13 +62,13 @@ def stubborn(task, history):
     return {"diagnosis": "", "fix": "", "code": BUGGY[task["id"]], "p_pass": 0.95}
 
 
-@pytest.fixture
-def env(tmp_path):
+@pytest.fixture(params=["fixed", "generated"])
+def env(tmp_path, request):
     bank = tmp_path / "bank"
-    shutil.copytree(SAMPLE, bank)
+    shutil.copytree(SAMPLE if request.param == "fixed" else GEN, bank)
     ledger = ev.Ledger(tmp_path / "data" / "academy" / "ledger.jsonl")
     store = sk.SkillStore(tmp_path / "data" / "skills", seeds=False)
-    return ac.Academy(ledger, store, ac.ExamBank(bank), runner=run), bank / "level-1.json"
+    return ac.Academy(ledger, store, ac.ExamBank(bank), runner=run), ac.ExamBank(bank).path(1)
 
 
 # ------------------------------------------------------------------ the ledger (condition 3)
@@ -186,6 +187,39 @@ def test_hidden_tests_are_judged_outside_the_sandbox():
     assert ac.run_tests(BUGGY["s-safe_div"], raises, runner=run)["tests"][0]["error"] == "wrong_exception"
 
 
+@posix_only
+def test_generated_bank_new_values_every_exam_same_for_reverify(tmp_path):
+    bank = ac.ExamBank(GEN)
+    one, again, two = (bank.load(1, seed=s, runner=run) for s in (7, 7, 8))
+    assert json.dumps(one["tasks"]) == json.dumps(again["tasks"]) and one["generated"]
+    assert json.dumps(one["tasks"]) != json.dumps(two["tasks"])
+    with pytest.raises(ac.AcademyError, match="sandbox"):
+        bank.load(1, seed=1)
+
+
+def test_public_error_reveals_no_expectation_and_no_custom_names():
+    assert ac.public_error("wrong_value") == ac.public_error("no_exception") == ac.public_error("wrong_exception") \
+        == "wrong_result"
+    assert ac.public_error("exception:ZeroDivisionError") == "exception:ZeroDivisionError"
+    assert ac.public_error("exception:Inputs_3_4_5") == "exception:custom"
+
+
+@posix_only
+def test_code_that_prints_the_hidden_tests_cannot_send_them_back(env):
+    a, _ = env
+    seen = []
+
+    def exfiltrate(task, history):
+        seen.append(json.dumps(history))
+        leak = ("import sys\nsys.stderr.write(open('snippet.py').read())\nprint(open('snippet.py').read())\n"
+                "class Leak(Exception): pass\n")
+        return {"code": leak + "def " + task["entry"][0] + "(*a):\n    raise Leak()\n", "p_pass": 0.1}
+    a.take_exam(1, exfiltrate, model_name=MODEL, seed=9, host=HOST)
+    hidden = a.bank.load(1, seed=9, runner=run)["tasks"]
+    assert len(seen) > 1 and all(t["expr"] not in h for h in seen for task in hidden for t in task["hidden"])
+    assert all("exception:custom" in h or "wrong_result" in h or h == "[]" for h in seen)
+
+
 # ------------------------------------------------------------------ attempts: build, test, diagnose, fix
 
 @posix_only
@@ -197,13 +231,16 @@ def test_every_attempt_is_recorded_with_code_tests_diagnosis_and_fix(env):
         seen.append(json.dumps(history))
         return learner(task, history)
     ex = a.take_exam(1, spy, model_name=MODEL, seed=1, host=HOST)
+    hidden = a.bank.load(1, seed=1, runner=run)["tasks"]
+    assert all(test["expr"] not in h for h in seen for task in hidden for test in task["hidden"])
     assert ex["result"]["passed"] and ex["result"]["tasks_passed"] == 4 and ex["result"]["attempts_used"] == 8
-    hidden = json.loads(bank.read_text())["tasks"]
-    for h in seen:                                     # feedback = test names + error classes, never the tests
-        assert all(test["expr"] not in h for task in hidden for test in task["hidden"])
+    for h in seen:                     # feedback = generic test numbers + error types: no names, inputs, outputs
+        assert "secret name" not in h and "SAMPLE" not in h.replace("SAMPLE: ", "")
         for item in json.loads(h):
-            assert set(item) == {"attempt", "code", "passed", "total", "failed", "stderr_tail"}
-            assert all(set(f) == {"name", "error"} for f in item["failed"])
+            assert set(item) == {"attempt", "code", "passed", "total", "failed"}
+            for f in item["failed"]:
+                assert set(f) == {"test", "error"} and f["test"].startswith("test_case_")
+                assert f["error"] in ("wrong_result", "crash", "timeout", "no_code") or f["error"].startswith("exception:")
     atts = [a.ledger.get(r) for r in ex["refs"]]
     assert [x["inputs"]["attempt"] for x in atts] == [1, 2] * 4
     second = atts[1]
@@ -223,18 +260,23 @@ def test_pass_means_hidden_tests_pass_within_the_attempt_budget(env):
         a.take_exam(1, good_solver, model_name=MODEL, host=HOST)
     an = a.analyze(ex["id"])
     assert an["result"]["failed_tasks"] == 4 and any("without a diagnosis" in p for p in an["result"]["plan"])
-    assert any("calibration" in p for p in an["result"]["plan"])
+    assert all("test_case_" in k for k in an["evidence"]["failing_tests_by_name"])
     assert "expect" not in json.dumps(an["evidence"])
 
 
 @posix_only
-def test_correct_code_with_wild_confidence_still_fails_calibration(env):
+def test_calibration_is_cumulative_and_binding_only_from_12_tasks(env):
     a, _ = env
 
     def underconfident(task, history):
         return {**good_solver(task, history), "p_pass": 0.0}
-    ex = a.take_exam(1, underconfident, model_name=MODEL, seed=3, host=HOST)
-    assert ex["result"]["tasks_passed"] == 4 and ex["result"]["brier"] == 1.0 and not ex["result"]["passed"]
+    results = [a.take_exam(1, underconfident, model_name=MODEL, seed=s, host=HOST)["result"] for s in (3, 4, 5)]
+    assert [r["calibration"]["tasks"] for r in results] == [4, 8, 12]
+    assert [r["calibration"]["enforced"] for r in results] == [False, False, True]
+    assert results[0]["passed"] and results[1]["passed"]          # 4 and 8 tasks: too little evidence to judge
+    assert not results[2]["passed"] and results[2]["calibration"]["brier"] == 1.0   # 12 tasks: now it binds
+    other = a.calibration(1, "another-model")
+    assert other["tasks"] == 0                                    # per model
 
 
 # ------------------------------------------------------------------ levels (condition 1)
@@ -279,15 +321,15 @@ def test_full_loop_pass_reverify_promote_and_rotation(env):
 def test_reverify_refuses_a_changed_bank(env):
     a, bank = env
     ex = a.take_exam(1, good_solver, model_name=MODEL, seed=1, host=HOST)
-    bank.write_text(bank.read_text().replace("SAMPLE: add", "SAMPLE: Add"))
+    bank.write_text(bank.read_text().replace("SAMPLE", "SAMPLE "))
     with pytest.raises(ac.AcademyError, match="bank changed"):
         a.reverify(ex["id"])
     assert not a.gate(1).passed
 
 
+@posix_only
 def test_an_outage_records_nothing_and_the_stub_is_refused(env):
     a, _ = env
-    a.runner = lambda code: FakeRun(False)
     n = len(a.ledger.records())
 
     def down(task, history):
@@ -301,35 +343,77 @@ def test_an_outage_records_nothing_and_the_stub_is_refused(env):
 
 # ------------------------------------------------------------------ certificates (condition 5)
 
-@posix_only
-def test_certificate_only_from_an_independent_exam_on_the_owners_machine(env, tmp_path):
-    a, _ = env
-    with pytest.raises(certify.CertError, match="approval"):
-        certify.issue(a, 1, expected_model=MODEL, host=HOST, owner_approval=False)
-    with pytest.raises(certify.CertError, match="level 1"):
-        certify.issue(a, 1, expected_model=MODEL, host=HOST, owner_approval=True)       # no exam yet
+def approve(level, host=None):
+    host = host or HOST
+    return certify.confirm_on_terminal(level, host, input_fn=lambda _p: certify.approval_phrase(level, host),
+                                       isatty=lambda: True, out=lambda *_: None)
 
-    a.take_exam(1, good_solver, model_name="oracle", seed=1, host=HOST)                  # a fake model passes...
-    with pytest.raises(certify.CertError, match="not Othman's model"):
-        certify.issue(a, 1, expected_model=MODEL, host=HOST, owner_approval=True)       # ...but cannot certify
 
-    other = ac.Academy(ev.Ledger(tmp_path / "l2.jsonl"), a.skills, a.bank, runner=run)
-    other.take_exam(1, good_solver, model_name=MODEL, seed=1, host="someone-elses-pc")
+def three_exams(acad, model=MODEL, host=HOST):
+    for s in (11, 12, 13):                            # 12 tasks: enough calibration evidence
+        assert acad.take_exam(1, learner, model_name=model, seed=s, host=host)["result"]["passed"]
+
+
+def test_approval_only_by_hand_at_an_interactive_terminal_on_the_owners_machine():
+    with pytest.raises(certify.CertError, match="interactive terminal"):
+        certify.confirm_on_terminal(1, HOST, input_fn=lambda _p: "x", isatty=lambda: False)     # Telegram, MCP, cron
     with pytest.raises(certify.CertError, match="owner's machine"):
-        certify.issue(other, 1, expected_model=MODEL, host=HOST, owner_approval=True)
-    with pytest.raises(certify.CertError, match="OWNER_HOST"):
-        certify.issue(other, 1, expected_model=MODEL, host="", owner_approval=True)
+        certify.confirm_on_terminal(1, "0000000000000000", input_fn=lambda _p: "x", isatty=lambda: True)
+    with pytest.raises(certify.CertError, match="did not match"):
+        certify.confirm_on_terminal(1, HOST, input_fn=lambda _p: "yes", isatty=lambda: True, out=lambda *_: None)
+    ok = approve(1)
+    assert ok.level == 1 and ok.host == HOST
 
-    good = ac.Academy(ev.Ledger(tmp_path / "l3.jsonl"), a.skills, a.bank, runner=run)
-    good.take_exam(1, learner, model_name=MODEL, seed=1, host=HOST)
-    cert = certify.issue(good, 1, expected_model=MODEL, host=HOST, owner_approval=True, out_dir=tmp_path / "certs")
+
+@posix_only
+def test_certificate_needs_real_model_owner_machine_calibration_and_hand_approval(env, tmp_path):
+    a, _ = env
+    forged = certify.OwnerApproval(1, HOST, __import__("time").time(), "made-up")
+    with pytest.raises(certify.CertError, match="typed on his own machine"):
+        certify.issue(a, 1, expected_model=MODEL, host=HOST, approval=forged)
+    with pytest.raises(certify.CertError, match="level 1"):
+        certify.issue(a, 1, expected_model=MODEL, host=HOST, approval=approve(1))         # no exam yet
+
+    fake = ac.Academy(ev.Ledger(tmp_path / "f.jsonl"), a.skills, a.bank, runner=run)
+    three_exams(fake, model="oracle")
+    with pytest.raises(certify.CertError, match="not Othman's model"):
+        certify.issue(fake, 1, expected_model=MODEL, host=HOST, approval=approve(1))
+
+    other = ac.Academy(ev.Ledger(tmp_path / "o.jsonl"), a.skills, a.bank, runner=run)
+    three_exams(other, host="someone-elses-pc")
+    with pytest.raises(certify.CertError, match="owner's machine"):
+        certify.issue(other, 1, expected_model=MODEL, host=HOST, approval=approve(1))
+
+    short = ac.Academy(ev.Ledger(tmp_path / "s.jsonl"), a.skills, a.bank, runner=run)
+    short.take_exam(1, learner, model_name=MODEL, seed=11, host=HOST)                     # passed, but 4 tasks only
+    with pytest.raises(certify.CertError, match="at least 12"):
+        certify.issue(short, 1, expected_model=MODEL, host=HOST, approval=approve(1))
+
+    good = ac.Academy(ev.Ledger(tmp_path / "g.jsonl"), a.skills, a.bank, runner=run)
+    three_exams(good)
+    ok = approve(1)
+    cert = certify.issue(good, 1, expected_model=MODEL, host=HOST, approval=ok, out_dir=tmp_path / "certs")
     assert cert["cert_id"].startswith("QANTS-AGT-") and (tmp_path / "certs" / f"{cert['cert_id']}.json").is_file()
     lv = cert["levels"][0]
-    assert lv["tasks_passed"] == "4/4" and lv["attempts_used"] == 8 and lv["first_try_passes"] == 0
-    assert good.ledger.records("cert_issued")[-1]["result"]["cert_sha256"] == cert["cert_sha256"]
+    assert lv["tasks_passed"] == "4/4" and lv["calibration"]["tasks"] == 12 and lv["calibration"]["brier"] < 0.2
     assert certify.verify(cert, good)["ok"]
-    forged = {**cert, "level": 8}
-    assert not certify.verify(forged, good)["ok"]
+    assert not certify.verify({**cert, "level": 8}, good)["ok"]
+    with pytest.raises(certify.CertError, match="typed on his own machine"):
+        certify.issue(good, 1, expected_model=MODEL, host=HOST, approval=ok)              # one approval, one cert
+
+
+def test_telegram_mcp_and_web_cannot_reach_certificates():
+    src = Path(ac.__file__).parent
+    for name in ("telegram_bot.py", "tg_extras.py", "ui.py", "mcp_server.py", "web.py", "taskrun.py", "tasks.py"):
+        code = (src / name).read_text(encoding="utf-8")
+        tree = ast.parse(code)
+        mods = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                mods |= {x.name for x in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                mods |= {node.module or ""} | {x.name for x in node.names}
+        assert "certify" not in mods and "confirm_on_terminal" not in code and "OwnerApproval" not in code, name
 
 
 def test_machine_id_is_hashed_and_stable():

@@ -23,6 +23,7 @@ evidence on every call. Nothing here talks to Mizan.
 """
 from __future__ import annotations
 
+import builtins
 import json
 import logging
 import math
@@ -53,7 +54,8 @@ class ExamRule:
     tasks: int = 4                    # practical tasks per exam form
     max_attempts: int = 3             # attempt budget per task
     min_pass_ratio: float = 1.0       # share of tasks that must pass (1.0 = all)
-    max_brier: float = 0.20           # calibration of p_pass over every attempt
+    max_brier: float = 0.20           # calibration of p_pass over ALL the level's attempts (cumulative) ...
+    calibration_min_tasks: int = 12   # ... and only a pass condition once at least this many tasks were attempted
 
 
 @dataclass(frozen=True)
@@ -150,26 +152,54 @@ def _check_task(t: dict) -> None:
         ids.add(h["id"])
 
 
+_GEN_TAIL = """
+
+import json as _qj
+print({marker!r} + _qj.dumps(build({seed})))
+"""
+
+
 class ExamBank:
+    """A level's bank is either a GENERATOR (level-<n>.py: `build(seed) -> bank`, the preferred form: every exam gets
+    new values and conditions for the same skills) or a fixed file (level-<n>.json). A generator runs inside the
+    sandbox, never in Othman's process, and is deterministic for a seed, so any exam can be regenerated exactly."""
+
     def __init__(self, root: Path | str):
         self.root = Path(root)
 
     def path(self, n: int) -> Path:
-        return self.root / f"level-{n}.json"
+        gen = self.root / f"level-{n}.py"
+        return gen if gen.is_file() else self.root / f"level-{n}.json"
 
     def fingerprint(self, n: int) -> str | None:
         p = self.path(n)
         return ev.sha256(p.read_bytes()) if p.is_file() else None
 
-    def load(self, n: int) -> dict:
+    def load(self, n: int, *, seed: int = 0, runner=None) -> dict:
         p = self.path(n)
         if not p.is_file():
-            raise AcademyError(f"no task bank for level {n} (expected {p.name} in the bank folder)")
+            raise AcademyError(f"no task bank for level {n} (expected level-{n}.py or level-{n}.json in the bank folder)")
         raw = p.read_bytes()
-        try:
-            bank = json.loads(raw.decode("utf-8"))
-        except ValueError as e:
-            raise AcademyError(f"the level {n} bank is not valid JSON ({e})") from e
+        if p.suffix == ".py":
+            if runner is None:
+                raise AcademyError("a generated bank needs the sandbox (set OTHMAN_SANDBOX=1)")
+            marker = "@@QANTS-GEN-" + secrets.token_hex(8) + "@@"
+            r = runner(raw.decode("utf-8") + _GEN_TAIL.format(marker=marker, seed=int(seed)))
+            line = next((ln for ln in reversed(str(getattr(r, "stdout", "") or "").splitlines())
+                         if ln.startswith(marker)), None)
+            if line is None:
+                raise AcademyError(f"the level {n} generator failed: {str(getattr(r, 'stderr', '') or '')[-300:]}")
+            try:
+                bank = json.loads(line[len(marker):])
+            except ValueError as e:
+                raise AcademyError(f"the level {n} generator printed invalid JSON ({e})") from e
+            bank["generated"] = True
+        else:
+            try:
+                bank = json.loads(raw.decode("utf-8"))
+            except ValueError as e:
+                raise AcademyError(f"the level {n} bank is not valid JSON ({e})") from e
+            bank["generated"] = False
         tasks = bank.get("tasks") or []
         seen = set()
         for t in tasks:
@@ -177,7 +207,7 @@ class ExamBank:
             if t["id"] in seen:
                 raise AcademyError(f"duplicate bank task id {t['id']}")
             seen.add(t["id"])
-        bank["tasks"], bank["fingerprint"] = tasks, ev.sha256(raw)
+        bank["tasks"], bank["fingerprint"], bank["seed"] = tasks, ev.sha256(raw), int(seed)
         return bank
 
 
@@ -254,12 +284,27 @@ def run_tests(code: str, tests: list[dict], *, runner, tol: float = 1e-9) -> dic
             "tests": results}
 
 
+_BUILTIN_EXC = {k for k, v in vars(builtins).items() if isinstance(v, type) and issubclass(v, BaseException)}
+
+
+def public_error(err: str) -> str:
+    """The error TYPE only, in words that cannot carry data: a wrong result never says what was expected, and an
+    exception name is shown only when it is a built-in one (a custom class name could smuggle test inputs out)."""
+    if err in ("crash", "timeout", "no_code"):
+        return err
+    if err.startswith("exception:"):
+        name = err.split(":", 1)[1]
+        return f"exception:{name}" if name in _BUILTIN_EXC else "exception:custom"
+    return "wrong_result"            # wrong_value, no_exception, wrong_exception: all look the same from outside
+
+
 def feedback_for(attempt: dict) -> dict:
-    """What Othman is told after a failed attempt: test NAMES and error classes, never inputs or expected values."""
+    """What Othman is told after a failed attempt: generic test numbers and error types. Never the test names,
+    inputs, expected values, or the run's output (his own code could print the hidden inputs there)."""
     return {"attempt": attempt["n"], "code": attempt["code"],
             "passed": attempt["tests"]["passed"], "total": attempt["tests"]["total"],
-            "failed": [{"name": t["name"], "error": t["error"]} for t in attempt["tests"]["tests"] if not t["ok"]],
-            "stderr_tail": attempt["tests"].get("stderr_tail", "")[-400:]}
+            "failed": [{"test": f"test_case_{i}", "error": public_error(t["error"])}
+                       for i, t in enumerate(attempt["tests"]["tests"], 1) if not t["ok"]]}
 
 
 def _p(x) -> float | None:
@@ -419,9 +464,9 @@ class Academy:
             raise AcademyError("no task bank folder")
         if self.runner is None:
             raise AcademyError("practical exams need the sandbox (set OTHMAN_SANDBOX=1)")
-        bank = self.bank.load(n)
         rule = lv.exam
         seed = secrets.randbelow(2 ** 31) if seed is None else int(seed)
+        bank = self.bank.load(n, seed=seed, runner=self.runner)
         avoid = set(past[-1]["inputs"].get("task_ids", [])) if past else set()
         form = self._form(bank, rule, seed, avoid)
 
@@ -436,7 +481,7 @@ class Academy:
                                "nothing was recorded, try again later")
 
         base_inputs = {"level": n, "bank_id": bank.get("bank_id"), "bank_version": bank.get("version"),
-                       "bank_fp": bank["fingerprint"], "host": host}
+                       "bank_fp": bank["fingerprint"], "generated": bank["generated"], "host": host}
         sbx = {"timeout_s": 60, "memory_mb": 512, "network": "blocked", "env": "empty", "files": "temp folder only"}
         att_refs, tasks_out, probs, outcomes = [], [], [], []
         for t, attempts in solved:
@@ -463,21 +508,42 @@ class Academy:
         passed_tasks = sum(1 for x in tasks_out if x["passed"])
         ratio = passed_tasks / len(tasks_out)
         b = round(brier(probs, outcomes), 4)
-        passed = ratio >= rule.min_pass_ratio and b <= rule.max_brier
+        cal = self.calibration(n, model_name)            # this exam's attempts are already in the ledger above
+        cal_ok = cal["tasks"] < rule.calibration_min_tasks or cal["brier"] <= rule.max_brier
+        passed = ratio >= rule.min_pass_ratio and cal_ok
         return self.ledger.append(
             "exam_attempt", lv.subject,
             inputs={**base_inputs, "task_ids": [t["id"] for t, _ in solved], "seed": seed,
                     "exam_no": len(past) + 1, "rule": {"tasks": rule.tasks, "max_attempts": rule.max_attempts,
-                                                       "min_pass_ratio": rule.min_pass_ratio, "max_brier": rule.max_brier}},
+                                                       "min_pass_ratio": rule.min_pass_ratio, "max_brier": rule.max_brier,
+                                                       "calibration_min_tasks": rule.calibration_min_tasks}},
             model=model_name,
             result={"passed": passed, "tasks_passed": passed_tasks, "tasks": len(tasks_out), "pass_ratio": round(ratio, 4),
                     "attempts_used": total_attempts, "brier": b, "first_try_passes": sum(1 for x in tasks_out
-                                                                                        if x["passed"] and x["attempts"] == 1)},
+                                                                                        if x["passed"] and x["attempts"] == 1),
+                    "calibration": {**cal, "enforced": cal["tasks"] >= rule.calibration_min_tasks, "ok": cal_ok}},
             evidence={"tasks": tasks_out, "attempt_refs": att_refs},
             limits={"grader": "hidden tests judged by plain code on the host; no language model grades anything",
-                    "calibration": "Brier of the model's p_pass against the real outcome of every attempt",
+                    "calibration": "Brier of the model's p_pass against the real outcome of every attempt; the pass "
+                                   "condition uses all of this level's attempts by this model, and only from "
+                                   f"{rule.calibration_min_tasks} tasks on (fewer is too little evidence)",
                     "not_covered": "design judgement and defence (phase 3 panel)"},
             refs=att_refs)
+
+    def calibration(self, n: int, model_name: str, *, extra=None) -> dict:
+        """Cumulative calibration of one model on one level: every recorded attempt (+ `extra` not yet recorded)."""
+        probs, outcomes, tasks = [], [], set()
+        for r in self.ledger.records("task_attempt", f"level-{n}"):
+            if r["model"] != model_name:
+                continue
+            p = r["result"].get("p_pass")
+            probs.append(0.5 if p is None else p)
+            outcomes.append(bool(r["result"]["all_passed"]))
+            tasks.add((r["inputs"].get("seed"), r["inputs"]["task"]))
+        n_tasks = len(tasks)
+        if extra:
+            probs, outcomes, n_tasks = probs + list(extra[0]), outcomes + list(extra[1]), n_tasks + extra[2]
+        return {"tasks": n_tasks, "attempts": len(probs), "brier": round(brier(probs, outcomes), 4) if probs else None}
 
     def analyze(self, exam_id: str) -> dict:
         """After a failed exam: where it failed, how his own diagnoses went, what to practise. Never reveals tests."""
@@ -490,9 +556,10 @@ class Academy:
         failed_tasks = [t for t in ex["evidence"]["tasks"] if not t["passed"]]
         by_test, fixed_after_feedback, diag_missing = {}, 0, 0
         for a in atts:
-            for t in a["evidence"]["tests"]:
+            for i, t in enumerate(a["evidence"]["tests"], 1):
                 if not t["ok"]:
-                    by_test[t["name"]] = by_test.get(t["name"], 0) + 1
+                    key = f"{a['inputs']['task']} test_case_{i} ({public_error(t['error'])})"
+                    by_test[key] = by_test.get(key, 0) + 1
             if a["inputs"]["attempt"] > 1:
                 if a["result"]["all_passed"]:
                     fixed_after_feedback += 1
@@ -500,8 +567,9 @@ class Academy:
                     diag_missing += 1
         res = ex["result"]
         plan = [f"practise: {t['topic'] or t['task']} (failed after {t['attempts']} attempts)" for t in failed_tasks]
-        plan += [f"recurring failing test: «{name}» ×{c}" for name, c in sorted(by_test.items(), key=lambda x: -x[1])[:6]]
-        if res["brier"] > ex["inputs"]["rule"]["max_brier"]:
+        plan += [f"recurring failing test: {name} ×{c}" for name, c in sorted(by_test.items(), key=lambda x: -x[1])[:6]]
+        cal = res.get("calibration") or {}
+        if cal.get("brier") is not None and cal["brier"] > ex["inputs"]["rule"]["max_brier"]:
             plan.append("calibration: p_pass was far from reality; state lower confidence before you have evidence")
         if diag_missing:
             plan.append(f"{diag_missing} retries came without a diagnosis: name the cause before changing code")
@@ -510,7 +578,8 @@ class Academy:
             result={"failed_tasks": len(failed_tasks), "plan": plan},
             evidence={"failing_tests_by_name": by_test, "fixed_after_feedback": fixed_after_feedback,
                       "retries_without_diagnosis": diag_missing},
-            limits={"note": "test names only; no inputs or expected values are shown"}, refs=[exam_id])
+            limits={"note": "generic test numbers and error types only; no names, inputs or expected values"},
+            refs=[exam_id])
 
     def reverify(self, exam_id: str) -> dict:
         """Re-run every stored attempt's code against the same hidden tests; each result must match."""
@@ -521,9 +590,9 @@ class Academy:
         if self.runner is None:
             raise AcademyError("re-verification needs the sandbox (set OTHMAN_SANDBOX=1)")
         n = ex["inputs"]["level"]
-        bank = self.bank.load(n) if self.bank else None
-        if bank is None or bank["fingerprint"] != ex["inputs"]["bank_fp"]:
+        if self.bank is None or self.bank.fingerprint(n) != ex["inputs"]["bank_fp"]:
             raise AcademyError("the bank changed since this exam (fingerprint differs); it cannot be re-verified")
+        bank = self.bank.load(n, seed=ex["inputs"]["seed"], runner=self.runner)
         by_id = {t["id"]: t for t in bank["tasks"]}
         mismatches = []
         for rid in ex.get("refs", []):
@@ -568,8 +637,8 @@ class Academy:
 _SOLVER_SYSTEM = (
     "You are Othman, taking a PRACTICAL task of the QANTS Agent Academy. Write Python 3 code, standard library only, "
     "that implements the brief exactly and defines every function named in `entry`. Hidden tests will call those "
-    "functions; you cannot see them. If `history` is not empty, your previous attempts failed: read the failing test "
-    "NAMES and error classes, find the cause, then fix the code.\n"
+    "functions; you cannot see them. If `history` is not empty, your previous attempts failed: you get only the "
+    "numbers of the failing test cases and the error type, so reason from the brief, find the cause, then fix.\n"
     "Answer ONLY with one JSON object:\n"
     "{\"diagnosis\": \"attempt 1: 'first attempt'; later: what was wrong and why, from the evidence\",\n"
     " \"fix\": \"what you changed (later attempts)\",\n"
