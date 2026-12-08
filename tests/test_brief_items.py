@@ -73,7 +73,13 @@ def test_expert_mode_searches_the_skills_first(tmp_path):
     m = Rec()
     roles.for_mode(m, "expert", topic="how do I design a router agent?", skills=store, data_dir=tmp_path) \
         .complete_json("P", "u")
-    assert "SAVED SKILLS" in m.systems[-1] and "router-agent [untested]" in m.systems[-1]
+    # self-learning rule (Dec 2026): an untested skill is never used in an answer
+    assert "router-agent" not in m.systems[-1]
+    store.save(sk.Skill(name="router-agent", problem="design a router agent that picks tools", steps=["list tools"],
+                        code="print(1)", tested_code_sha=sk._sha("print(1)")), keep_test=True)
+    roles.for_mode(m, "expert", topic="how do I design a router agent?", skills=store, data_dir=tmp_path) \
+        .complete_json("P", "u")
+    assert "SAVED SKILLS" in m.systems[-1] and "router-agent [tested]" in m.systems[-1]
 
 
 def test_analyze_and_inspire_use_the_role_and_ideas_are_tagged(tmp_path, monkeypatch):

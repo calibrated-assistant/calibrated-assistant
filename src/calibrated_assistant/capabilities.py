@@ -75,6 +75,9 @@ def detect(bot, env=None) -> list[Capability]:
                    "read the Mizan pool and passport, read-only", True),
         Capability("academy", "أتعلّم وأمتحن بالأكاديمية بمهمات عملية (/academy)",
                    "learn and take practical exams in the academy", has_bank),
+        Capability("learning", "أتعلّم من أخطائي: «ما بعرف» وتصحيحاتك والمهمات الفاشلة، وما بعتبر إشي اتعلّمته قبل ما ينجح باختبار (/learning)",
+                   "learn from my own mistakes; nothing counts as learned until it passes a test",
+                   getattr(bot, "learner", None) is not None and bot.learner.switch.on()),
     ]
     return caps
 

@@ -1,0 +1,17 @@
+{
+ "name": "self-learning-loop",
+ "problem": "Learn from my own gaps (idk, failed tasks, corrections, wrong resolved answers) inside daily limits, and count nothing as learned without a passed test.",
+ "steps": [
+  "record each gap once",
+  "learn only from allowed sources, with links",
+  "keep the lesson as an UNTESTED skill linked to its gap",
+  "practise a bank task with hidden tests: pass = TESTED, fail = FAILED, 3 attempts then wait a day",
+  "daily limits and an off switch checked before every step"
+ ],
+ "code": "def next_gap(gaps, today, used_today, limit):\n    if used_today >= limit:\n        return None\n    for g in gaps:\n        if g[\"status\"] == \"open\" or (g[\"status\"] == \"waiting\" and g[\"next_try\"] <= today):\n            return g[\"id\"]\n    return None\nassert next_gap([{\"id\": 1, \"status\": \"waiting\", \"next_try\": \"2026-12-10\"}], \"2026-12-09\", 0, 3) is None\nassert next_gap([{\"id\": 2, \"status\": \"open\", \"next_try\": \"\"}], \"2026-12-09\", 3, 3) is None\n",
+ "tags": [
+  "capability",
+  "self-learning",
+  "academy:l2-gap-tracker"
+ ]
+}
