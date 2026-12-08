@@ -145,8 +145,8 @@ class Inspiration:
 # ---------------------------------------------------------------- context
 
 def _clip(s: str, n: int) -> str:
-    s = " ".join(str(s or "").split())
-    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+    from .wording import shorten                       # whole sentences, never «…»
+    return shorten(s, n)
 
 
 def gather_context(topic: str, *, library: Library | None = None, notes=None,

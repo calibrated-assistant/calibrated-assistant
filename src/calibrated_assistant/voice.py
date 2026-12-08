@@ -37,6 +37,8 @@ LEVANTINE_VOICES = {
 # loudness: after text cleanup + loudnorm, Taim (Jordan, closest locale to Palestinian) was the clearest (about 0.89)
 # and more natural in pace than Rami (about 0.82). Gulf/Egyptian voices and English multilingual were worse or the
 # wrong dialect. /voice_name still offers every Levantine voice; Rami remains a strong second.
+VOICE_NAMES_AR = {"taim": "تيم", "sana": "سنا", "laith": "ليث", "amany": "أماني", "rami": "رامي", "layla": "ليلى"}
+VOICE_SAMPLE_AR = "أهلين، أنا عثمان. هاد صوت {name}. ثقتي بهالجواب حوالي اتنين وثمانين بالمية."
 VOICE_AR = "ar-JO-TaimNeural"
 VOICE_EN = "en-US-AndrewNeural"
 TTS_RATE = "-2%"      # slightly slower than default, less dragged than -4%
@@ -183,14 +185,14 @@ def speakable(text: str, *, lang: str = "ar", limit: int = MAX_SPEAK_CHARS) -> s
             continue
         if s.startswith("```"):
             continue
-        lines.append(s)
+        lines.append(s if s[-1] in ".!?؟،:" else s + ".")      # each line is its own sentence: a pause
     body = " ".join(lines) if lines else raw
     body = _CONF.sub(_say_conf, body)
     # tighten leftover "الثقة:  seventy" artefacts already rewritten
     body = re.sub(r"[ \t]{2,}", " ", body).strip()
     if len(body) > limit:
-        cut = body.rfind(" ", 0, limit)
-        body = (body[:cut] if cut > limit // 2 else body[:limit]).rstrip() + "…"
+        from .wording import shorten               # whole sentences, never «…»
+        body = shorten(body, limit)
     return prepare_for_speech(body, lang=lang)
 
 
@@ -257,6 +259,29 @@ _SAY_WORD = {
     "mizan": "ميزان",
     "othman": "عُثمان",
     "ai": "إي آي",
+    "qants": "كوانتس",
+    "bitcoin": "بيتكوين",
+    "btc": "بيتكوين",
+    "ethereum": "إيثيريوم",
+    "eth": "إيثيريوم",
+    "solana": "سولانا",
+    "github": "جيت هَب",
+    "wikipedia": "ويكيبيديا",
+    "telegram": "تيليغرام",
+    "groq": "غروك",
+    "claude": "كلود",
+    "python": "بايثون",
+    "usd": "دولار",
+    "npm": "إن بي إم",
+    "ecb": "البنك المركزي الأوروبي",
+    "usgs": "يو إس جي إس",
+    "mcp": "إم سي بي",
+    "qqq": "كيو كيو كيو",
+    "spy": "سباي",
+    "iwm": "آي دبليو إم",
+    "uso": "يو إس أو",
+    "whop": "ووب",
+    "brier": "براير",
 }
 _SAY_AR = {
     "مهام": "مَهامّ",
@@ -329,19 +354,26 @@ def prepare_for_speech(text: str, *, lang: str = "ar") -> str:
         return ""
     t = _URL.sub(" ", t)
     t = _EMOJI.sub(" ", t)
+    t = _SLASH_CMD.sub(" ", t)                     # «/pool 3» is for typing, not for hearing
     t = _LABEL_PAREN.sub(" ", t)
     t = _MARKDOWN.sub("", t)
+    t = t.replace("…", ".")
+    t = re.sub(r"\s*\n+\s*", ". ", t)                # a new line is a new sentence
     t = t.replace(")", " ").replace("(", " ").replace("]", " ").replace("[", " ")
     if (lang or "ar").startswith("ar"):
+        t = _DATE.sub(_say_date, t)
         t = _TIME.sub(lambda m: _say_time(int(m.group(1)), int(m.group(2))), t)
+        t = _SYMBOLS.sub(" ", t)
         t = t.replace(":", "،")
         t = _say_words(t)
         t = spoken_numbers_ar(t)
+        t = _sentences(t)
         t = _pause_long(t)
     else:
         t = t.replace(":", ",")
     t = re.sub(r"[ \t]{2,}", " ", t)
     t = re.sub(r"\s+([،,.!?؟])", r"\1", t)
+    t = re.sub(r"([.!?؟])[.،]+", r"\1", t)            # «.،» or «..» after the cleanup
     return t.strip(" ،")
 
 
@@ -389,16 +421,83 @@ def _mostly_latin(text: str) -> bool:
 _SYMBOLS = re.compile(r"[*_#`>|•▪●■◆→←⇒✅⚠️📌⏰⏳🛑🤷\[\]{}<>~^=+]+")
 
 
-def spoken_numbers_ar(text: str) -> str:
-    """Write small numbers and percentages as spoken Levantine words."""
-    def pct(m):
-        return f"{_ar_num(max(0, min(100, int(m.group(1)))))} بالمية"
-    text = re.sub(r"(\d{1,3})\s*[%٪]", pct, text)
+_HUNDREDS = {1: "مية", 2: "ميتين", 3: "تلتمية", 4: "أربعمية", 5: "خمسمية", 6: "ستمية", 7: "سبعمية", 8: "تمنمية",
+             9: "تسعمية"}
 
-    def num(m):
-        n = int(m.group(0))
-        return _ar_num(n) if n <= 100 else m.group(0)
-    return re.sub(r"(?<![\w.])\d{1,3}(?![\w.])", num, text)
+
+def ar_number_words(n: int) -> str:
+    """Spoken Levantine words for 0 .. 999,999,999 (larger numbers stay as digits)."""
+    if n < 0 or n > 999_999_999:
+        return str(n)
+    if n <= 100:
+        return _ar_num(n)
+    parts = []
+    millions, rest = divmod(n, 1_000_000)
+    thousands, rest = divmod(rest, 1000)
+    if millions:
+        parts.append("مليون" if millions == 1 else "مليونين" if millions == 2 else
+                     f"{ar_number_words(millions)} ملايين" if millions <= 10 else f"{ar_number_words(millions)} مليون")
+    if thousands:
+        parts.append("ألف" if thousands == 1 else "ألفين" if thousands == 2 else
+                     f"{ar_number_words(thousands)} آلاف" if thousands <= 10 else f"{ar_number_words(thousands)} ألف")
+    if rest:
+        h, r = divmod(rest, 100)
+        if h:
+            parts.append(_HUNDREDS[h])
+        if r:
+            parts.append(_ar_num(r))
+    return " و".join(parts)
+
+
+def _decimal_words(s: str) -> str:
+    whole, _, frac = s.partition(".")
+    w = ar_number_words(int(whole.replace(",", "") or 0))
+    if not frac:
+        return w
+    if frac.rstrip("0") == "5":
+        return f"{w} ونص"
+    if frac.rstrip("0") == "25":
+        return f"{w} وربع"
+    return f"{w} فاصلة " + " ".join(_AR_ONES[int(d)] for d in frac[:4])
+
+
+def spoken_numbers_ar(text: str) -> str:
+    """Numbers, thousands separators, decimals and percentages as spoken Levantine words."""
+    text = re.sub(r"(\d+(?:\.\d+)?)\s*[%٪]", lambda m: f"{_decimal_words(m.group(1))} بالمية", text)
+    return re.sub(r"(?<![\w.])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?![\w])|(?<![\w.,])\d+(?:\.\d+)?(?![\w,])",
+                  lambda m: _decimal_words(m.group(0).replace(",", "")), text)
+
+
+_DATE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})(?:[T ][\d:.]+Z?)?\b")
+
+
+def _say_date(m: re.Match) -> str:
+    """2026-12-10 -> «عشرة كانون الأول» (the year is said only when it is not this year)."""
+    from datetime import date
+    from .wording import MONTHS_AR
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (1 <= mo <= 12 and 1 <= d <= 31):
+        return m.group(0)
+    out = f"{ar_number_words(d)} {MONTHS_AR[mo - 1]}"
+    return out if y == date.today().year else f"{out} {ar_number_words(y)}"
+
+
+_SLASH_CMD = re.compile(r"(?<![\w/])/[A-Za-z_\u0600-\u06ff][\w\u0600-\u06ff]*(?:\s+\d+)?")
+_SYMBOLS = re.compile(r"[→←↑↓⇒•·|#~^<>{}=+*_\\]+")
+
+
+def _sentences(text: str) -> str:
+    """Long text as short sentences: the voice stops at each full stop instead of reading in one breath."""
+    out = []
+    for sent in re.split(r"(?<=[.!?؟])\s+", text):
+        while len(sent) > 140:
+            cut = sent.rfind("، ", 40, 130)
+            if cut < 0:
+                break
+            out.append(sent[:cut].rstrip() + ".")
+            sent = sent[cut + 2:].lstrip()
+        out.append(sent)
+    return " ".join(x for x in out if x)
 
 
 _CONF_IN_REPLY = re.compile(r"(?:ثقتي|الثقة|confidence)\D{0,12}(\d{1,3})\s*[%٪]", re.I)
