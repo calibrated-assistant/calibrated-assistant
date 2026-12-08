@@ -33,7 +33,10 @@ import httpx
 
 log = logging.getLogger(__name__)
 
-STATUSES = ("queued", "running", "done", "failed", "canceled")
+# owner's spec names: queued / in_progress / waiting_on_owner / done / canceled. "running" is stored as before
+# (synced devices and old records keep working) and is shown as in_progress; "failed" stays for honest reporting.
+STATUSES = ("queued", "running", "waiting_on_owner", "done", "failed", "canceled")
+SPEC_NAME = {"running": "in_progress"}
 TERMINAL = {"done", "failed", "canceled"}
 KINDS = ("research", "analyze", "inspire", "summarize", "extract_facts", "fetch_url", "reminder", "think", "reflect")
 MAX_ATTEMPTS = 3
@@ -129,6 +132,7 @@ class Task:
     finished_at: str = ""
     progress_sent: bool = False
     notified: bool = False
+    resume_note: str = ""                 # enough to pick the task up again after a restart (or why it waits)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -296,11 +300,45 @@ class TaskStore:
                 t.step("failed after restarts")
             else:
                 t.status, t.next_run_at = "queued", iso(utc_now())
+                last = str(t.steps[-1].get("msg", "")) if t.steps and isinstance(t.steps[-1], dict) else ""
+                t.resume_note = f"resumed after a restart (attempt {t.attempts}); last step: {last}"[:500]
                 t.step("resumed after a restart")
             t.executor = executor
             self._save(t)
             out.append(t)
         return out
+
+    def wait_on_owner(self, task_id: str, why: str) -> Task:
+        """Park a task until the owner answers. The worker never claims it and a restart never resumes it."""
+        t = self.get(task_id)
+        if t is None:
+            raise TaskError("unknown task")
+        if t.status in TERMINAL:
+            return t
+        t.status, t.resume_note = "waiting_on_owner", str(why)[:500]
+        t.rev += 1
+        t.step("waiting on the owner: " + str(why)[:200])
+        self._save(t)
+        return t
+
+    def release(self, task_id: str, note: str = "") -> Task:
+        """The owner answered: the task goes back to the queue, with what it needs to continue."""
+        t = self.get(task_id)
+        if t is None:
+            raise TaskError("unknown task")
+        if t.status != "waiting_on_owner":
+            return t
+        t.status, t.next_run_at = "queued", iso(utc_now())
+        if note:
+            t.resume_note = str(note)[:500]
+        t.rev += 1
+        t.step("owner answered; back in the queue")
+        self._save(t)
+        return t
+
+    def open_tasks(self) -> list[Task]:
+        """Everything not finished: what a restart has to look at."""
+        return [t for t in self.list(limit=500) if t.status not in TERMINAL]
 
     def merge_remote(self, data: dict) -> Task | None:
         """Apply a synced copy: request fields from a new task, executor fields by rev, cancel is sticky."""
@@ -621,7 +659,8 @@ T = {
                                                "summarize": "تلخيص", "extract_facts": "استخراج معلومات",
                                                "fetch_url": "جلب رابط", "reminder": "تذكير", "think": "تفكير عميق",
                                                "reflect": "تأمل"},
-           "status": {"queued": "بالدور", "running": "شغّال", "done": "خلصت", "failed": "فشلت", "canceled": "ملغاة"}},
+           "status": {"queued": "بالدور", "running": "شغّال", "waiting_on_owner": "بستنى ردّك", "done": "خلصت",
+                      "failed": "فشلت", "canceled": "ملغاة"}},
     "en": {"ack": "Done ✅ {when}",
            "ack_now": "I'm on it and I'll get back to you.", "ack_sched": "Scheduled: {when}.",
            "progress": "⏳ Still working on task #{id}: {step}",
@@ -632,7 +671,7 @@ T = {
            "refuse": "That's outside what I can do: I don't message anyone but you, buy things, or run commands.",
            "cap": "Today's task limit is reached. Try again tomorrow.", "bad": "Couldn't save the task: {why}",
            "next": "Next: {when}", "kinds": {k: k.replace("_", " ") for k in KINDS},
-           "status": {s: s for s in STATUSES}},
+           "status": {s: SPEC_NAME.get(s, s) for s in STATUSES}},
 }
 
 
@@ -670,6 +709,8 @@ def format_task_status(t: Task, lang: str) -> str:
             dt = parse_iso(s.get("t"))
             hm = dt.astimezone(local_tz()).strftime("%H:%M") if dt else ""
             lines.append(f"  {hm} {s.get('msg')}")
+    if t.resume_note:
+        lines.append(("ملاحظة الاستئناف: " if lang == "ar" else "Resume note: ") + t.resume_note)
     if t.error:
         lines.append(("الخطأ: " if lang == "ar" else "Error: ") + t.error)
     if t.result:

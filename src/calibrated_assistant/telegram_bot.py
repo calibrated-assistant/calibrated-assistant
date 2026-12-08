@@ -69,7 +69,9 @@ log = logging.getLogger(__name__)
 
 TOKEN_ENV = "OTHMAN_TELEGRAM_BOT_TOKEN"
 TOKEN_RE = re.compile(r"\d{6,}:[A-Za-z0-9_-]{30,}")
-_SECRET_SHAPES = re.compile(r"(\d{6,}:[A-Za-z0-9_-]{30,}|mzk_[A-Za-z0-9._~+/-]+=*|gsk_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,})")
+from . import policy  # noqa: E402  (the one security policy; see policy.py)
+from .notes import NoteError  # noqa: E402
+_SECRET_SHAPES = policy.TOKEN_RE    # kept for older imports; the patterns live in policy.py
 
 OWNER_FILE = Path.home() / ".config" / "calibrated-assistant" / "telegram_owner.json"
 STATE_DIR = Path.home() / ".local" / "state" / "calibrated-assistant"
@@ -111,7 +113,7 @@ def extract_token(raw: str | None) -> str:
 
 def scrub(text: object) -> str:
     """Mask anything shaped like a secret (bot token, Mizan key, Groq / GitHub token)."""
-    return _SECRET_SHAPES.sub("[redacted]", str(text))
+    return policy.redact(text)
 
 
 class RedactingFilter(logging.Filter):
@@ -437,7 +439,9 @@ TEXT = {
                  "/pool: أسئلة بركة اليوم وشو كنت رح أجاوب (تجربة بس، ما بنبعت إشي)\n"
                  "/pool 3: تفاصيل ودليل السؤال رقم 3\n"
                  "/passport: رابط جواز السفر العام وملخّصه\n"
-                 "/memory: شو تعلّمت الذاكرة طويلة المدى\n"
+                 "/remember الحقيقة: احفظ شي عنك أو عن شغلك (أو /remember الموضوع: القيمة، والقيمة القديمة بتضل محفوظة)\n"
+                 "/memory: شو بعرف عنك (أو /memory كلمة للبحث) · /forget الرقم: امسح حقيقة\n"
+                 "/calibration: شو تعلّمت ذاكرة المعايرة\n"
                  "/books: الكتب اللي خزّنتها عندي\n"
                  "/book سؤالك: اسألني من الكتب بس\n"
                  "/book_delete المعرّف: احذف كتاب\n"
@@ -1136,11 +1140,17 @@ class TelegramBot(tg_extras.ExtrasMixin):
                 log.warning("passport failed: %s", type(e).__name__)
                 text = t["passport_fail"] + f"\n{PASSPORT_URL}"
             self.api.send_message(cid, text)
-        elif cmd == "/memory":
+        elif cmd == "/memory":                       # facts about the owner: list, or search with words after it
+            self.api.send_message(cid, self._facts_text(" ".join(args).strip(), lang))
+        elif cmd in ("/calibration", "/معايرة"):         # the scored yes/no memory (what /memory showed before)
             self.api.send_message(cid, format_memory(lang, *self.assistant.memory_stats()))
+        elif cmd in ("/remember", "/تذكر", "/احفظ"):
+            self.api.send_message(cid, self._remember_fact(" ".join(args).strip(), lang))
         elif cmd == "/books":
             self.api.send_message(cid, self._format_books(lang))
-        elif cmd in ("/book_delete", "/forget"):
+        elif cmd in ("/forget", "/انسى"):
+            self.api.send_message(cid, self._forget_fact(args[0] if args else "", lang))
+        elif cmd == "/book_delete":
             if not args:
                 self.api.send_message(cid, t["book_need_id"])
                 return
@@ -1208,7 +1218,7 @@ class TelegramBot(tg_extras.ExtrasMixin):
                 return
             self._sync_pull()
             listed = self.tasks.list(limit=15)
-            active = [x for x in listed if x.status in ("queued", "running")][:5]
+            active = [x for x in listed if x.status in ("queued", "running", "waiting_on_owner")][:5]
             self.api.send_message(cid, taskmod.format_task_list(listed, lang),
                                   reply_markup=ui.inline([[(f"ألغِ #{x.id} ✖️", f"c|{x.id}")] for x in active]) if active else None)
         elif cmd == "/task_status":
@@ -1617,6 +1627,74 @@ class TelegramBot(tg_extras.ExtrasMixin):
         return t.result_data["details"]
 
     # ---- easy buttons
+    # ---------------------------------------------------------------- facts about the owner (stage 1)
+    def _remember_fact(self, text: str, lang: str) -> str:
+        """`/remember fact` stores a new fact. `/remember topic: value` keeps one current value per topic: a
+        changed value replaces it and the old value is kept in the history with the date it changed."""
+        ar = lang == "ar"
+        if self.notes is None:
+            return "الذاكرة الدائمة مش مفعّلة هون." if ar else "Persistent memory is not enabled here."
+        if not text:
+            return ("اكتب: /remember الحقيقة، أو /remember الموضوع: القيمة" if ar else
+                    "Usage: /remember fact, or /remember topic: value")
+        kind = policy.secret_kind(text)
+        if kind:                                         # refused before it touches the database or the logs
+            return "🚫 " + policy.reason(kind, lang)
+        topic, sep, value = text.partition(":")
+        topic = topic.strip() if sep and 0 < len(topic.strip()) <= 40 and value.strip() else ""
+        fact = text
+        try:
+            existing = next((n for n in self.notes.list(topic=topic, limit=1)), None) if topic else None
+            if existing is not None:
+                if existing.fact.strip() == fact.strip():
+                    return (f"هاد محفوظ عندي أصلاً (#{existing.id})." if ar else f"Already remembered (#{existing.id}).")
+                old = existing.fact
+                note = self.notes.update(existing.id, fact=fact, by="telegram")
+                self._sync_call("note_put", note)
+                return (f"✅ حدّثت «{topic}». القيمة القديمة محفوظة بالتاريخ: {old[:120]}" if ar else
+                        f"✅ Updated «{topic}». The old value is kept with its date: {old[:120]}")
+            note = self.notes.add(fact, topic=topic, origin="telegram")
+            self._sync_call("note_put", note)
+        except NoteError as e:
+            if e.kind:
+                return "🚫 " + policy.reason(e.kind, lang)
+            return f"ما قدرت أحفظها: {e}" if ar else f"Could not save it: {e}"
+        return (f"✅ حفظتها (#{note.id})، بتاريخ اليوم ومصدرها أنت." if ar else
+                f"✅ Saved (#{note.id}), dated today, source: you.")
+
+    def _forget_fact(self, note_id: str, lang: str) -> str:
+        ar = lang == "ar"
+        if self.notes is None:
+            return "الذاكرة الدائمة مش مفعّلة هون." if ar else "Persistent memory is not enabled here."
+        if not note_id:
+            return "اكتب: /forget الرقم (بتلاقيه بـ /memory)" if ar else "Usage: /forget ID (see /memory)"
+        try:
+            note = self.notes.forget(note_id.lstrip("#"))
+        except NoteError:
+            return "ما لقيت حقيقة بهالرقم. /memory للقائمة." if ar else "No fact with that id. /memory lists them."
+        self._sync_call("note_del", note.id)
+        return (f"🗑️ نسيت: {note.fact[:120]} (وتاريخها كمان)." if ar else f"🗑️ Forgotten: {note.fact[:120]} (and its history).")
+
+    def _facts_text(self, query: str, lang: str) -> str:
+        ar = lang == "ar"
+        if self.notes is None:
+            return "الذاكرة الدائمة مش مفعّلة هون." if ar else "Persistent memory is not enabled here."
+        items = self.notes.search(query, k=10) if query else self.notes.list(limit=15)
+        if not items:
+            return ((f"ما لقيت شي عن «{query}»." if query else "ما في حقائق محفوظة لسا. /remember لتضيف.")
+                    if ar else (f"Nothing about «{query}»." if query else "No facts yet. Use /remember."))
+        head = (f"🧠 بحثت عن «{query}»:" if query else "🧠 شو بعرف عنك وعن شغلك:") if ar else \
+            (f"🧠 Search «{query}»:" if query else "🧠 What I know about you and your work:")
+        lines = [head]
+        for n in items:
+            src = {"telegram": "أنت" if ar else "you", "claude": "Claude"}.get(n.origin, n.origin)
+            hist = self.notes.history(n.id)
+            extra = (f" · تغيّرت {len(hist)} مرة" if ar else f" · changed {len(hist)}×") if hist else ""
+            lines.append(f"#{n.id} · {n.updated_at[:10]} · {src}{extra}\n  {n.fact[:200]}")
+        lines.append("\n/forget الرقم لتمسح · /calibration لذاكرة المعايرة" if ar else
+                     "\n/forget ID to delete · /calibration for the calibration memory")
+        return "\n".join(lines)
+
     def _remember(self, question: str, answer: str, lang: str) -> str:
         self._ctx_n += 1
         key = f"m{self._ctx_n}"
@@ -1664,7 +1742,7 @@ class TelegramBot(tg_extras.ExtrasMixin):
             self.api.send_message(cid, (ui.FOLLOW_UP if lang == "ar" else ui.FOLLOW_UP_EN)[tool])
         elif tool in ("skills", "academy"):
             self._extra_command(cid, "/" + tool, [], lang)
-        elif tool in ("books", "pool", "commands"):
+        elif tool in ("books", "pool", "commands", "memory"):
             self._command(cid, "/" + tool, [], lang)
 
     def _pending_input(self, cid: int, mode: str, text: str, lang: str, lang_hint: str | None) -> None:

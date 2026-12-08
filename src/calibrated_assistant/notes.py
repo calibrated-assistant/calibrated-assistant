@@ -32,7 +32,9 @@ _ID = re.compile(r"^[a-z]+-\d{1,10}$")
 
 
 class NoteError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, kind: str = ""):
+        self.kind = kind                 # the policy's secret kind when a secret was refused
+        super().__init__(message)
 
 
 def utc_now() -> str:
@@ -40,12 +42,12 @@ def utc_now() -> str:
 
 
 def refuse_secrets(text: str) -> str:
-    """Reject (don't silently store) anything shaped like a token or key."""
-    from .telegram_bot import _SECRET_SHAPES
-    s = str(text or "")
-    if _SECRET_SHAPES.search(s):
-        raise NoteError("refusing to store a secret-like string")
-    return s
+    """Reject (never silently store) passwords, card numbers, keys and tokens. The policy says which and why."""
+    from . import policy
+    try:
+        return policy.refuse(text)
+    except policy.SecretRefused as e:
+        raise NoteError(f"refusing to store a secret-like string ({e.kind})", kind=e.kind) from None
 
 
 @dataclass
@@ -78,6 +80,11 @@ class Notes:
                 "CREATE TABLE IF NOT EXISTS notes ("
                 "id TEXT PRIMARY KEY, fact TEXT NOT NULL, topic TEXT, origin TEXT NOT NULL,"
                 "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, cites TEXT NOT NULL DEFAULT '')")
+            # when a fact changes, its previous value and the date of the change are kept here
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS note_history ("
+                "note_id TEXT NOT NULL, old_fact TEXT NOT NULL, old_topic TEXT, changed_at TEXT NOT NULL,"
+                "changed_by TEXT NOT NULL DEFAULT '')")
             cols = {r[1] for r in self._db.execute("PRAGMA table_info(notes)").fetchall()}
             if "cites" not in cols:
                 self._db.execute("ALTER TABLE notes ADD COLUMN cites TEXT NOT NULL DEFAULT ''")
@@ -125,10 +132,11 @@ class Notes:
         return note
 
     def update(self, note_id: str, *, fact: str | None = None, topic: str | None = None,
-               cites: str | None = None, library=None) -> Note:
+               cites: str | None = None, library=None, by: str = "") -> Note:
         note = self.get(note_id)
         if note is None:
             raise NoteError("unknown_note")
+        old_fact, old_topic = note.fact, note.topic
         if fact is not None:
             fact = refuse_secrets(fact).strip()
             if not (2 <= len(fact) <= MAX_FACT):
@@ -139,15 +147,25 @@ class Notes:
         if fact is not None or cites is not None:
             note.cites = resolve_cites(note.fact, "" if cites is None else cites, library=library)
         note.updated_at = utc_now()
+        if note.fact != old_fact or note.topic != old_topic:
+            self._run("INSERT INTO note_history(note_id,old_fact,old_topic,changed_at,changed_by) VALUES(?,?,?,?,?)",
+                      (note.id, old_fact, old_topic, note.updated_at, by or note.origin))
         self._run("UPDATE notes SET fact=?, topic=?, updated_at=?, cites=? WHERE id=?",
                   (note.fact, note.topic, note.updated_at, note.cites, note.id))
         return note
+
+    def history(self, note_id: str) -> list[dict]:
+        """Earlier values of a fact, oldest first: [{old_fact, old_topic, changed_at, changed_by}]."""
+        rows = self._run("SELECT old_fact, old_topic, changed_at, changed_by FROM note_history WHERE note_id=? "
+                         "ORDER BY changed_at, rowid", (note_id,), fetch="all") or []
+        return [dict(r) for r in rows]
 
     def forget(self, note_id: str) -> Note:
         note = self.get(note_id)
         if note is None:
             raise NoteError("unknown_note")
         self._run("DELETE FROM notes WHERE id=?", (note_id,))
+        self._run("DELETE FROM note_history WHERE note_id=?", (note_id,))      # forgotten means gone, history too
         return note
 
     def get(self, note_id: str) -> Note | None:

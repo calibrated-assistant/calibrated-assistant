@@ -52,7 +52,7 @@ EVENT_DIR = "events"
 SCHEMA = 1
 KINDS = ("source.put", "source.del", "note.put", "note.del", "task.put")
 _NAME = re.compile(r"^events/\d{8}T\d{6}\d{6}Z-[a-z0-9-]{1,40}-[0-9a-f]{12}\.json\.gz$")
-_TOKEN_SHAPE = re.compile(r"(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")
+from . import policy  # noqa: E402  (the one security policy; see policy.py)
 
 
 class SyncError(RuntimeError):
@@ -64,7 +64,7 @@ class _Retry(SyncError):
 
 
 def _scrub(text) -> str:
-    return _TOKEN_SHAPE.sub("[redacted]", str(text))
+    return policy.redact(text)
 
 
 def _now() -> datetime:

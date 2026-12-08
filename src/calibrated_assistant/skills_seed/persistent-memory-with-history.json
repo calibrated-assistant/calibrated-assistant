@@ -1,0 +1,16 @@
+{
+ "name": "persistent-memory-with-history",
+ "problem": "Remember facts about the owner with a date and a source, keep the old value when a fact changes, and refuse secrets.",
+ "steps": [
+  "one current value per topic",
+  "on change: write the old value and the change date to a history table",
+  "forget removes the fact and its history",
+  "refuse passwords, card numbers and keys through policy.py"
+ ],
+ "code": "import sqlite3, datetime\ndef now(): return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec=\"seconds\")\ndb = sqlite3.connect(\":memory:\")\ndb.execute(\"CREATE TABLE facts(topic TEXT PRIMARY KEY, value TEXT, source TEXT, at TEXT)\")\ndb.execute(\"CREATE TABLE history(topic TEXT, old TEXT, changed_at TEXT)\")\ndef remember(topic, value, source):\n    row = db.execute(\"SELECT value FROM facts WHERE topic=?\", (topic,)).fetchone()\n    if row and row[0] != value:\n        db.execute(\"INSERT INTO history VALUES(?,?,?)\", (topic, row[0], now()))\n    db.execute(\"INSERT OR REPLACE INTO facts VALUES(?,?,?,?)\", (topic, value, source, now()))\nremember(\"broker\", \"A\", \"owner\"); remember(\"broker\", \"B\", \"owner\")\nassert db.execute(\"SELECT value FROM facts\").fetchone()[0] == \"B\"\nassert db.execute(\"SELECT old FROM history\").fetchone()[0] == \"A\"\n",
+ "tags": [
+  "capability",
+  "stage-1",
+  "academy:l2-fact-history"
+ ]
+}
