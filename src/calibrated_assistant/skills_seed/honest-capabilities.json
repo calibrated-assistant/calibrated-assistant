@@ -1,0 +1,16 @@
+{
+ "name": "honest-capabilities",
+ "problem": "Describe only the abilities that are switched on right now, generated from the features, never from a fixed text.",
+ "steps": [
+  "detect each feature's real state",
+  "list only what is on",
+  "say what is off",
+  "the same list feeds the chat instructions and the direct answer"
+ ],
+ "code": "def describe(features):\n    return [name for name, on in sorted(features.items()) if on]\nassert describe({\"memory\": True, \"commands\": False}) == [\"memory\"]\n",
+ "tags": [
+  "capability",
+  "stage-2",
+  "academy:l2-capability-list"
+ ]
+}

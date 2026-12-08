@@ -71,6 +71,7 @@ TOKEN_ENV = "OTHMAN_TELEGRAM_BOT_TOKEN"
 TOKEN_RE = re.compile(r"\d{6,}:[A-Za-z0-9_-]{30,}")
 from . import policy  # noqa: E402  (the one security policy; see policy.py)
 from . import wording  # noqa: E402  (how Othman writes to the owner)
+from . import capabilities, commands as cmdmod  # noqa: E402  (stage 2)
 from .notes import NoteError  # noqa: E402
 _SECRET_SHAPES = policy.TOKEN_RE    # kept for older imports; the patterns live in policy.py
 
@@ -802,11 +803,11 @@ class Assistant:
             log.warning("router failed (%s); using the heuristic", type(e).__name__)
         return heuristic_intent(text)
 
-    def chat(self, history: list[dict], lang: str) -> str:
+    def chat(self, history: list[dict], lang: str, *, extra: str = "") -> str:
         fn = getattr(self.model, "converse", None)
         if fn is None:
             return TEXT[lang]["no_model"]
-        return fn(friend.SIMPLE_SYSTEM, history).strip()
+        return fn(friend.SIMPLE_SYSTEM + extra, history).strip()
 
     def judge(self, statement: str) -> dict:
         return self._brain().invoke({"statement": statement})
@@ -876,6 +877,12 @@ class TelegramBot(tg_extras.ExtrasMixin):
         self.voice_name: dict[int, str] = {}  # per-chat Arabic voice (/voice_name); default OTHMAN_TTS_VOICE or Taim
         self.voice_name.update(self._load_voice_prefs())   # the owner's choice survives restarts
         self.tasks = tasks    # optional TaskStore (background tasks); the worker runs in this process
+        self.commands = None  # stage 2: the command runner, only when OTHMAN_COMMANDS=1
+        if cmdmod.enabled():
+            try:
+                self.commands = cmdmod.default_runner()
+            except OSError as e:
+                log.warning("command runner unavailable: %s", type(e).__name__)
         self.audit = audit
         self.worker = None
         self._voice_turn = False              # True while handling a transcript (so a task remembers it came by voice)
@@ -1118,9 +1125,12 @@ class TelegramBot(tg_extras.ExtrasMixin):
         """One mode: a short friendly reply. Calibration (caps, threshold) still runs underneath; the wording is human."""
         if friend.is_meta(text):
             self._sync_pull()
+            if friend.asks_abilities(text):              # «شو بتقدر تعمل؟»: only from the switched-on features
+                return capabilities.describe(capabilities.detect(self), lang)
             return friend.about_me(self.library, self.notes, getattr(self.assistant, "model", None), lang)
+        caps = capabilities.prompt_block(capabilities.detect(self))
         if friend.is_chitchat(text):
-            return self.assistant.chat(list(hist), lang)
+            return self.assistant.chat(list(hist), lang, extra=caps)
         intent = self.assistant.classify(text)
         lang = reply_lang(text, hint=lang_hint or intent.lang)
         if intent.kind == "claim":
@@ -1129,7 +1139,7 @@ class TelegramBot(tg_extras.ExtrasMixin):
         book = self._try_book_answer(text, lang)
         if book is not None:
             return book
-        return self.assistant.chat(list(hist), lang)
+        return self.assistant.chat(list(hist), lang, extra=caps)
 
     def _command(self, cid: int, cmd: str, args: list[str], lang: str) -> None:
         t = TEXT[lang]
@@ -1143,6 +1153,14 @@ class TelegramBot(tg_extras.ExtrasMixin):
             self.api.send_typing(cid)
             from . import mizan_news
             self.api.send_message(cid, mizan_news.news_text(lang))
+        elif cmd in ("/abilities", "/قدراتي", "/capabilities"):
+            self.api.send_message(cid, capabilities.describe(capabilities.detect(self), lang))
+        elif cmd in ("/cmd", "/أمر"):
+            self._cmd(cid, " ".join(args), lang)
+        elif cmd in ("/stop", "/وقف"):
+            self.api.send_message(cid, self._stop_all(lang))
+        elif cmd in ("/resume", "/كمل"):
+            self.api.send_message(cid, self._resume(lang))
         elif cmd in ("/tools", "/الأدوات", "/ادوات"):
             self._tools_panel(cid, lang)
         elif cmd == "/reset":
@@ -1474,6 +1492,91 @@ class TelegramBot(tg_extras.ExtrasMixin):
             self._voice_turn = False
         if sent:
             self._speak_reply(cid, sent[-1], self.lang_pref.get(cid, lang))
+
+    # ---------------------------------------------------------------- stage 2: commands, /stop, /resume
+    _CMD_REASON_AR = {"empty command": "ما كتبت أمر.", "command too long": "الأمر طويل كتير.",
+                      "could not read the command (quotes)": "ما فهمت الأمر، في مشكلة بعلامات التنصيص.",
+                      "the command contains a secret": "الأمر فيه شي شكله سر، فما بشغّله."}
+
+    def _cmd_reason(self, reason: str) -> str:
+        if reason.startswith("shell operators"):
+            return "ممنوع رموز الشِل (| > < & ; $). بشغّل أمر واحد بس، بدون شِل."
+        if reason.startswith("path outside the work folder"):
+            return "هاد المسار برّا مجلد العمل، وما بلمس إشي براته أبداً: " + reason.split(": ", 1)[-1]
+        return self._CMD_REASON_AR.get(reason, reason)
+
+    def _cmd(self, cid: int, text: str, lang: str) -> None:
+        if self.commands is None:
+            self.api.send_message(cid, "تشغيل الأوامر مطفي. بيشتغل بس لما تحط OTHMAN_COMMANDS=1 بملف settings.json.")
+            return
+        if not text.strip():
+            self.api.send_message(cid, "اكتب الأمر بعد /cmd، مثلاً: /cmd dir")
+            return
+
+        def work():
+            try:
+                p, pend, res = self.commands.request(text, requested_by="owner_telegram")
+                if p.kind == "refused":
+                    self.api.send_message(cid, "🚫 ما رح أشغّله: " + self._cmd_reason(p.reason))
+                elif res is not None:
+                    self.api.send_message(cid, self._cmd_result_text(p.text, res))
+                else:
+                    self.api.send_message(
+                        cid, "هاد الأمر ممكن يعدّل أو يحذف أو يثبّت أو يستخدم النت، فبدي موافقتك. الأمر كامل:\n"
+                             f"{pend.text}\nبمجلد العمل: {self.commands.work}\nالموافقة صالحة 10 دقايق.",
+                        reply_markup=ui.inline([[("✅ وافق", f"a|{pend.id}"), ("❌ ارفض", f"r|{pend.id}")]]))
+            except Exception as e:
+                log.warning("command failed: %s", type(e).__name__)
+                self.api.send_message(cid, "صار خلل وأنا بشغّل الأمر.")
+        threading.Thread(target=work, name="othman-cmd", daemon=True).start()
+
+    def _cmd_decision(self, cid: int, pid: str, approve: bool, lang: str) -> None:
+        if self.commands is None:
+            return
+
+        def work():
+            pend, res, status = self.commands.decide(pid, approve=approve, by="owner_telegram_click", owner_clicked=True)
+            if status == "unknown":
+                self.api.send_message(cid, "هاد الطلب مش موجود أو انحسم قبل.")
+            elif status == "expired":
+                self.api.send_message(cid, "انتهت صلاحية الموافقة (10 دقايق). ابعت الأمر من جديد إذا لسا بدك إياه.")
+            elif status == "rejected":
+                self.api.send_message(cid, f"تمام، ما شغّلته: {pend.text}")
+            elif res is not None:
+                self.api.send_message(cid, self._cmd_result_text(pend.text, res))
+        threading.Thread(target=work, name="othman-cmd", daemon=True).start()
+
+    def _cmd_result_text(self, text: str, res) -> str:
+        head = (f"✅ خلص: {text}" if res.ok else f"❌ ما نجح (رمز {res.exit_code}): {text}")
+        if res.timed_out:
+            head += "\nانتهى الوقت المسموح للأمر فوقّفته."
+        if res.killed:
+            head += "\nانوقف بأمر /stop."
+        body = res.output.strip() or "(ما في مخرجات)"
+        tail = "\nالمخرجات أطول من هيك، بعتلك أول جزء منها بس." if res.truncated else ""
+        return f"{head}\n\n{body}{tail}"
+
+    def _stop_all(self, lang: str) -> str:
+        """/stop: every background worker and every running command stops now; nothing new starts until /resume."""
+        worker = getattr(self, "worker", None)
+        stopped = worker.stop_all() if worker is not None else []
+        killed = self.commands.kill_all() if self.commands is not None else []
+        if not stopped and not killed:
+            return ("ما كان في إشي شغّال. وقّفت العمّال عن أي مهمة جديدة لحد ما تكتب /resume."
+                    if worker is not None else "ما في عمّال شغّالين هون.")
+        lines = ["وقّفت هلأ:"]
+        lines += [f"المهمة #{t.id}: {wording.shorten(t.request, 60)}" for t in stopped]
+        if killed:
+            lines.append(f"{len(killed)} أمر كان شغّال، وقّفته.")
+        lines.append("ما رح تبلّش أي مهمة جديدة لحد ما تكتب /resume.")
+        return "\n".join(lines)
+
+    def _resume(self, lang: str) -> str:
+        worker = getattr(self, "worker", None)
+        if worker is None:
+            return "ما في عمّال هون."
+        worker.resume()
+        return "تمام، العمّال رجعوا يشتغلوا على المهام اللي بالدور."
 
     def _voice_prefs_path(self) -> Path:
         return Path(self.offsets.path).parent / "voice_prefs.json"
@@ -1900,6 +2003,9 @@ class TelegramBot(tg_extras.ExtrasMixin):
             return
         if act == "n":                                   # a voice chosen from the /voice_name buttons
             self._choose_voice(cid, key, lang)
+            return
+        if act in ("a", "r"):                            # «وافق / ارفض» on a command (owner-only: checked above)
+            self._cmd_decision(cid, key, act == "a", lang)
             return
         question = answer = ""
         if key.startswith("m"):

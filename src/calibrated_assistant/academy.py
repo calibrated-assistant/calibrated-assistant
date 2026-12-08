@@ -23,12 +23,14 @@ evidence on every call. Nothing here talks to Mizan.
 """
 from __future__ import annotations
 
+import base64
 import builtins
 import json
 import logging
 import math
 import random
 import secrets
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -154,8 +156,8 @@ def _check_task(t: dict) -> None:
 
 _GEN_TAIL = """
 
-import json as _qj
-print({marker!r} + _qj.dumps(build({seed})))
+import json as _qj, zlib as _qz, base64 as _qb
+print({marker!r} + _qb.b64encode(_qz.compress(_qj.dumps(build({seed})).encode("utf-8"), 9)).decode("ascii"))
 """
 
 
@@ -189,10 +191,11 @@ class ExamBank:
                          if ln.startswith(marker)), None)
             if line is None:
                 raise AcademyError(f"the level {n} generator failed: {str(getattr(r, 'stderr', '') or '')[-300:]}")
-            try:
-                bank = json.loads(line[len(marker):])
-            except ValueError as e:
-                raise AcademyError(f"the level {n} generator printed invalid JSON ({e})") from e
+            try:                             # compressed inside the sandbox: a big bank fits its output limit
+                bank = json.loads(zlib.decompress(base64.b64decode(line[len(marker):])).decode("utf-8"))
+            except (ValueError, zlib.error) as e:
+                raise AcademyError(f"the level {n} generator output could not be read ({type(e).__name__}); "
+                                   "is the bank too large?") from e
             bank["generated"] = True
         else:
             try:

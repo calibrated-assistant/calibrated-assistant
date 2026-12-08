@@ -397,6 +397,7 @@ class TaskWorker:
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._claim = threading.Lock()
+        self._paused = threading.Event()   # /stop: no new task starts until /resume
 
     # -- sync glue
     def publish(self, t: Task) -> None:
@@ -442,6 +443,37 @@ class TaskWorker:
     def stop(self) -> None:
         self._stop.set()
 
+    # ---------------------------------------------------------------- /stop and /resume (owner's spec, stage 2)
+    @property
+    def paused(self) -> bool:
+        return self._paused.is_set()
+
+    def running(self) -> list[Task]:
+        return self.store.list(status="running", limit=50)
+
+    def stop_all(self, why: str = "stopped by the owner (/stop)") -> list[Task]:
+        """Stop every worker NOW: no new task starts, and each running task is marked canceled at once (its thread
+        finds out at its next step and its late result is thrown away). Returns the tasks that were stopped."""
+        self._paused.set()
+        stopped = []
+        for t in self.running():
+            t.cancel_requested = True
+            t.status, t.finished_at = "canceled", iso(utc_now())
+            t.rev += 1
+            t.step(why)
+            self.store.save(t)
+            self.publish(t)
+            self._audit("task_stop", t)
+            stopped.append(t)
+        return stopped
+
+    def resume(self) -> None:
+        self._paused.clear()
+
+    def _stopped(self, t: Task) -> bool:
+        cur = self.store.get(t.id)
+        return cur is not None and cur.status == "canceled"
+
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
@@ -456,6 +488,8 @@ class TaskWorker:
         """One round: pull, settle cancels, run at most one due task. True if a task ran."""
         if self.gate is not None and not self.gate():
             return False                 # standby: the leader host runs the tasks
+        if self._paused.is_set():
+            return False                 # /stop: nothing new starts until /resume
         self._pull()
         now = now or utc_now()
         for t in self.store.list(status="queued", limit=200):
@@ -497,6 +531,8 @@ class TaskWorker:
             cur = self.store.get(t.id) or t
             if cur.cancel_requested:
                 raise TaskCanceled("canceled")
+            if self._stopped(t):
+                return                       # /stop already settled it: the late result is thrown away
             cur.result, cur.confidence, cur.result_data = text[:MAX_RESULT], conf, data or {}
             cur.error, cur.runs, cur.finished_at = "", cur.runs + 1, iso(utc_now())
             cur.rev += 1
@@ -517,15 +553,22 @@ class TaskWorker:
             log.info("task %s abandoned: this host is no longer the leader", t.id)
         except TaskCanceled:
             cur = self.store.get(t.id) or t
-            self._finish_cancel(cur)
-        except (RetryableError,) as e:
-            self._retry_or_fail(t, f"model busy or unreachable ({e})", backoff=True)
-        except TaskTimeout:
-            self._fail(t, "max runtime reached")
-        except TaskError as e:
-            self._fail(t, str(e))
+            if cur.status != "canceled":     # /stop already told the owner; no second message
+                self._finish_cancel(cur)
         except Exception as e:
-            log.warning("task %s failed: %s", t.id, type(e).__name__, exc_info=True)
+            if self._stopped(t):
+                return
+            self._handle_failure(t, e)
+
+    def _handle_failure(self, t: Task, e: Exception) -> None:
+        if isinstance(e, RetryableError):
+            self._retry_or_fail(t, f"model busy or unreachable ({e})", backoff=True)
+        elif isinstance(e, TaskTimeout):
+            self._fail(t, "max runtime reached")
+        elif isinstance(e, TaskError):
+            self._fail(t, str(e))
+        else:
+            log.warning("task %s failed: %s", t.id, type(e).__name__, exc_info=(type(e), e, e.__traceback__))
             self._retry_or_fail(t, type(e).__name__, backoff=True)
 
     def _save_recipe(self, t: Task) -> None:

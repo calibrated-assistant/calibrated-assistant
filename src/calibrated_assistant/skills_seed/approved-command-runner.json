@@ -1,0 +1,17 @@
+{
+ "name": "approved-command-runner",
+ "problem": "Run commands only inside one work folder: read-only at once, anything else only after the owner's click, outside paths and shell operators never.",
+ "steps": [
+  "split the command into words, no shell",
+  "refuse shell operators and any path outside the work folder",
+  "read-only allowlist runs now",
+  "everything else waits for the owner's own click, then runs exactly the stored words",
+  "time limit, output cap, redaction, a log line for every request"
+ ],
+ "code": "def classify(cmd, read_only=(\"ls\", \"cat\")):\n    words = cmd.split()\n    if not words or any(c in cmd for c in \"|&;<>$`\") or any(w.startswith((\"..\", \"/\", \"~\")) for w in words[1:]):\n        return \"refused\"\n    return \"read\" if words[0] in read_only else \"approval\"\nassert classify(\"ls\") == \"read\" and classify(\"rm x\") == \"approval\" and classify(\"cat ../x\") == \"refused\"\n",
+ "tags": [
+  "capability",
+  "stage-2",
+  "academy:l2-command-gate"
+ ]
+}
