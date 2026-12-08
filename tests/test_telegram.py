@@ -347,7 +347,7 @@ def test_passport_and_memory_commands(tmp_path):
     bot, api, _ = make_bot(tmp_path, mcp=FakeMcp(passport=passport), memory=mem)
     bot.handle_update(upd(1, OWNER, "/passport"))
     assert "https://qants.fyi/passport/calibrated-assistant" in api.texts()[-1] and "0.2.0" in api.texts()[-1]
-    bot.handle_update(upd(2, OWNER, "/memory"))
+    bot.handle_update(upd(2, OWNER, "/calibration"))      # /memory now shows facts; calibration moved (stage 1)
     assert "1 إجابة محسومة" in api.texts()[-1] and "science" in api.texts()[-1]
     assert "الذاكرة لسا فاضية" in format_memory("ar", Memory(":memory:").stats(None), [])
     assert "passport" in format_passport("en", {}).lower()

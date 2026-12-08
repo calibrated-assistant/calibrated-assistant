@@ -1,0 +1,16 @@
+{
+ "name": "resumable-task-queue",
+ "problem": "Keep a task list that survives restarts: resume what does not wait on the owner, never what does.",
+ "steps": [
+  "statuses: queued, in_progress, waiting_on_owner, done, canceled",
+  "on restart: in_progress -> queued with a resume note",
+  "waiting_on_owner is never picked up automatically",
+  "keep enough notes to continue"
+ ],
+ "code": "def after_restart(tasks):\n    out = []\n    for t in tasks:\n        if t[\"status\"] == \"in_progress\":\n            t = {**t, \"status\": \"queued\", \"note\": \"resumed after restart\"}\n        out.append(t)\n    return out\nr = after_restart([{\"id\": 1, \"status\": \"in_progress\"}, {\"id\": 2, \"status\": \"waiting_on_owner\"}])\nassert r[0][\"status\"] == \"queued\" and r[1][\"status\"] == \"waiting_on_owner\"\n",
+ "tags": [
+  "capability",
+  "stage-1",
+  "academy:l2-task-resume"
+ ]
+}

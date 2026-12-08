@@ -505,6 +505,7 @@ class Academy:
             last = attempts[-1]
             tasks_out.append({"task": t["id"], "topic": t.get("topic", ""), "passed": last["tests"]["all_passed"],
                               "attempts": len(attempts), "final_tests": f"{last['tests']['passed']}/{last['tests']['total']}"})
+        self._credit_capability_skills(tasks_out, att_refs, model_name)
         passed_tasks = sum(1 for x in tasks_out if x["passed"])
         ratio = passed_tasks / len(tasks_out)
         b = round(brier(probs, outcomes), 4)
@@ -529,6 +530,31 @@ class Academy:
                                    f"{rule.calibration_min_tasks} tasks on (fewer is too little evidence)",
                     "not_covered": "design judgement and defence (phase 3 panel)"},
             refs=att_refs)
+
+    def _credit_capability_skills(self, tasks_out: list, att_refs: list, model_name: str) -> None:
+        """A capability skill (tag academy:<task id>) becomes TESTED when Othman's own attempt at that task passed
+        every hidden test. Its recipe code is not changed and no exam code is copied into the library; editing the
+        recipe later voids the mark as usual. A fake model never credits anything."""
+        if model_name in FAKE_MODELS:
+            return
+        passed = {t["task"] for t in tasks_out if t["passed"]}
+        for skill in self.skills.list():
+            if skill.academy_task in passed and skill.status != sk.TESTED and skill.code.strip():
+                ref = next((r for r in reversed(att_refs)
+                            if (a := self.ledger.get(r)) and a["inputs"]["task"] == skill.academy_task
+                            and a["result"]["all_passed"]), "")
+                skill.origin = "owner" if skill.origin == "seed" else skill.origin
+                skill.tested_code_sha, skill.tested_at = skill.code_sha, ev._now()
+                skill.failed_code_sha, skill.failed_at = "", ""
+                skill.worked_when = f"academy task {skill.academy_task} passed hidden tests ({ref})"
+                self.skills.save(skill, keep_test=True)
+                self.ledger.append(
+                    "skill_test", f"skill:{skill.id}",
+                    inputs={"skill": skill.id, "code_sha": skill.code_sha, "academy_task": skill.academy_task},
+                    model=model_name, result={"passed": True, "status": sk.TESTED, "via": "academy"},
+                    evidence={"task_attempt": ref},
+                    limits={"note": "TESTED because the academy task for this capability passed hidden tests"},
+                    refs=[ref] if ref else [])
 
     def calibration(self, n: int, model_name: str, *, extra=None) -> dict:
         """Cumulative calibration of one model on one level: every recorded attempt (+ `extra` not yet recorded)."""

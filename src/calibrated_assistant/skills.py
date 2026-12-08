@@ -86,6 +86,11 @@ class Skill:
         return self.status == TESTED
 
     @property
+    def academy_task(self) -> str:
+        """A capability skill names its academy task (tag academy:<task id>); only that task can make it TESTED."""
+        return next((t.split(":", 1)[1] for t in self.tags if t.startswith("academy:")), "")
+
+    @property
     def code_sha(self) -> str:
         return _sha(self.code)
 
@@ -291,6 +296,9 @@ def test_skill(store: SkillStore, name: str, *, runner=None, env=None, ledger=No
         raise SkillError(f"no recipe named {name!r}")
     if not s.code.strip():
         raise SkillError("this recipe has no code to run")
+    if s.academy_task:
+        raise SkillError(f"«{s.name}» is a capability skill: it becomes TESTED only when its academy task "
+                         f"({s.academy_task}) passes hidden tests, not by running its own code")
     run = runner or (lambda code: sandbox.run_python(code, env=env))
     result = run(s.code)
     s.origin = "owner" if s.origin == "seed" else s.origin

@@ -1,0 +1,16 @@
+{
+ "name": "security-policy-gate",
+ "problem": "One policy decides: secrets are refused or redacted; send, publish, delete, spend need the owner's click; unknown actions are denied.",
+ "steps": [
+  "read-only actions run",
+  "send/publish/delete/spend need the owner's own click",
+  "anything unknown is denied by default",
+  "no actor can stand in for the owner"
+ ],
+ "code": "READ_ONLY = {\"read\", \"search\", \"draft\"}\ndef allowed(action, clicked_by=None):\n    return action in READ_ONLY or clicked_by == \"owner\"\nassert allowed(\"read\") and not allowed(\"send\") and allowed(\"send\", \"owner\")\nassert not allowed(\"format_disk\") and not allowed(\"send\", \"scheduler\")\n",
+ "tags": [
+  "capability",
+  "stage-1",
+  "academy:l2-action-gate"
+ ]
+}

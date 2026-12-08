@@ -31,7 +31,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 # The Mizan write key lives here. The UI must never open this path.
 _KEY_FILE = Path.home() / ".config" / "calibrated-assistant" / "mizan_key"
 _SECRET_NAME = re.compile(r"(api_key|\bkey\b|token|secret|password|authorization|bearer)", re.I)
-_SECRET_VALUE = re.compile(r"mzk_[A-Za-z0-9._~+/-]+=*")
+from . import policy  # noqa: E402  (secret values: the one policy)
 
 MODULE_META = [
     {"id": "perceive", "title_en": "Perception", "title_ar": "الإدراك"},
@@ -52,7 +52,7 @@ class AskBody(BaseModel):
 def sanitize(obj: Any) -> Any:
     """Drop secrets and bulky model raw payloads from anything sent to the browser."""
     if isinstance(obj, str):
-        return _SECRET_VALUE.sub("[redacted-key]", obj)
+        return policy.redact(obj)
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():

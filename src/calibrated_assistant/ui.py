@@ -52,10 +52,10 @@ MENU_EN = ("Hi, I'm Othman 👋\n"
 
 # 🧰 the tools panel: one tap instead of a typed command. Tools that need a question ask for it next.
 TOOLS = [("think", "🧠 فكّر بعمق"), ("analyze", "🔎 حلّل"), ("inspire", "💡 أفكار"), ("reflect", "✨ تأمل"),
-         ("books", "📚 مصادري"), ("skills", "🧩 مهاراتي"), ("academy", "🎓 الأكاديمية"), ("pool", "⚖️ ميزان اليوم"),
-         ("commands", "📖 كل الأوامر")]
+         ("books", "📚 مصادري"), ("memory", "📝 ذاكرتي"), ("skills", "🧩 مهاراتي"), ("academy", "🎓 الأكاديمية"),
+         ("pool", "⚖️ ميزان اليوم"), ("commands", "📖 كل الأوامر")]
 TOOLS_EN = {"think": "🧠 Think deeply", "analyze": "🔎 Analyze", "inspire": "💡 Ideas", "reflect": "✨ Reflect",
-            "books": "📚 My sources", "skills": "🧩 Skills", "academy": "🎓 Academy", "pool": "⚖️ Today's pool",
+            "books": "📚 My sources", "memory": "📝 My memory", "skills": "🧩 Skills", "academy": "🎓 Academy", "pool": "⚖️ Today's pool",
             "commands": "📖 All commands"}
 TOOL_INPUT = ("think", "analyze", "inspire", "reflect")        # these ask for a question first
 TOOLS_INTRO = "شو بدك نعمل؟ اختار 👇"
@@ -81,7 +81,8 @@ def inline(rows: list[list[tuple[str, str]]]) -> dict:
 def tools_markup(lang: str = "ar") -> dict:
     """Two tools per row; the last (all commands) on its own row."""
     names = [(TOOLS_EN.get(k, label) if lang == "en" else label, f"t|{k}") for k, label in TOOLS]
-    rows = [names[i:i + 2] for i in range(0, len(names) - 1, 2)] + [[names[-1]]]
+    body = names[:-1]
+    rows = [body[i:i + 2] for i in range(0, len(body), 2)] + [[names[-1]]]
     return inline(rows)
 
 
