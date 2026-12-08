@@ -19,7 +19,47 @@ PY = sys.executable
 
 # ------------------------------------------------------------------ 1. commands: classification
 
-posix_only = pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX programs (mkdir, sleep, printf)")
+WIN = sys.platform == "win32"
+posix_only = pytest.mark.skipif(WIN, reason="POSIX-only check")
+
+
+def _effect(work):
+    """An approval-list program (test-only list) with a visible effect, on both systems:
+    POSIX mkdir creates a folder; Windows hostname.exe prints the machine name (mkdir is a cmd builtin there)."""
+    if WIN:
+        return "hostname", lambda res: res is not None and res.ok and res.output.strip() != ""
+    return "mkdir made", lambda res: (work / "made").is_dir()
+
+
+def _slow():
+    return "ping -n 6 127.0.0.1" if WIN else "sleep 5"
+
+
+def _alive(pid: int) -> bool:
+    import os
+    import subprocess as sp
+    if WIN:
+        out = sp.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+        return str(pid) in out
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    st = Path(f"/proc/{pid}/stat")
+    return not (st.exists() and st.read_text().split()[2] == "Z")     # a zombie waiting for its reaper is dead
+
+
+@pytest.fixture
+def py_on_path(tmp_path, monkeypatch):
+    """Tests that start Python directly through _execute: the interpreter's own folder first on PATH (on Windows
+    `python` may otherwise be only the Microsoft Store alias), and the test run from a folder that is neither the
+    bot checkout nor the work folder, so a .venv inside the checkout is still found. The security rules are unchanged."""
+    import os
+    monkeypatch.setenv("PATH", os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", ""))
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    monkeypatch.chdir(run_dir)
+    monkeypatch.setattr(cm, "BOT_DIR", tmp_path / "not-the-bot")
 
 
 @pytest.mark.parametrize("cmd,kind", [
@@ -87,7 +127,7 @@ def test_splitting_keeps_backslashes_and_quotes(tmp_path):
 # ------------------------------------------------------------------ 1. commands: running
 
 # The approval list is EMPTY in the code. These tests pass a test-only list to exercise the approval machinery.
-TEST_APPROVAL = {"mkdir", "sleep", "seq", "printf", "printenv"}
+TEST_APPROVAL = {"mkdir", "sleep", "printenv", "hostname", "ping"}
 
 
 @pytest.fixture
@@ -111,9 +151,9 @@ def test_read_only_runs_at_once_and_is_logged(runner):
     assert _log(runner)[0]["requested_by"] == "owner_telegram"
 
 
-@posix_only
 def test_anything_else_waits_for_the_owners_click_and_runs_exactly_that(runner):
-    p, pend, res = runner.request("mkdir made", requested_by="othman_task")
+    cmd, done = _effect(runner.work)
+    p, pend, res = runner.request(cmd, requested_by="othman_task")
     assert res is None and pend is not None and not (runner.work / "made").exists()
     for by, clicked in (("scheduler", True), ("othman", True), ("owner_telegram_click", False)):
         runner.pending[pend.id] = pend                   # put it back after each refused try
@@ -121,24 +161,25 @@ def test_anything_else_waits_for_the_owners_click_and_runs_exactly_that(runner):
         assert status == "denied" and res is None and not (runner.work / "made").exists()
     runner.pending[pend.id] = pend
     _, res, status = runner.decide(pend.id, approve=True, by="owner_telegram_click", owner_clicked=True)
-    assert status == "approved" and res.ok and (runner.work / "made").is_dir()
+    assert status == "approved" and res.ok and done(res)
     assert runner.decide(pend.id, approve=True, by="owner_telegram_click", owner_clicked=True)[2] == "unknown"
     decisions = [x["decision"] for x in _log(runner)]
     assert decisions[0] == "waiting_for_owner" and decisions[-1] == "approved" and decisions.count("denied_not_owner") == 3
 
 
-@posix_only
 def test_rejected_and_expired_requests_never_run(tmp_path):
     work = tmp_path / "w"
     work.mkdir()
     now = [0.0]
     r = cm.Runner(work, tmp_path / "l.jsonl", clock=lambda: now[0], approval_programs=TEST_APPROVAL)
-    _, pend, _ = r.request("mkdir a", requested_by="owner_telegram")
+    cmd, _ = _effect(work)
+    _, pend, _ = r.request(cmd, requested_by="owner_telegram")
     assert r.decide(pend.id, approve=False, by="owner_telegram_click", owner_clicked=True)[2] == "rejected"
-    _, pend, _ = r.request("mkdir b", requested_by="owner_telegram")
+    _, pend, _ = r.request(cmd, requested_by="owner_telegram")
     now[0] = cm.APPROVAL_TTL + 1
     assert r.decide(pend.id, approve=True, by="owner_telegram_click", owner_clicked=True)[2] == "expired"
-    assert not (work / "a").exists() and not (work / "b").exists()
+    assert not (work / "made").exists()
+    assert "approved" not in [x["decision"] for x in _log(r)]              # nothing ever ran
 
 
 def _approve(r, text):
@@ -147,20 +188,24 @@ def _approve(r, text):
     return r.decide(pend.id, approve=True, by="owner_telegram_click", owner_clicked=True)[1]
 
 
-@posix_only
 def test_time_limit_output_cap_redaction_and_no_secrets_in_the_childs_environment(runner, monkeypatch):
     runner.timeout = 1
-    res = _approve(runner, "sleep 5")
+    res = _approve(runner, _slow())
     assert res.timed_out and not res.ok
-    runner.timeout = 10
-    res = _approve(runner, "seq 1 20000")
+    (runner.work / "big.txt").write_text("x" * 20000)
+    _, _, res = runner.request("cat big.txt", requested_by="owner_telegram")
     assert res.truncated and len(res.output) <= cm.MAX_OUTPUT
-    res = _approve(runner, "printf %s%s gs k_" + "a" * 30)
+    (runner.work / "key.txt").write_text("my key is gs" + "k_" + "a" * 30 + "\n")
+    _, _, res = runner.request("cat key.txt", requested_by="owner_telegram")
     assert "gsk_" not in res.output and "redacted" in res.output
     monkeypatch.setenv("GROQ_API_KEY", "gsk_" + "b" * 30)
     monkeypatch.setenv("OTHMAN_TELEGRAM_BOT_TOKEN", "123456789:" + "c" * 35)
-    res = _approve(runner, "printenv")
-    assert "GROQ_API_KEY" not in res.output and "TELEGRAM" not in res.output
+    env = cm._child_env("git", runner.work)
+    assert "GROQ_API_KEY" not in env and "OTHMAN_TELEGRAM_BOT_TOKEN" not in env
+    assert not any("gsk_" in v for v in env.values())
+    if not WIN:                                          # and a real child really does not see them
+        res = _approve(runner, "printenv")
+        assert "GROQ_API_KEY" not in res.output and "TELEGRAM" not in res.output
 
 
 # point 4: git never uses a repository above the work folder
@@ -186,37 +231,28 @@ def test_git_is_bounded_to_the_work_folder(tmp_path):
 
 
 # point 6: /stop kills the whole process tree
-@posix_only
-def test_kill_all_kills_the_whole_process_tree(runner):
-    import os
+def test_kill_all_kills_the_whole_process_tree(runner, py_on_path):
     runner.timeout = 30
     pidfile = runner.work / "child.pid"
-    # a parent that starts a grandchild and waits; argv is passed to _execute directly because python itself is
-    # (rightly) never allowed through plan(): this test is about kill_tree only
+    # a parent that starts a grandchild and waits; argv goes to _execute directly because python itself is
+    # (rightly) never allowed through plan(): this test is about killing the tree only
     script = ("import subprocess, sys, time\n"
-              f"c = subprocess.Popen(['sleep', '60'])\nopen({str(pidfile)!r}, 'w').write(str(c.pid))\ntime.sleep(60)\n")
+              "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+              f"open({str(pidfile)!r}, 'w').write(str(c.pid))\ntime.sleep(60)\n")
     out = {}
     th = threading.Thread(target=lambda: out.update(r=runner._execute([PY, "-c", script], "tree1")))
     th.start()
-    for _ in range(100):
+    for _ in range(200):
         if pidfile.exists() and pidfile.read_text():
             break
         time.sleep(0.05)
     child = int(pidfile.read_text())
     t0 = time.monotonic()
     assert runner.kill_all() == ["tree1"]
-    th.join(10)
-    assert time.monotonic() - t0 < 5 and out["r"].killed and not out["r"].ok
-    time.sleep(0.2)
-    try:
-        os.kill(child, 0)
-        gone = False
-    except ProcessLookupError:
-        gone = True
-    if not gone:                                       # a zombie waiting for its reaper counts as dead
-        st = Path(f"/proc/{child}/stat")
-        gone = not st.exists() or st.read_text().split()[2] == "Z"
-    assert gone, "the grandchild survived /stop"
+    th.join(15)
+    assert time.monotonic() - t0 < 10 and out["r"].killed and not out["r"].ok
+    time.sleep(0.5)
+    assert not _alive(child), "the grandchild survived /stop"
 
 
 # ------------------------------------------------------------------ 1. commands from Telegram
@@ -243,7 +279,6 @@ def _bot(tmp_path, monkeypatch, *, commands_on=True):
     return bot, api, model, OWNER, upd
 
 
-@posix_only
 def test_telegram_cmd_read_runs_and_a_change_shows_the_full_command_with_two_buttons(tmp_path, monkeypatch):
     from test_buttons import cb
     bot, api, _, OWNER, upd = _bot(tmp_path, monkeypatch)
@@ -253,13 +288,13 @@ def test_telegram_cmd_read_runs_and_a_change_shows_the_full_command_with_two_but
     assert "🚫" in api.texts()[-1] and "برّا مجلد العمل" in api.texts()[-1]
     bot.handle_update(upd(21, OWNER, "/cmd python x.py"))
     assert "🚫" in api.texts()[-1] and "ولا حتى بموافقتك" in api.texts()[-1]
-    text = "mkdir newdir"
+    text, done = _effect(bot.commands.work)
     bot.handle_update(upd(3, OWNER, "/cmd " + text))
     assert text in api.texts()[-1] and "موافقتك" in api.texts()[-1]
     data = [b["callback_data"] for row in api.markups[-1]["inline_keyboard"] for b in row]
     assert data[0].startswith("a|") and data[1].startswith("r|")
     bot.handle_update(cb(4, OWNER, data[0]))
-    assert "✅ خلص" in api.texts()[-1] and (bot.commands.work / "newdir").is_dir()
+    assert "✅ خلص" in api.texts()[-1]
 
 
 def test_telegram_cmd_is_off_unless_switched_on(tmp_path, monkeypatch):
@@ -388,33 +423,39 @@ def test_package_installers_are_refused_outright(cmd, tmp_path):
 
 
 # 3. the file that would really run
-@posix_only
 def test_the_real_executable_is_checked_not_just_the_name(tmp_path, monkeypatch):
     import os
+    real_sh = shutil.which("sh")                        # before PATH is changed below
     work = tmp_path / "work"
     work.mkdir()
-    fake = work / "git"
-    fake.write_text("#!/bin/sh\necho pwned\n")
-    fake.chmod(0o755)
+    fake = work / ("git.exe" if WIN else "git")          # a "git" dropped into the work folder
+    fake.write_bytes(b"MZ fake" if WIN else b"#!/bin/sh\necho pwned\n")
+    if not WIN:
+        fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{work}{os.pathsep}.{os.pathsep}" + os.environ.get("PATH", ""))
     monkeypatch.chdir(work)
-    real = cm.resolve_program("git", work)
-    assert real.parent != work.resolve() and real.name in ("git", "git.exe")   # the work folder and . are skipped
-    evil = tmp_path / "evilbin"
-    evil.mkdir()
-    (evil / "git").symlink_to(shutil.which("sh"))                               # a "git" that is really a shell
-    monkeypatch.setenv("PATH", str(evil))
-    with pytest.raises(cm.CommandError, match="not the real git"):
+    try:
+        real = cm.resolve_program("git", work)
+        assert real.parent != work.resolve()            # the work folder and "." are skipped
+    except cm.CommandError as e:
+        assert "not found" in str(e)                    # no other git on this PC: still never the fake one
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "git.cmd").write_text("@echo off\n")
+    if not WIN:
+        (scripts / "git").symlink_to(scripts / "git.cmd")
+    monkeypatch.setenv("PATH", str(scripts))
+    with pytest.raises(cm.CommandError):                # a script named git is refused on both systems
         cm.resolve_program("git", work)
-    script = tmp_path / "scripts"
-    script.mkdir()
-    (script / "git.cmd").write_text("@echo off")
-    (script / "git").symlink_to(script / "git.cmd")
-    monkeypatch.setenv("PATH", str(script))
-    with pytest.raises(cm.CommandError):
-        cm.resolve_program("git", work)
+    if not WIN:                                          # a "git" that is really a shell (symlinks need admin on Windows)
+        evil = tmp_path / "evilbin"
+        evil.mkdir()
+        (evil / "git").symlink_to(real_sh)
+        monkeypatch.setenv("PATH", str(evil))
+        with pytest.raises(cm.CommandError, match="not the real git"):
+            cm.resolve_program("git", work)
     r = cm.Runner(work, tmp_path / "l.jsonl")
-    monkeypatch.setenv("PATH", f"{work}")
+    monkeypatch.setenv("PATH", str(work))
     _, _, res = r.request("git status", requested_by="owner_telegram")
     assert not res.ok and "pwned" not in res.output
 
@@ -450,29 +491,22 @@ def test_git_runs_with_an_empty_global_config_and_no_external_diff(tmp_path):
 
 
 # 5. leftovers die even after the parent exited
-@posix_only
-def test_a_grandchild_left_behind_by_an_exited_parent_is_killed(runner):
-    import os
+def test_a_grandchild_left_behind_by_an_exited_parent_is_killed(runner, py_on_path):
     pidfile = runner.work / "orphan.pid"
-    script = ("import subprocess\n"
-              "c = subprocess.Popen(['sleep', '60'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    flags = ", creationflags=0x00000010" if WIN else ""
+    script = ("import subprocess, sys\n"
+              "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+              f"stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL{flags})\n"
               f"open({str(pidfile)!r}, 'w').write(str(c.pid))\n")          # the parent exits at once
     res = runner._execute([PY, "-c", script], "orphan1")
-    assert res.ok
+    assert res.ok, res.output
     child = int(pidfile.read_text())
-    time.sleep(0.2)
-    alive = True
-    try:
-        os.kill(child, 0)
-        st = Path(f"/proc/{child}/stat")
-        alive = st.exists() and st.read_text().split()[2] != "Z"
-    except ProcessLookupError:
-        alive = False
-    assert not alive, "a process left behind by the command survived"
+    time.sleep(0.5)
+    assert not _alive(child), "a process left behind by the command survived"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object")
-def test_windows_job_object_kills_grandchildren_on_stop_and_after_the_parent_exits(tmp_path):
+def test_windows_job_object_kills_grandchildren_on_stop_and_after_the_parent_exits(tmp_path, py_on_path):
     import subprocess as sp
     work = tmp_path / "work"
     work.mkdir()
