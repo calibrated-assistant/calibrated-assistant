@@ -215,7 +215,10 @@ def test_pool_command_is_a_dry_run_that_only_reads(tmp_path):
     bot.handle_update(upd(1, OWNER, "/pool"))
     assert set(FakeMcp.calls) == {"mizan_pool"}
     out = api.texts()[-1]
-    assert "Will something happen?" in out and "ما بعرف" in out      # unreadable source -> IDK
+    # the list is Arabic only (the English original appears only with /pool N); unreadable source -> IDK
+    assert "Will something happen?" not in out and "ما بعرف" in out
+    bot.handle_update(upd(2, OWNER, "/pool 1"))
+    assert "النص الأصلي: Will something happen?" in api.texts()[-1]
     bot.handle_update(upd(2, OWNER, "/pool 1"))
     assert "no reader for the source host" in api.texts()[-1] or "example.com" in api.texts()[-1]
     bot.handle_update(upd(3, OWNER, "/pool 9"))
@@ -364,9 +367,9 @@ def test_format_pool_lists_questions_with_numbers():
         {"question": "Q one", "answer": "no", "confidence": 0.95, "p_yes": 0.01, "evidence": "ev", "trace": ["t1"], "fetch_log": [{"url": "https://api.coingecko.com/x"}]},
         {"question": "Q two", "answer": "IDK", "confidence": None}]}
     out = format_pool("en", rec, 0.55)
-    assert "1) Q one" in out and "No 95%" in out and "2) Q two" in out and "I don't know" in out
+    assert "1) Q one" in out and "No, 95% sure" in out and "2) Q two" in out and "I don't know" in out
     det = format_pool("en", rec, 0.55, detail=1)
-    assert "P(yes) = 0.010" in det and "api.coingecko.com" in det
+    assert "My P(yes): 1%" in det and "api.coingecko.com" in det
 
 
 # ------------------------------------------------------------------ the loop

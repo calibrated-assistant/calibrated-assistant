@@ -100,7 +100,7 @@ def parse_callback(data: str) -> tuple[str, str] | None:
     act, _, key = (data or "").partition("|")
     if act == "t" and key not in {k for k, _ in TOOLS}:
         return None
-    if act in ("d", "k", "v", "c", "t") and key and len(key) <= 40:
+    if act in ("d", "k", "v", "c", "t", "n") and key and len(key) <= 40:
         return act, key
     return None
 

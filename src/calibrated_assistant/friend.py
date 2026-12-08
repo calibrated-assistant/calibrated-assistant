@@ -115,7 +115,8 @@ def shorten(model, text: str, max_chars: int = 330) -> str:
             pass
     cut = text[:max_chars]
     stop = max(cut.rfind(". "), cut.rfind("؟"), cut.rfind("\n"))
-    return (cut[: stop + 1] if stop > 120 else cut.rstrip() + "…").strip()
+    from .wording import shorten                       # whole sentences, never «…»
+    return (cut[: stop + 1] if stop > 120 else shorten(text, max_chars)).strip()
 
 
 def friendly_book_answer(result, titles: dict[str, str], lang: str = "ar", model=None) -> str | None:

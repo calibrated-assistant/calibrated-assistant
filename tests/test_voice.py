@@ -213,9 +213,12 @@ def test_spoken_version_never_reads_english_for_an_arabic_question():
 
 def test_voice_name_command_and_arabic_voice_used(tmp_path, monkeypatch):
     from calibrated_assistant import telegram_bot as tb
+    monkeypatch.setenv("OTHMAN_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(tb, "synthesize", lambda text, dest, lang="ar", voice=None, **k: Path(dest).write_bytes(b"OggS"))
     bot, api, _ = make_bot(tmp_path)
     bot.handle_update({"message": {"chat": {"id": OWNER["id"], "type": "private"}, "from": OWNER, "text": "/voice_name"}})
-    assert "rami" in api.texts()[-1].lower()
+    # Dec 2026: /voice_name plays a sample of each voice, then offers one button per voice
+    assert "n|rami" in [b["callback_data"] for row in api.markups[-1]["inline_keyboard"] for b in row]
     bot.handle_update({"message": {"chat": {"id": OWNER["id"], "type": "private"}, "from": OWNER, "text": "/voice_name laith"}})
     assert "ar-SY-LaithNeural" in api.texts()[-1]
     used = []

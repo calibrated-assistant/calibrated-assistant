@@ -70,6 +70,7 @@ log = logging.getLogger(__name__)
 TOKEN_ENV = "OTHMAN_TELEGRAM_BOT_TOKEN"
 TOKEN_RE = re.compile(r"\d{6,}:[A-Za-z0-9_-]{30,}")
 from . import policy  # noqa: E402  (the one security policy; see policy.py)
+from . import wording  # noqa: E402  (how Othman writes to the owner)
 from .notes import NoteError  # noqa: E402
 _SECRET_SHAPES = policy.TOKEN_RE    # kept for older imports; the patterns live in policy.py
 
@@ -435,32 +436,40 @@ TEXT = {
         "welcome": ui.MENU_AR,
         "paired": "تمام، انربطت فيك. هاد البوت الك لحالك من هلأ، وأي حدا تاني برفضه.\n\n",
         "help": ui.MENU_AR,
-        "help_full": ("الأوامر:\n"
-                 "/pool: أسئلة مجمّع اليوم وشو كنت رح أجاوب (تجربة بس، ما بنبعت إشي)\n"
-                 "/pool 3: تفاصيل ودليل السؤال رقم 3\n"
-                 "/passport: رابط جواز السفر العام وملخّصه\n"
-                 "/remember الحقيقة: احفظ شي عنك أو عن شغلك (أو /remember الموضوع: القيمة، والقيمة القديمة بتضل محفوظة)\n"
-                 "/memory: شو بعرف عنك (أو /memory كلمة للبحث) · /forget الرقم: امسح حقيقة\n"
-                 "/calibration: شو تعلّمت ذاكرة المعايرة\n"
-                 "/books: الكتب اللي خزّنتها عندي\n"
-                 "/book سؤالك: اسألني من الكتب بس\n"
-                 "/book_delete المعرّف: احذف كتاب\n"
-                 "/analyze الموضوع: حلّل موضوع أو نص لنقاط، كل نقطة بثقة ومصدر (أو استدلال فقط). تحت 55% بتتنعلم مش مؤكد\n"
-                 "/inspire الموضوع: أفكار واقتراحات (أفكار مش حقائق، وما بتنحفظ بالذاكرة). اختياري: /inspire 7 الموضوع\n"
-                 "/voice on أو /voice off: ردّ صوتي على الرسائل المكتوبة كمان (أصلاً بصوت بس لما تبعتلي ملاحظة صوتية)\n"
-                 "/voice_name: اختار صوتي العربي (taim, laith, rami, sana, amany, layla)\n"
-                 "/task المهمة: مهمة بالخلفية (بحث، تلخيص، تحليل، أفكار، استخراج معلومات، جلب رابط، تذكير، ومواعيد زي «كل يوم الساعة 9»)\n"
-                 "/tasks: مهامك · /task_status الرقم · /task_cancel الرقم\n"
-                 "/think السؤال: فكّر بعمق (فرضيات، دليل، أقوى اعتراض، مراجعة) بثقة محسوبة\n"
-                 "/تأمل أو /reflect الموضوع: أعلى درجة: تأمل وإلهام بأفكار وتشبيهات، كلها فرضيات\n"
-                 "/details: كيف فكّرت أو تأملت بالتفصيل (آخر مرة، أو /details الرقم)\n"
-                 "/فحص أو /exam: فحص ميزان محلي بجولة وحدة، بدون أي توكن (/فحص آخر: آخر نتيجة)\n"
-                 "/status أو /حالة: على أي جهاز عم أشتغل، وهل أنا القائد\n"
-                 "/reset: امسح سياق المحادثة" + tg_extras.HELP_AR + "\n\n"
-                 "بقدر أسمع ملاحظة صوتية وأردّ عليك بنص وبصوت. "
-                 "ابعتلي ملف PDF أو TXT أو MD أو EPUB (حدّ 20 ميغا) بخزّنه عندي، وبعدين اسألني منه. "
-                 "بجاوب من مقاطع الكتاب وبذكر الصفحة، وإذا الجواب مش موجود بقولك «ما بعرف» وما بألف. "
-                 "اسألني سؤال صح أو خطأ وبجاوبك مع الثقة. هاد البوت للقراءة فقط: ما بقدر أبعت إجابات لميزان ولا أشغّل تمرين."),
+        "help_full": ("الأوامر، كل أمر بسطر:\n\n"
+                 "ميزان\n"
+                 "/pool: أسئلة مجمّع اليوم وشو كنت رح أجاوب (تجربة، ما بنبعت إشي)\n"
+                 "/pool 3: السؤال رقم 3 بنصّه الإنجليزي مع الدليل\n"
+                 "/mizan_news: آخر أخبار ميزان من qants.fyi\n"
+                 "/passport: جواز عثمان العام\n"
+                 "/exam: فحص ميزان محلي بدون توكن\n\n"
+                 "الذاكرة\n"
+                 "/remember الحقيقة: احفظ شي عنك أو عن شغلك\n"
+                 "/memory: شو بعرف عنك، أو /memory كلمة للبحث\n"
+                 "/forget الرقم: امسح حقيقة\n"
+                 "/calibration: ذاكرة المعايرة\n\n"
+                 "التفكير\n"
+                 "/think السؤال: فكّر بعمق\n"
+                 "/analyze الموضوع: حلّل لنقاط، كل نقطة بثقتها ومصدرها\n"
+                 "/inspire الموضوع: أفكار مش حقائق\n"
+                 "/reflect الموضوع: تأمل\n"
+                 "/details: كيف فكّرت آخر مرة\n\n"
+                 "الكتب\n"
+                 "/books: كتبي\n"
+                 "/book السؤال: جاوب من الكتب بس\n"
+                 "/book_delete الرقم: احذف كتاب\n\n"
+                 "المهام\n"
+                 "/task المهمة: مهمة بالخلفية أو تذكير\n"
+                 "/tasks: مهامك\n"
+                 "/task_status الرقم: تفاصيل مهمة\n"
+                 "/task_cancel الرقم: ألغِ مهمة\n\n"
+                 "الصوت\n"
+                 "/voice on: ردّ بصوت على المكتوب كمان\n"
+                 "/voice off: نص بس\n"
+                 "/voice_name: اسمع الأصوات واختار واحد" + tg_extras.HELP_AR + "\n\n"
+                 "بقدر أسمع ملاحظة صوتية وأردّ بنص وصوت.\n"
+                 "ابعتلي ملف PDF أو TXT أو MD أو EPUB وبجاوبك منه، وإذا مش موجود فيه بقولك ما بعرف.\n"
+                 "ما ببعت إشي لميزان من هون."),
         "refuse": "عذراً، هاد المساعد خاص ومربوط بمستخدم واحد بس.\nSorry, this assistant is private and paired with a single user.",
         "slow": "على مهلك شوي، كتير رسائل بدقيقة. جرّب كمان لحظات.",
         "too_long": "(الرسالة طويلة، قرأت أول {n} حرف بس.)\n\n",
@@ -474,7 +483,7 @@ TEXT = {
         "voice_off": "تمام، الرد الصوتي للرسائل المكتوبة طافي. إذا بتبعت ملاحظة صوتية لسا بردّ عليك بنص وبصوت.",
         "voice_status_on": "الرد الصوتي على المكتوب: شغّال. اكتب /voice off لتطفّيه.",
         "voice_status_off": "الرد الصوتي على المكتوب: طافي (بضل شغّال لما تبعت ملاحظة صوتية). اكتب /voice on لتشغّله.",
-        "voice_listen": "عم اسمعك…",
+        "voice_listen": "عم اسمعك",
         "voice_fail": "ما قدرت أسمع الملاحظة الصوتية. جرّب كمان مرة، أو اكتب سؤالك.",
         "voice_too_long": "الملاحظة الصوتية أطول من دقيقتين، أو أكبر من المسموح. اختصرها وجرّب.",
         "voice_empty": "ما التقطت كلام واضح بالملاحظة. جرّب بمكان أهدى، أو اكتب سؤالك.",
@@ -485,7 +494,7 @@ TEXT = {
         "lean": "كنت بميل لـ", "below": "ثقتي أقل من {t}%، فما بغامر",
         "pool_head": "مجمّع {day}: هيك كنت رح أجاوب (تجربة، ما انبعت إشي)",
         "pool_none": "ما في مجمّع منشور هلأ.",
-        "pool_note": "الإجابات الرسمية على السجل ممكن تختلف عن هاي. اكتب /pool رقم لتشوف الدليل.",
+        "pool_note": "اكتب /pool رقم لتشوف النص الإنجليزي والدليل. الإجابات الرسمية ممكن تختلف عن هاي.",
         "pool_bad": "ما في سؤال بهاد الرقم.",
         "pool_fail": "ما قدرت أقرا المجمّع هلأ: {why}",
         "passport_fail": "ما قدرت أقرا جواز السفر هلأ.",
@@ -552,7 +561,7 @@ TEXT = {
         "voice_off": "Okay, voice replies to typed messages are off. I still reply with text and a voice note when you send a voice note.",
         "voice_status_on": "Voice replies to typed messages: on. Type /voice off to turn them off.",
         "voice_status_off": "Voice replies to typed messages: off (I still speak when you send a voice note). Type /voice on to enable them.",
-        "voice_listen": "Listening…",
+        "voice_listen": "Listening",
         "voice_fail": "I could not hear that voice note. Please try again, or type your question.",
         "voice_too_long": "That voice note is longer than two minutes, or larger than the limit. Please shorten it and try again.",
         "voice_empty": "I did not catch clear speech in that note. Try a quieter place, or type your question.",
@@ -627,15 +636,14 @@ def pct(x: float) -> str:
 
 
 def _clip(s: str, n: int) -> str:
-    s = " ".join(str(s).split())
-    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+    """Whole sentences only, never cut with «…» (wording.shorten)."""
+    return wording.shorten(s, n)
 
 
 def verdict_text(lang: str, answer: str, confidence: float | None, threshold: float) -> str:
-    t = TEXT[lang]
-    if answer == "idk" or answer == "IDK" or confidence is None:
-        return f"🤷 {t['idk']} ({t['below'].format(t=pct(threshold))})"
-    return f"{'✅' if answer == 'yes' else '❌'} {t['answer']}: {t[answer]} ({t['conf']} {pct(confidence)}%)"
+    """«آه، متأكد 82%» / «لأ، متأكد 82%» / «ما بعرف: ثقتي تحت 55%»."""
+    a = (answer or "idk").lower()
+    return wording.verdict(a, confidence if a in ("yes", "no") else None, threshold, lang=lang)
 
 
 def format_claim_reply(lang: str, statement: str, thought: dict, threshold: float) -> str:
@@ -657,7 +665,7 @@ def format_claim_reply(lang: str, statement: str, thought: dict, threshold: floa
         lines.append(f"{t['source']}: {src}")
     trace = [x for x in (final.get("trace") or [])][:6]
     if trace:
-        lines += ["", f"{t['trace']}:"] + [f"• {_clip(x, 170)}" for x in trace]
+        lines += ["", f"{t['trace']}:"] + [_clip(x, 170) for x in trace]
     return "\n".join(lines)
 
 
@@ -670,30 +678,46 @@ def format_pool(lang: str, rec: dict, threshold: float, detail: int | None = Non
         if not (1 <= detail <= len(rows)):
             return t["pool_bad"]
         r = rows[detail - 1]
-        out = [f"{detail}) {_clip(r.get('question') or '', 500)}", "",
-               verdict_text(lang, (r.get("answer") or "idk").lower(), r.get("confidence"), threshold)]
+        q = r.get("question") or ""
+        ar = lang == "ar"
+        out = [f"{detail}) {wording.pool_question_ar(q) if ar else q}"]
+        if ar:
+            out.append(f"النص الأصلي: {q}")                     # the English original appears only here
+        out += ["", _pool_verdict(lang, r, threshold)]
         if r.get("p_yes") is not None:
-            out.append(f"P(yes) = {r['p_yes']:.3f}")
+            out.append((f"احتمال آه عندي: {pct(r['p_yes'])}%" if ar else f"My P(yes): {pct(r['p_yes'])}%"))
         if r.get("evidence"):
             out += ["", f"{t['evidence']}: {_clip(r['evidence'], 600)}"]
         if r.get("failures"):
             out.append(_clip("; ".join(map(str, r["failures"])), 300))
         if r.get("trace"):
-            out += ["", f"{t['trace']}:"] + [f"• {_clip(x, 170)}" for x in r["trace"][:6]]
+            out += ["", f"{t['trace']}:"] + [_clip(x, 170) for x in r["trace"][:6]]
         hosts = sorted({(f.get("url") or "").split("/")[2] for f in (r.get("fetch_log") or []) if f.get("url")})
         if hosts:
-            out += ["", "GET: " + ", ".join(hosts)]
+            out += ["", ("المصادر اللي قريتها: " if ar else "Sources read: ") + "، ".join(hosts)]
         return "\n".join(out)
-    out = [t["pool_head"].format(day=rec.get("day") or "?"), ""]
+    day = rec.get("day") or "?"
+    out = [t["pool_head"].format(day=wording.date_ar(day) if lang == "ar" else day), ""]
     for i, r in enumerate(rows[:15], 1):
-        if r.get("skipped"):
-            out.append(f"{i}) {_clip(r.get('question') or '', 140)}\n   → {r['skipped']}")
-            continue
-        a = (r.get("answer") or "idk").lower()
-        v = t["idk"] if a == "idk" else f"{t[a]} {pct(r['confidence'])}%"
-        out.append(f"{i}) {_clip(r.get('question') or '', 140)}\n   → {v}")
-    out += ["", t["pool_note"]]
+        q = r.get("question") or ""
+        out.append(f"{i}) {wording.pool_question_ar(q) if lang == 'ar' else _clip(q, 160)}")
+        out.append(_pool_verdict(lang, r, threshold))
+        out.append("")
+    out.append(t["pool_note"])
     return "\n".join(out)
+
+
+_SKIP_AR = {"closed": "السؤال تسكّر", "resolved": "السؤال انحسم", "void": "السؤال ألغي", "scheduled": "السؤال لسا ما فتح"}
+
+
+def _pool_verdict(lang: str, r: dict, threshold: float) -> str:
+    """One line: the answer and the confidence, or «ما بعرف» with a short reason."""
+    if r.get("skipped"):
+        status = str(r["skipped"]).rsplit(" ", 1)[-1].lower()
+        why = _SKIP_AR.get(status, "ما قدرت أجاوب عليه") if lang == "ar" else str(r["skipped"])
+        return (f"ما بعرف: {why}" if lang == "ar" else f"I don't know: {why}")
+    a = (r.get("answer") or "idk").lower()
+    return verdict_text(lang, a, r.get("confidence"), threshold)
 
 
 # ---------------------------------------------------------------- intent routing
@@ -850,6 +874,7 @@ class TelegramBot(tg_extras.ExtrasMixin):
         self.lang_pref: dict[int, str] = {}
         self.voice_on: dict[int, bool] = {}   # reply with voice to typed messages; default False
         self.voice_name: dict[int, str] = {}  # per-chat Arabic voice (/voice_name); default OTHMAN_TTS_VOICE or Taim
+        self.voice_name.update(self._load_voice_prefs())   # the owner's choice survives restarts
         self.tasks = tasks    # optional TaskStore (background tasks); the worker runs in this process
         self.audit = audit
         self.worker = None
@@ -1195,7 +1220,10 @@ class TelegramBot(tg_extras.ExtrasMixin):
                 self._speak_reply(cid, reply, lang)
             return
         elif cmd == "/voice_name":
-            self.api.send_message(cid, self._set_voice_name(cid, args, lang))
+            if args:
+                self.api.send_message(cid, self._set_voice_name(cid, args, lang))
+            else:
+                self._voice_samples(cid, lang)
         elif cmd in ("/think", "/reflect", "/تأمل", "/تامل"):
             q = " ".join(args).strip()
             mode = "deep" if cmd == "/think" else "reflect"
@@ -1447,6 +1475,67 @@ class TelegramBot(tg_extras.ExtrasMixin):
         if sent:
             self._speak_reply(cid, sent[-1], self.lang_pref.get(cid, lang))
 
+    def _voice_prefs_path(self) -> Path:
+        return Path(self.offsets.path).parent / "voice_prefs.json"
+
+    def _load_voice_prefs(self) -> dict:
+        try:
+            data = json.loads(self._voice_prefs_path().read_text(encoding="utf-8"))
+            return {int(k): v for k, v in data.items() if v in LEVANTINE_VOICES.values()}
+        except (OSError, ValueError, AttributeError, TypeError):
+            return {}
+
+    def _save_voice_pref(self, cid: int, full: str) -> None:
+        try:
+            p = self._voice_prefs_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            data = {str(k): v for k, v in self.voice_name.items()}
+            data[str(cid)] = full
+            p.write_text(json.dumps(data), encoding="utf-8")
+        except OSError as e:
+            log.warning("voice choice not saved: %s", type(e).__name__)
+
+    def _voice_samples(self, cid: int, lang: str) -> None:
+        """/voice_name: a short sample of every Levantine voice, then one button per voice to choose."""
+        from .voice import VOICE_NAMES_AR, VOICE_SAMPLE_AR
+        self.api.send_message(cid, "هاي عيّنة قصيرة من كل صوت شامي. اسمعهم واختار من الأزرار تحت.")
+        failed = 0
+        for key, full in LEVANTINE_VOICES.items():
+            name = VOICE_NAMES_AR.get(key, key)
+            try:
+                self.api.send_recording(cid)
+                with tempfile.TemporaryDirectory(prefix="othman-vs-") as d:
+                    dest = Path(d) / f"{key}.ogg"
+                    synthesize(VOICE_SAMPLE_AR.format(name=name), dest, lang="ar", voice=full)
+                    self.api.send_voice(cid, dest, caption=f"{name} ({key})")
+            except Exception as e:                       # no network / no ffmpeg: still offer the buttons
+                log.info("voice sample %s failed (%s)", key, type(e).__name__)
+                failed += 1
+        cur = pick_voice("ar", self.voice_name.get(cid))
+        rows, row = [], []
+        for key, full in LEVANTINE_VOICES.items():
+            row.append((("✓ " if full == cur else "") + VOICE_NAMES_AR.get(key, key), f"n|{key}"))
+            if len(row) == 3:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        cur_key = next((k for k, v in LEVANTINE_VOICES.items() if v == cur), "")
+        note = ("ما قدرت أعمل العيّنات هلأ لأن خدمة الصوت مش متاحة، بس بتقدر تختار من الأزرار.\n"
+                if failed == len(LEVANTINE_VOICES) else "")
+        self.api.send_message(cid, f"{note}صوتي الحالي: {VOICE_NAMES_AR.get(cur_key, cur)}. اختار صوت:",
+                              reply_markup=ui.inline(rows))
+
+    def _choose_voice(self, cid: int, key: str, lang: str) -> None:
+        from .voice import VOICE_NAMES_AR
+        full = resolve_voice_name(key)
+        if full is None:
+            self.api.send_message(cid, "ما بعرف هالصوت.")
+            return
+        self.voice_name[cid] = full
+        self._save_voice_pref(cid, full)
+        self.api.send_message(cid, f"تمام، صوتي صار {VOICE_NAMES_AR.get(key, key)}، ورح أضل عليه حتى بعد ما أرجع أشتغل.")
+
     def _set_voice_name(self, cid: int, args: list[str], lang: str) -> str:
         names = ", ".join(LEVANTINE_VOICES)
         cur = pick_voice("ar", self.voice_name.get(cid))
@@ -1457,6 +1546,7 @@ class TelegramBot(tg_extras.ExtrasMixin):
         if full is None:
             return (f"ما بعرف هالصوت. الأصوات: {names}" if lang == "ar" else f"Unknown voice. Voices: {names}")
         self.voice_name[cid] = full
+        self._save_voice_pref(cid, full)
         return (f"تمام، صوتي صار {full}." if lang == "ar" else f"Okay, my Arabic voice is now {full}.")
 
     def _speak_reply(self, cid: int, reply: str, lang: str) -> None:
@@ -1807,6 +1897,9 @@ class TelegramBot(tg_extras.ExtrasMixin):
             return
         if act == "t":
             self._tool(cid, key, lang)
+            return
+        if act == "n":                                   # a voice chosen from the /voice_name buttons
+            self._choose_voice(cid, key, lang)
             return
         question = answer = ""
         if key.startswith("m"):

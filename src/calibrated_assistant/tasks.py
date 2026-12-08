@@ -684,7 +684,8 @@ def format_task_line(t: Task, lang: str) -> str:
     when = ""
     if t.schedule and t.status == "queued":
         when = " · " + describe_schedule(t.schedule, lang)
-    req = t.request if len(t.request) <= 60 else t.request[:59] + "…"
+    from .wording import shorten
+    req = shorten(t.request, 60)
     return f"#{t.id} · {kind_label(t.kind, lang)} · {st}{when}\n   {req}"
 
 
