@@ -436,7 +436,7 @@ TEXT = {
         "paired": "تمام، انربطت فيك. هاد البوت الك لحالك من هلأ، وأي حدا تاني برفضه.\n\n",
         "help": ui.MENU_AR,
         "help_full": ("الأوامر:\n"
-                 "/pool: أسئلة بركة اليوم وشو كنت رح أجاوب (تجربة بس، ما بنبعت إشي)\n"
+                 "/pool: أسئلة مجمّع اليوم وشو كنت رح أجاوب (تجربة بس، ما بنبعت إشي)\n"
                  "/pool 3: تفاصيل ودليل السؤال رقم 3\n"
                  "/passport: رابط جواز السفر العام وملخّصه\n"
                  "/remember الحقيقة: احفظ شي عنك أو عن شغلك (أو /remember الموضوع: القيمة، والقيمة القديمة بتضل محفوظة)\n"
@@ -483,13 +483,13 @@ TEXT = {
         "yes": "آه", "no": "لأ", "idk": "ما بعرف",
         "answer": "الجواب", "conf": "ثقتي", "understood": "فهمت السؤال هيك", "evidence": "الدليل", "trace": "كيف وصلت",
         "lean": "كنت بميل لـ", "below": "ثقتي أقل من {t}%، فما بغامر",
-        "pool_head": "بركة {day}: هيك كنت رح أجاوب (تجربة، ما انبعت إشي)",
-        "pool_none": "ما في بركة منشورة هلأ.",
+        "pool_head": "مجمّع {day}: هيك كنت رح أجاوب (تجربة، ما انبعت إشي)",
+        "pool_none": "ما في مجمّع منشور هلأ.",
         "pool_note": "الإجابات الرسمية على السجل ممكن تختلف عن هاي. اكتب /pool رقم لتشوف الدليل.",
         "pool_bad": "ما في سؤال بهاد الرقم.",
-        "pool_fail": "ما قدرت أقرا البركة هلأ: {why}",
+        "pool_fail": "ما قدرت أقرا المجمّع هلأ: {why}",
         "passport_fail": "ما قدرت أقرا جواز السفر هلأ.",
-        "passport": "جواز عثمان العام: {url}\nالإصدار: {ver}\nإجابات مسجّلة: {sub}، منها محسومة: {res}\nالحالة: {status}\nبيحتاج {need} إجابة محسومة من البركة قبل ما ينحسب تقييمه رسمياً.",
+        "passport": "جواز عثمان العام: {url}\nالإصدار: {ver}\nإجابات مسجّلة: {sub}، منها محسومة: {res}\nالحالة: {status}\nبيحتاج {need} إجابة محسومة من المجمّع قبل ما ينحسب تقييمه رسمياً.",
         "mem_none": "الذاكرة لسا فاضية: ما في نتائج محسومة تعلّمت منها.",
         "mem_head": "الذاكرة طويلة المدى: {n} إجابة محسومة، إصابات {hits} ({rate}%), متوسط الثقة {conf}%، Brier {brier}.",
         "no_model": "هلأ ما عندي نموذج لغوي شغّال، فبقدر أجاوب على الأوامر وأسئلة الحساب البسيطة بس.",
@@ -1114,6 +1114,10 @@ class TelegramBot(tg_extras.ExtrasMixin):
             self.api.send_message(cid, t["help"], reply_markup=MAIN_KEYBOARD)
         elif cmd == "/commands":                       # the old full list, for the curious
             self.api.send_message(cid, t["help_full"])
+        elif cmd in ("/mizan_news", "/اخبار_ميزان"):    # read-only public news from qants.fyi; no token, no sending
+            self.api.send_typing(cid)
+            from . import mizan_news
+            self.api.send_message(cid, mizan_news.news_text(lang))
         elif cmd in ("/tools", "/الأدوات", "/ادوات"):
             self._tools_panel(cid, lang)
         elif cmd == "/reset":
@@ -1742,7 +1746,7 @@ class TelegramBot(tg_extras.ExtrasMixin):
             self.api.send_message(cid, (ui.FOLLOW_UP if lang == "ar" else ui.FOLLOW_UP_EN)[tool])
         elif tool in ("skills", "academy"):
             self._extra_command(cid, "/" + tool, [], lang)
-        elif tool in ("books", "pool", "commands", "memory"):
+        elif tool in ("books", "pool", "commands", "memory", "mizan_news"):
             self._command(cid, "/" + tool, [], lang)
 
     def _pending_input(self, cid: int, mode: str, text: str, lang: str, lang_hint: str | None) -> None:

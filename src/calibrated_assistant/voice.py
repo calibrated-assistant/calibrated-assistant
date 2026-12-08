@@ -56,7 +56,7 @@ _SPOKEN = [
     (re.compile(r"^(?:slash\s+)?(?:books|الكتب|كتبي)\b", re.I), "/books"),
     (re.compile(r"^(?:slash\s+)?(?:book\s+delete|احذف(?:\s+ال)?كتاب)\b", re.I), "/book_delete"),
     (re.compile(r"^(?:slash\s+)?(?:book|كتاب)\b", re.I), "/book"),
-    (re.compile(r"^(?:slash\s+)?(?:pool|البركة|بركة)\b", re.I), "/pool"),
+    (re.compile(r"^(?:slash\s+)?(?:pool|(?:ال)?مجم[ّ]?ع|(?:ال)?بركة)\b", re.I), "/pool"),
     (re.compile(r"^(?:slash\s+)?(?:passport|الجواز|جواز)\b", re.I), "/passport"),
     (re.compile(r"^(?:slash\s+)?(?:memory|الذاكرة|ذاكرتك)\b", re.I), "/memory"),
     (re.compile(r"^(?:slash\s+)?(?:reset|امسح(?:\s+ال)?سياق|صفّر)\b", re.I), "/reset"),

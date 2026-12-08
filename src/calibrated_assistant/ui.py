@@ -53,9 +53,10 @@ MENU_EN = ("Hi, I'm Othman 👋\n"
 # 🧰 the tools panel: one tap instead of a typed command. Tools that need a question ask for it next.
 TOOLS = [("think", "🧠 فكّر بعمق"), ("analyze", "🔎 حلّل"), ("inspire", "💡 أفكار"), ("reflect", "✨ تأمل"),
          ("books", "📚 مصادري"), ("memory", "📝 ذاكرتي"), ("skills", "🧩 مهاراتي"), ("academy", "🎓 الأكاديمية"),
-         ("pool", "⚖️ ميزان اليوم"), ("commands", "📖 كل الأوامر")]
+         ("pool", "⚖️ أسئلة ميزان اليوم (تجربة)"), ("mizan_news", "📰 أخبار ميزان"), ("commands", "📖 كل الأوامر")]
 TOOLS_EN = {"think": "🧠 Think deeply", "analyze": "🔎 Analyze", "inspire": "💡 Ideas", "reflect": "✨ Reflect",
-            "books": "📚 My sources", "memory": "📝 My memory", "skills": "🧩 Skills", "academy": "🎓 Academy", "pool": "⚖️ Today's pool",
+            "books": "📚 My sources", "memory": "📝 My memory", "skills": "🧩 Skills", "academy": "🎓 Academy", "pool": "⚖️ Today's Mizan questions (dry run)",
+            "mizan_news": "📰 Mizan news",
             "commands": "📖 All commands"}
 TOOL_INPUT = ("think", "analyze", "inspire", "reflect")        # these ask for a question first
 TOOLS_INTRO = "شو بدك نعمل؟ اختار 👇"
