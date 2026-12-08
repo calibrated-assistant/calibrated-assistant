@@ -1110,6 +1110,8 @@ class TelegramBot(tg_extras.ExtrasMixin):
             self.api.send_message(cid, t["help"], reply_markup=MAIN_KEYBOARD)
         elif cmd == "/commands":                       # the old full list, for the curious
             self.api.send_message(cid, t["help_full"])
+        elif cmd in ("/tools", "/الأدوات", "/ادوات"):
+            self._tools_panel(cid, lang)
         elif cmd == "/reset":
             self.history.pop(cid, None)
             self.api.send_message(cid, t["reset"])
@@ -1152,8 +1154,9 @@ class TelegramBot(tg_extras.ExtrasMixin):
             self.api.send_message(cid, self._ask_book(q, lang))
         elif cmd in ("/analyze", "/analyse"):
             q = " ".join(args).strip()
-            if not q:
-                self.api.send_message(cid, t["analyze_need"])
+            if not q:                                    # a bare /analyze (e.g. from the menu): ask, then take the next message
+                self.pending[cid] = ("analyze", self.clock())
+                self.api.send_message(cid, (ui.FOLLOW_UP if lang == "ar" else ui.FOLLOW_UP_EN)["analyze"])
                 return
             lang = self.lang_pref[cid] = detect_lang(q)
             self.api.send_typing(cid)
@@ -1164,7 +1167,8 @@ class TelegramBot(tg_extras.ExtrasMixin):
         elif cmd == "/inspire":
             n, q = parse_inspire_args(args)
             if not q:
-                self.api.send_message(cid, t["inspire_need"])
+                self.pending[cid] = ("inspire", self.clock())
+                self.api.send_message(cid, (ui.FOLLOW_UP if lang == "ar" else ui.FOLLOW_UP_EN)["inspire"])
                 return
             lang = self.lang_pref[cid] = detect_lang(q)
             if self.tasks is not None:          # inspiration defaults to the تأمل mode
@@ -1182,7 +1186,9 @@ class TelegramBot(tg_extras.ExtrasMixin):
             q = " ".join(args).strip()
             mode = "deep" if cmd == "/think" else "reflect"
             if not q:
-                self.api.send_message(cid, THINK_TEXT[lang]["need_" + mode])
+                tool = "think" if mode == "deep" else "reflect"
+                self.pending[cid] = (tool, self.clock())
+                self.api.send_message(cid, (ui.FOLLOW_UP if lang == "ar" else ui.FOLLOW_UP_EN)[tool])
                 return
             if self.tasks is None:
                 self.api.send_message(cid, taskmod.T[lang]["none"])
@@ -1637,6 +1643,8 @@ class TelegramBot(tg_extras.ExtrasMixin):
             self._command(cid, "/tasks", [], lang)
         elif mode == "books":
             self._command(cid, "/books", [], lang)
+        elif mode == "tools":
+            self._tools_panel(cid, lang)
         elif mode == "voice":
             on = not self.voice_on.get(cid, False)
             self.voice_on[cid] = on
@@ -1644,7 +1652,25 @@ class TelegramBot(tg_extras.ExtrasMixin):
         else:
             self.api.send_message(cid, TEXT[lang]["help"], reply_markup=MAIN_KEYBOARD)
 
+    def _tools_panel(self, cid: int, lang: str) -> None:
+        self.api.send_message(cid, ui.TOOLS_INTRO if lang == "ar" else ui.TOOLS_INTRO_EN,
+                              reply_markup=ui.tools_markup(lang))
+
+    def _tool(self, cid: int, tool: str, lang: str) -> None:
+        """One tap from the 🧰 panel. Tools that need a question ask for it; the next message is the input."""
+        self.pending.pop(cid, None)
+        if tool in ui.TOOL_INPUT:
+            self.pending[cid] = (tool, self.clock())
+            self.api.send_message(cid, (ui.FOLLOW_UP if lang == "ar" else ui.FOLLOW_UP_EN)[tool])
+        elif tool in ("skills", "academy"):
+            self._extra_command(cid, "/" + tool, [], lang)
+        elif tool in ("books", "pool", "commands"):
+            self._command(cid, "/" + tool, [], lang)
+
     def _pending_input(self, cid: int, mode: str, text: str, lang: str, lang_hint: str | None) -> None:
+        if mode in ui.TOOL_INPUT:
+            self._command(cid, "/" + mode, text.split(), lang)
+            return
         if mode == "remind":
             if self.tasks is None:
                 self.api.send_message(cid, taskmod.T[lang]["none"])
@@ -1697,6 +1723,9 @@ class TelegramBot(tg_extras.ExtrasMixin):
         if act == "c":
             self._cancel_task(cid, key, lang)
             return
+        if act == "t":
+            self._tool(cid, key, lang)
+            return
         question = answer = ""
         if key.startswith("m"):
             c = self._ctx.get(key)
@@ -1739,21 +1768,21 @@ class TelegramBot(tg_extras.ExtrasMixin):
         owner = self.owners.load()
         if owner is None or not self.announce:
             return
-        marker = Path(self.offsets.path).parent / "keyboard_v2"
+        marker = Path(self.offsets.path).parent / "keyboard_v3"
         marker.parent.mkdir(parents=True, exist_ok=True)
         try:
             self.api.set_commands(ui.COMMANDS_AR)
             self.api.set_commands(ui.COMMANDS_EN, "en")
         except TelegramError as e:
             log.warning("setMyCommands failed: %s", e)
-        if marker.exists() or (self.lease is not None and self.lease.extra.get("kb2")):
+        if marker.exists() or (self.lease is not None and self.lease.extra.get("kb3")):
             return
         try:
-            self.api.send_message(owner["user_id"], "بسّطت كل شي 🙂 احكي معي عادي متل ما بتحكي مع صاحبك، وتحت 4 أزرار بس.",
-                                  reply_markup=MAIN_KEYBOARD)
+            self.api.send_message(owner["user_id"], "حدّثت الأزرار 🙂 احكي معي عادي، ولما بدك شي محدد اضغط 🧰 الأدوات: "
+                                  "كل قدراتي بضغطة وحدة، بدون ما تحفظ أوامر.", reply_markup=MAIN_KEYBOARD)
             marker.write_text("1")
             if self.lease is not None:
-                self.lease.set_extra("kb2", 1)
+                self.lease.set_extra("kb3", 1)
             log.info("simple keyboard announced to the owner (once)")
         except TelegramError as e:
             log.warning("keyboard announce failed: %s", e)

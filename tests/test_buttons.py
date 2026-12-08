@@ -15,9 +15,10 @@ def mk(tmp_path):
     return bot, api, model
 
 
-def test_keyboard_has_only_four_arabic_buttons():
+def test_keyboard_has_five_arabic_buttons_with_tools():
+    # Dec 2026: a fifth button «🧰 الأدوات» opens every capability with one tap (was four buttons)
     labels = [b["text"] for row in ui.MAIN_KEYBOARD["keyboard"] for b in row]
-    assert labels == ["💬 احكي", "⏰ ذكّرني", "📋 مهامي", "🔊 الصوت"]
+    assert labels == ["💬 احكي", "🧰 الأدوات", "⏰ ذكّرني", "📋 مهامي", "🔊 الصوت"]
     assert ui.MAIN_KEYBOARD["is_persistent"] and ui.MAIN_KEYBOARD["resize_keyboard"]
 
 
@@ -124,5 +125,31 @@ def test_callback_data_fits_telegrams_limit():
 
 def test_command_menu_is_short_arabic_with_latin_names():
     assert all(c[0].isascii() and c[0].islower() for c in ui.COMMANDS_AR)
-    assert [c[0] for c in ui.COMMANDS_AR] == ["remind", "tasks", "voice", "help", "start"]
+    assert [c[0] for c in ui.COMMANDS_AR] == ["tools", "remind", "tasks", "think", "academy", "voice", "help", "start"]
     assert any("ذكّرني" in c[1] for c in ui.COMMANDS_AR)
+
+
+def test_tools_button_opens_a_panel_and_each_tool_works_with_one_tap(tmp_path):
+    bot, api, model = mk(tmp_path)
+    bot.handle_update(upd(1, OWNER, "🧰 الأدوات"))
+    data = [b["callback_data"] for row in api.markups[-1]["inline_keyboard"] for b in row]
+    assert data == [f"t|{k}" for k, _ in ui.TOOLS]
+    assert all(len(d.encode()) <= 64 for d in data)
+    # a tool that needs a question asks for it, and the next message becomes the input
+    bot.handle_update(cb(2, OWNER, "t|analyze"))
+    cid = OWNER["id"]
+    assert "حلّل" in api.texts()[-1] and bot.pending[cid][0] == "analyze"
+    sent = []
+    bot._command = lambda cid, cmd, args, lang: sent.append((cmd, " ".join(args)))
+    bot.handle_update(upd(3, OWNER, "سوق الوكلاء"))
+    assert sent == [("/analyze", "سوق الوكلاء")]
+
+
+def test_unknown_tool_callback_is_ignored():
+    assert ui.parse_callback("t|rm-rf") is None and ui.parse_callback("t|think") == ("t", "think")
+
+
+def test_bare_think_from_the_menu_asks_for_the_question(tmp_path):
+    bot, api, model = mk(tmp_path)
+    bot.handle_update(upd(1, OWNER, "/think"))
+    assert "بعمق" in api.texts()[-1] and bot.pending[OWNER["id"]][0] == "think"

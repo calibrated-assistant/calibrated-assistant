@@ -454,7 +454,7 @@ def test_analyze_and_inspire_commands_reply_in_arabic_and_do_not_save_facts(tmp_
 
     bot, api, _ = make_bot(tmp_path, model=M())
     bot.handle_update(upd(1, OWNER, "/analyze"))
-    assert "اكتب /analyze" in api.texts()[-1]
+    assert "ابعتلي الموضوع" in api.texts()[-1]          # a bare command now asks for the topic (Dec 2026)
     bot.handle_update(upd(2, OWNER, "/analyze سوق الذكاء الاصطناعي"))
     out = api.texts()[-1]
     assert "تحليل:" in out and "السوق كبر بسرعة" in out and "الثقة:" in out
@@ -464,7 +464,7 @@ def test_analyze_and_inspire_commands_reply_in_arabic_and_do_not_save_facts(tmp_
     assert insp.startswith("💡 أفكار لا حقائق\nأفكار، مش حقائق") and "جولة على ضفة النهر" in insp
     assert "ثقة" not in insp and "%" not in insp
     bot.handle_update(upd(4, OWNER, "/inspire"))
-    assert "اكتب /inspire" in api.texts()[-1]
+    assert "عن شو بدك أفكار" in api.texts()[-1]
 
 
 def test_analyze_english_and_http_read_tools_include_them(tmp_path):

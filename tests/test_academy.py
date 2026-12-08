@@ -337,3 +337,13 @@ def test_academy_never_touches_mizan():
         calls = {n.func.attr if isinstance(n.func, ast.Attribute) else getattr(n.func, "id", "")
                  for n in ast.walk(tree) if isinstance(n, ast.Call)}
         assert not {c for c in calls if "mizan" in c.lower() or c.startswith("submit")}, (name, calls)
+
+
+def test_telegram_academy_card_is_read_only_and_in_arabic(env):
+    from calibrated_assistant.tg_extras import academy_text
+    a, _ = env
+    n = len(a.ledger.records())
+    out = academy_text("ar", academy=a)
+    assert "المستوى الحالي 0 من 8" in out and "📖 1. الأساسيات" in out and "🔒 2." in out
+    assert "cosine-similarity: ما انبنت لسا" in out and "الامتحان: لسا ما نجحت فيه" in out
+    assert len(a.ledger.records()) == n                       # showing the card writes nothing
