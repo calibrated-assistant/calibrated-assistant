@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import hashlib
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -53,11 +54,13 @@ class RunResult:
     seconds: float = 0.0
     limits: dict = field(default_factory=dict)
     error: str = ""
+    code_sha: str = ""          # SHA-256 of exactly the code that ran (skills / academy evidence)
+    profile: str = "stdlib"     # stdlib (this sandbox) | agent (phase 2, docs/ACADEMY_SPEC.md 7.2)
 
     def to_dict(self) -> dict:
         return {"ok": self.ok, "exit_code": self.exit_code, "stdout": self.stdout, "stderr": self.stderr,
                 "timed_out": self.timed_out, "seconds": round(self.seconds, 2), "limits": self.limits,
-                "error": self.error}
+                "error": self.error, "code_sha": self.code_sha, "profile": self.profile}
 
 
 # The guard runs inside the child before the user's code. Paths are passed as argv, never via the environment.
@@ -225,8 +228,9 @@ def run_python(code: str, *, timeout: float = DEFAULT_TIMEOUT, memory_mb: int = 
     if not force and not enabled(env):
         raise SandboxDisabled("the sandbox is off (set OTHMAN_SANDBOX=1 to turn it on)")
     code = code or ""
+    sha = hashlib.sha256(code.encode("utf-8")).hexdigest()
     if len(code) > MAX_CODE_CHARS:
-        return RunResult(False, None, "", "", error=f"code longer than {MAX_CODE_CHARS} characters")
+        return RunResult(False, None, "", "", error=f"code longer than {MAX_CODE_CHARS} characters", code_sha=sha)
     limits = {"timeout_s": timeout, "memory_mb": memory_mb, "network": "blocked", "env": "empty",
               "files": "temp folder only"}
     work = tempfile.mkdtemp(prefix="othman-sbx-")
@@ -267,10 +271,10 @@ def run_python(code: str, *, timeout: float = DEFAULT_TIMEOUT, memory_mb: int = 
         dec = lambda b: (b or b"").decode("utf-8", errors="replace")[:MAX_OUTPUT_CHARS]
         rc = proc.returncode
         return RunResult(ok=(rc == 0 and not timed_out), exit_code=rc, stdout=dec(out), stderr=_tidy(dec(err), work),
-                         timed_out=timed_out, seconds=time.monotonic() - t0, limits=limits)
+                         timed_out=timed_out, seconds=time.monotonic() - t0, limits=limits, code_sha=sha)
     except OSError as e:
         return RunResult(False, None, "", "", seconds=time.monotonic() - t0, limits=limits,
-                         error=f"sandbox could not start ({type(e).__name__})")
+                         error=f"sandbox could not start ({type(e).__name__})", code_sha=sha)
     finally:
         if job is not None:
             job.close()

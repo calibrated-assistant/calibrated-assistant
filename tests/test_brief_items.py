@@ -325,7 +325,8 @@ def test_run_then_skill_save_marks_the_recipe_tested(tmp_path, monkeypatch):
     s = bot.skills_store.get("counter")
     assert s.tested and "for i in range(3)" in s.code
     bot.handle_update(upd(3, OWNER, "/skills"))
-    assert "✅ counter" in api.texts()[-1] and "🧪 calibrated-claim" in api.texts()[-1]
+    # ACADEMY_SPEC 4.1: a seed recipe has no code, so it shows as LEARNED (was "🧪", changed deliberately in 1.2)
+    assert "✅ counter [TESTED]" in api.texts()[-1] and "📘 calibrated-claim [LEARNED]" in api.texts()[-1]
     bot.handle_update(upd(4, OWNER, "/run 1/0"))
     assert "❌" in api.texts()[-1] and "ZeroDivisionError" in api.texts()[-1]
     bot.handle_update(upd(5, OWNER, "/skill_save broken | divide"))   # failed run: saved, but NOT tested

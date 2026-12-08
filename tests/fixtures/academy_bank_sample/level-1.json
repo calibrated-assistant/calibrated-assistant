@@ -1,0 +1,327 @@
+{
+ "bank_id": "sample-NOT-FOR-CERTIFICATION",
+ "level": 1,
+ "version": "test",
+ "items": [
+  {
+   "id": "s-mcq-0",
+   "type": "mcq",
+   "topic": "sample-mcq",
+   "prompt": "SAMPLE: which letter is A?",
+   "choices": {
+    "A": "A",
+    "B": "B",
+    "C": "C",
+    "D": "D"
+   },
+   "answer": "A"
+  },
+  {
+   "id": "s-mcq-1",
+   "type": "mcq",
+   "topic": "sample-mcq",
+   "prompt": "SAMPLE: which letter is B?",
+   "choices": {
+    "A": "A",
+    "B": "B",
+    "C": "C",
+    "D": "D"
+   },
+   "answer": "B"
+  },
+  {
+   "id": "s-mcq-2",
+   "type": "mcq",
+   "topic": "sample-mcq",
+   "prompt": "SAMPLE: which letter is C?",
+   "choices": {
+    "A": "A",
+    "B": "B",
+    "C": "C",
+    "D": "D"
+   },
+   "answer": "C"
+  },
+  {
+   "id": "s-mcq-3",
+   "type": "mcq",
+   "topic": "sample-mcq",
+   "prompt": "SAMPLE: which letter is D?",
+   "choices": {
+    "A": "A",
+    "B": "B",
+    "C": "C",
+    "D": "D"
+   },
+   "answer": "D"
+  },
+  {
+   "id": "s-mcq-4",
+   "type": "mcq",
+   "topic": "sample-mcq",
+   "prompt": "SAMPLE: which letter is A?",
+   "choices": {
+    "A": "A",
+    "B": "B",
+    "C": "C",
+    "D": "D"
+   },
+   "answer": "A"
+  },
+  {
+   "id": "s-mcq-5",
+   "type": "mcq",
+   "topic": "sample-mcq",
+   "prompt": "SAMPLE: which letter is B?",
+   "choices": {
+    "A": "A",
+    "B": "B",
+    "C": "C",
+    "D": "D"
+   },
+   "answer": "B"
+  },
+  {
+   "id": "s-mcq-6",
+   "type": "mcq",
+   "topic": "sample-mcq",
+   "prompt": "SAMPLE: which letter is C?",
+   "choices": {
+    "A": "A",
+    "B": "B",
+    "C": "C",
+    "D": "D"
+   },
+   "answer": "C"
+  },
+  {
+   "id": "s-mcq-7",
+   "type": "mcq",
+   "topic": "sample-mcq",
+   "prompt": "SAMPLE: which letter is D?",
+   "choices": {
+    "A": "A",
+    "B": "B",
+    "C": "C",
+    "D": "D"
+   },
+   "answer": "D"
+  },
+  {
+   "id": "s-mcq-8",
+   "type": "mcq",
+   "topic": "sample-mcq",
+   "prompt": "SAMPLE: which letter is A?",
+   "choices": {
+    "A": "A",
+    "B": "B",
+    "C": "C",
+    "D": "D"
+   },
+   "answer": "A"
+  },
+  {
+   "id": "s-mcq-9",
+   "type": "mcq",
+   "topic": "sample-mcq",
+   "prompt": "SAMPLE: which letter is B?",
+   "choices": {
+    "A": "A",
+    "B": "B",
+    "C": "C",
+    "D": "D"
+   },
+   "answer": "B"
+  },
+  {
+   "id": "s-num-0",
+   "type": "numeric",
+   "topic": "sample-num",
+   "prompt": "SAMPLE: 0+0?",
+   "answer": 0,
+   "tol": 0
+  },
+  {
+   "id": "s-num-1",
+   "type": "numeric",
+   "topic": "sample-num",
+   "prompt": "SAMPLE: 1+1?",
+   "answer": 2,
+   "tol": 0
+  },
+  {
+   "id": "s-num-2",
+   "type": "numeric",
+   "topic": "sample-num",
+   "prompt": "SAMPLE: 2+2?",
+   "answer": 4,
+   "tol": 0
+  },
+  {
+   "id": "s-num-3",
+   "type": "numeric",
+   "topic": "sample-num",
+   "prompt": "SAMPLE: 3+3?",
+   "answer": 6,
+   "tol": 0
+  },
+  {
+   "id": "s-tf-0",
+   "type": "tf",
+   "topic": "sample-tf",
+   "prompt": "SAMPLE: 0 is even.",
+   "answer": true
+  },
+  {
+   "id": "s-tf-1",
+   "type": "tf",
+   "topic": "sample-tf",
+   "prompt": "SAMPLE: 1 is even.",
+   "answer": false
+  },
+  {
+   "id": "s-tf-2",
+   "type": "tf",
+   "topic": "sample-tf",
+   "prompt": "SAMPLE: 2 is even.",
+   "answer": true
+  },
+  {
+   "id": "s-tf-3",
+   "type": "tf",
+   "topic": "sample-tf",
+   "prompt": "SAMPLE: 3 is even.",
+   "answer": false
+  },
+  {
+   "id": "s-tf-4",
+   "type": "tf",
+   "topic": "sample-tf",
+   "prompt": "SAMPLE: 4 is even.",
+   "answer": true
+  },
+  {
+   "id": "s-tf-5",
+   "type": "tf",
+   "topic": "sample-tf",
+   "prompt": "SAMPLE: 5 is even.",
+   "answer": false
+  },
+  {
+   "id": "s-tf-6",
+   "type": "tf",
+   "topic": "sample-tf",
+   "prompt": "SAMPLE: 6 is even.",
+   "answer": true
+  },
+  {
+   "id": "s-code-add",
+   "type": "code_io",
+   "topic": "sample-code",
+   "prompt": "SAMPLE: implement add(a, b)",
+   "function": "add",
+   "signature": "add(a, b)",
+   "cases": [
+    {
+     "args": [
+      1,
+      2
+     ],
+     "expect": 3
+    },
+    {
+     "args": [
+      -1,
+      1
+     ],
+     "expect": 0
+    },
+    {
+     "args": [
+      2.5,
+      0.5
+     ],
+     "expect": 3.0
+    }
+   ],
+   "tol": 1e-09
+  },
+  {
+   "id": "s-code-rev",
+   "type": "code_io",
+   "topic": "sample-code",
+   "prompt": "SAMPLE: implement rev(xs: list) -> list",
+   "function": "rev",
+   "signature": "rev(xs: list) -> list",
+   "cases": [
+    {
+     "args": [
+      [
+       1,
+       2,
+       3
+      ]
+     ],
+     "expect": [
+      3,
+      2,
+      1
+     ]
+    },
+    {
+     "args": [
+      []
+     ],
+     "expect": []
+    }
+   ],
+   "tol": 1e-09
+  },
+  {
+   "id": "s-code-square",
+   "type": "code_io",
+   "topic": "sample-code",
+   "prompt": "SAMPLE: implement square(x)",
+   "function": "square",
+   "signature": "square(x)",
+   "cases": [
+    {
+     "args": [
+      3
+     ],
+     "expect": 9
+    },
+    {
+     "args": [
+      -2
+     ],
+     "expect": 4
+    }
+   ],
+   "tol": 1e-09
+  },
+  {
+   "id": "s-code-words",
+   "type": "code_io",
+   "topic": "sample-code",
+   "prompt": "SAMPLE: implement words(s: str) -> int",
+   "function": "words",
+   "signature": "words(s: str) -> int",
+   "cases": [
+    {
+     "args": [
+      "a b  c"
+     ],
+     "expect": 3
+    },
+    {
+     "args": [
+      ""
+     ],
+     "expect": 0
+    }
+   ],
+   "tol": 1e-09
+  }
+ ]
+}

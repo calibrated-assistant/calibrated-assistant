@@ -103,10 +103,11 @@ class ExtrasMixin:
             else:
                 lines = [("مكتبة المهارات:" if ar else "Skills library:")]
                 for s in items[:40]:
-                    mark = "✅" if s.tested else "🧪"
-                    lines.append(f"{mark} {s.name}: {s.problem[:80]}")
-                lines.append("✅ مجرَّبة بالصندوق · 🧪 مش مجرَّبة. /skill الاسم للتفاصيل." if ar else
-                             "✅ tested in the sandbox · 🧪 not tested. /skill name for details.")
+                    mark = {"TESTED": "✅", "FAILED": "❌", "LEARNED": "📘"}.get(s.status, "🧪")
+                    lines.append(f"{mark} {s.name} [{s.status}]: {s.problem[:80]}")
+                lines.append("✅ مجرَّبة بالصندوق · ❌ فشلت · 🧪 مش مجرَّبة · 📘 معرفة بلا كود. /skill الاسم للتفاصيل."
+                             if ar else "✅ tested in the sandbox · ❌ failed · 🧪 not tested · 📘 knowledge, no code. "
+                             "/skill name for details.")
                 say("\n".join(lines))
         elif cmd == "/skill":
             s = self._skills().get(rest.strip()) if rest.strip() else None
@@ -174,6 +175,7 @@ class ExtrasMixin:
             s, r = skillmod.test_skill(self._skills(), name)
         except skillmod.SkillError as e:
             return str(e)
-        head = (f"✅ الوصفة «{s.name}» صارت مجرَّبة." if s.tested else f"❌ الوصفة «{s.name}» ضلّت مش مجرَّبة.") if ar \
-            else (f"✅ «{s.name}» is now tested." if s.tested else f"❌ «{s.name}» stays untested.")
+        head = (f"✅ الوصفة «{s.name}» صارت مجرَّبة (TESTED)." if s.tested else
+                f"❌ الوصفة «{s.name}» فشلت بالصندوق (FAILED). صلّح الكود وجرّب مرة ثانية.") if ar \
+            else (f"✅ «{s.name}» is now TESTED." if s.tested else f"❌ «{s.name}» FAILED in the sandbox.")
         return head + "\n" + sandbox.format_result(r, lang)

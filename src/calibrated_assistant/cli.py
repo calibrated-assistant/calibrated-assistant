@@ -7,6 +7,8 @@
   calibrated-assistant ingest RUN_DIR             reflect: write a saved, scored run into long-term memory
   calibrated-assistant report RUN_DIR             render a markdown report from a saved run
   calibrated-assistant ui                         local web UI on 127.0.0.1 (no ledger buttons)
+  calibrated-assistant academy ACTION ...          QANTS Agent Academy (docs/ACADEMY_SPEC.md): curriculum, status,
+                                                  study, skill-test, exam, analyze, reverify, promote, verify-ledger
   calibrated-assistant telegram                   Telegram chat bot (read-only; token from OTHMAN_TELEGRAM_BOT_TOKEN; scripts/telegram_bot.sh)
 """
 from __future__ import annotations
@@ -172,6 +174,71 @@ def cmd_report(cfg, a) -> int:
     return 0
 
 
+def cmd_academy(cfg, a) -> int:
+    """The academy never submits anything to Mizan; see docs/ACADEMY_SPEC.md."""
+    from . import academy as ac
+    act = a.action
+    if act == "curriculum":
+        for lv in ac.CURRICULUM:
+            print(f"{lv.n}. {lv.title_en} / {lv.title_ar}  (phase {lv.phase}; needs {', '.join(lv.needs)})")
+            print(f"   topics: {', '.join(lv.objectives)}")
+            if lv.skills:
+                print(f"   skills (TESTED + assert + ledger record): {', '.join(lv.skills)}")
+            if lv.projects:
+                print(f"   projects: {', '.join(lv.projects)}")
+        return 0
+    acad = ac.default_academy()
+    if act == "verify-ledger":
+        ok, bad = acad.ledger.verify()
+        print(f"ledger {'OK' if ok else f'BROKEN at record {bad}'}: {acad.ledger.path} ({len(acad.ledger.records())} records)")
+        return 0 if ok else 1
+    if act == "status":
+        st = acad.status()
+        print(f"current level: {st['current_level']}  (derived from evidence)  ledger: "
+              f"{'OK' if st['ledger_ok'] else 'BROKEN'}")
+        for lv in st["levels"]:
+            mark = "PASSED" if lv["passed"] else ("open" if lv["available"] else f"phase {lv['phase']}")
+            print(f"{lv['n']}. {lv['title_en']}: {mark}; attempts {lv['attempts']}"
+                  + (f", last score {lv['last_score']}" if lv["last_score"] is not None else ""))
+            if not lv["passed"] and lv["available"]:
+                for r in lv["reasons"]:
+                    print(f"     - {r}")
+        return 0
+    if act == "study":
+        r = acad.record_study(int(a.args[0]), " ".join(a.args[1:]), a.source or [])
+        print(r["id"])
+        return 0
+    if act == "skill-test":
+        s, r = acad.skill_test(" ".join(a.args))
+        from . import sandbox, skills as skmod
+        print(skmod.status_label(s.status, "en"))
+        print(sandbox.format_result(r, "en"))
+        return 0 if s.tested else 1
+    if act == "exam":
+        model = _model(cfg)
+        rec = acad.take_exam(int(a.args[0]), ac.model_answerer(model), model_name=ac.model_name(model), seed=a.seed)
+        res = rec["result"]
+        print(f"{rec['id']}: {'PASSED' if res['passed'] else 'FAILED'}  score {res['score']}  brier {res['brier']}  "
+              f"code {res['code_score']}  {res['by_type']}")
+        if not res["passed"]:
+            print(f"next: calibrated-assistant academy analyze {rec['id']}")
+        return 0 if res["passed"] else 1
+    if act == "analyze":
+        r = acad.analyze(a.args[0])
+        print(json.dumps(r["result"], ensure_ascii=False, indent=1))
+        print(json.dumps(r["evidence"], ensure_ascii=False, indent=1))
+        return 0
+    if act == "reverify":
+        r = acad.reverify(a.args[0])
+        print(json.dumps(r["result"], ensure_ascii=False))
+        return 0 if r["result"]["match"] else 1
+    if act == "promote":
+        r = acad.promote(int(a.args[0]))
+        print(f"{r['id']}: level {a.args[0]} passed; evidence {', '.join(r['refs'])}")
+        return 0
+    raise ac.AcademyError(f"unknown academy action {act!r}")
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="calibrated-assistant", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -198,6 +265,13 @@ def main(argv: list[str] | None = None) -> int:
     ui.add_argument("--host", default="127.0.0.1")
     ui.add_argument("--port", type=int, default=8765)
     ui.set_defaults(fn=cmd_ui)
+    ac_p = sub.add_parser("academy", help="QANTS Agent Academy (never submits to Mizan)")
+    ac_p.add_argument("action", choices=("curriculum", "status", "study", "skill-test", "exam", "analyze", "reverify",
+                                         "promote", "verify-ledger"))
+    ac_p.add_argument("args", nargs="*")
+    ac_p.add_argument("--seed", type=int)
+    ac_p.add_argument("--source", action="append", help="study: a source id (repeatable)")
+    ac_p.set_defaults(fn=cmd_academy)
     sub.add_parser("telegram", help="Othman as a Telegram bot (long polling, read-only, one paired owner)").set_defaults(fn=cmd_telegram)
     a = p.parse_args(argv)
     _setup_logging(a.verbose)
