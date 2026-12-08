@@ -1,0 +1,17 @@
+{
+ "name": "background-workers-stop",
+ "problem": "Run long tasks on at most N background workers while still answering; /stop cancels every running task at once and starts nothing new until /resume.",
+ "steps": [
+  "cap the number of workers",
+  "each worker runs one task from the list",
+  "/stop: mark running tasks canceled now, pause new claims, report what stopped",
+  "a late result of a stopped task is thrown away",
+  "/resume lets workers claim again"
+ ],
+ "code": "def stop_all(tasks):\n    stopped = [t[\"id\"] for t in tasks if t[\"status\"] == \"running\"]\n    return [{**t, \"status\": \"canceled\"} if t[\"status\"] == \"running\" else t for t in tasks], stopped\nts, s = stop_all([{\"id\": 1, \"status\": \"running\"}, {\"id\": 2, \"status\": \"queued\"}])\nassert s == [1] and ts[0][\"status\"] == \"canceled\" and ts[1][\"status\"] == \"queued\"\n",
+ "tags": [
+  "capability",
+  "stage-2",
+  "academy:l2-worker-stop"
+ ]
+}

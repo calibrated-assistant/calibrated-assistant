@@ -42,6 +42,7 @@ _META = re.compile(
     r"^((طيب|طب|يعني|اها|بس|و) )?(شو|ايش|وش|ماذا|ما)( ?(الي|اللي|الذي))? "
     r"(بتعرف|تعرف|بتقدر|تقدر|بتعمل|تفعل|عندك|بتعرفو|بتعرفه|بتعمله)( (انت|هلا|هلأ|الان|عني))?$"
     r"|^(شو|ايش|ماذا|ما) (بتقدر|تقدر|يمكنك|بتعرف) (انت )?(تعمل|تسوي|تساعد|تفعل|تعمل لي)( فيني| لي| ني)?$"
+    r"|^(شو|ايش|ما) (هي )?(قدراتك|امكانياتك|إمكانياتك)$|^what can you do$|^what are your (capabilities|abilities)$"
     r"|(احكي|احكيلي|احكيلنا|تكلم|حدثني|خبرني|اخبرني|عرفني| احكي لي)( لي| ني| لنا)? (عن|على) "
     r"(معرفتك|معرفه|حالك|نفسك|مصادرك|مكتبتك|اللي بتعرفه|ما تعرفه|ما بتعرفه)"
     r"|^(مين|من|مين هو|شو) (انت|إنت|انتا|انتي)$|^من انت$|^عرف (عن )?نفسك$|^عرفني على نفسك$"
@@ -51,6 +52,14 @@ _META = re.compile(
 
 def is_meta(text: str) -> bool:
     return bool(_META.search(norm(text)))
+
+
+_ABILITIES = re.compile(r"بتقدر|تقدر|يمكنك|قدرات|امكانيات|إمكانيات|بتعمل|تعمل|can you do|capabilit|abilit", re.I)
+
+
+def asks_abilities(text: str) -> bool:
+    """«شو بتقدر تعمل؟» asks for abilities; «شو بتعرف؟» asks about the library."""
+    return bool(_ABILITIES.search(norm(text)))
 
 
 _GREET_WORDS = ("مرحبا", "مرحبتين", "مرحبتين", "اهلا", "اهلين", "اهلا وسهلا", "هلا", "هلا والله", "هلا فيك", "سلام",
@@ -173,10 +182,10 @@ def about_me(library, notes, model=None, lang: str = "ar") -> str:
     if lang != "ar":
         return (f"I'm Othman, your personal assistant. Right now my library has {n} papers and {facts} saved facts. "
                 "Try asking me: 1) compare two of the papers, 2) what is the main idea of one of them, "
-                "3) anything you're curious about. I can also remind you of things.")
+                "3) anything you're curious about. /abilities lists what I can do right now.")
     if not titles:
-        return ("أنا عثمان، مساعدك الشخصي 🙂 مكتبتي فاضية هلأ، بس بقدر أحكي معك بأي موضوع وأذكّرك بالأشياء. "
-                "ارفع لي ورقة PDF وبصير أعرف منها.")
+        return ("أنا عثمان، مساعدك الشخصي 🙂 مكتبتي فاضية هلأ، بس بقدر أحكي معك بأي موضوع. "
+                "ارفع لي ورقة PDF وبصير أعرف منها. وشو بقدر أعمل هلأ بالضبط؟ اكتب /قدراتي.")
     topics = ""
     fn = getattr(model, "converse", None)
     if fn is not None:
@@ -202,7 +211,7 @@ def about_me(library, notes, model=None, lang: str = "ar") -> str:
             f"1) قارن بين {a} و{b}\n"
             f"2) شو فكرة {c} بكلمتين؟\n"
             f"3) شو بتعرف عن {d}؟\n\n"
-            f"وبقدر كمان أذكّرك بشي أو أشتغل على مهمة بالخلفية.")
+            f"وشو بقدر أعمل هلأ بالضبط؟ اكتب /قدراتي.")
 
 
 # ---------------------------------------------------------------- language: Arabic unless he wrote a full English sentence
