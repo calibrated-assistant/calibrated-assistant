@@ -10,6 +10,27 @@ from calibrated_assistant.voice import (
 )
 from tests.test_telegram import OWNER, make_bot
 
+_TTS_HOST = "https://speech.platform.bing.com/"
+_tts_state: dict = {}
+
+
+def _tts_reachable() -> bool:
+    """edge-tts needs Microsoft's speech service. Probe it once; a network-restricted box (CI, a sandboxed
+    workspace) gets a skip instead of a false failure. On the owner's PC the real synthesis test still runs."""
+    if "ok" not in _tts_state:
+        try:
+            httpx.get(_TTS_HOST, timeout=5)
+            _tts_state["ok"] = True
+        except httpx.HTTPError:
+            _tts_state["ok"] = False
+    return _tts_state["ok"]
+
+
+@pytest.fixture
+def tts_online():
+    if not _tts_reachable():
+        pytest.skip("the edge-tts speech service is not reachable from this machine (network)")
+
 
 def test_speakable_says_confidence_naturally_and_drops_tables_and_sources():
     ar = speakable(
@@ -79,7 +100,7 @@ def test_transcribe_rejects_long_audio_and_http_errors(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not Path("/usr/bin/ffmpeg").exists(), reason="ffmpeg is required to wrap Opus")
-def test_synthesize_writes_ogg_opus(tmp_path):
+def test_synthesize_writes_ogg_opus(tmp_path, tts_online):
     dest = tmp_path / "reply.ogg"
     synthesize("أهلين، أنا عثمان. ثقتي حوالي سبعين بالمية.", dest, lang="ar", voice=VOICE_AR)
     assert dest.is_file() and dest.stat().st_size > 500
@@ -237,7 +258,7 @@ def test_speech_text_strips_noise_and_speaks_numbers_times_and_names():
 
 
 @pytest.mark.skipif(not Path("/usr/bin/ffmpeg").exists(), reason="ffmpeg is required to wrap Opus")
-def test_synthesize_is_48k_mono_opus_and_uses_the_default_taim_voice(tmp_path):
+def test_synthesize_is_48k_mono_opus_and_uses_the_default_taim_voice(tmp_path, tts_online):
     import json, subprocess
     from calibrated_assistant.voice import VOICE_AR, synthesize
     dest = tmp_path / "reply.ogg"
