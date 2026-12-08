@@ -7,12 +7,21 @@ Off unless OTHMAN_COMMANDS=1. The work folder is OTHMAN_WORK_DIR, by default ~/D
 * Paths: the program itself, every argument that looks like a path, the value of every --opt=VALUE / -oVALUE, and
   the argument after --git-dir, --work-tree, -C, --output and -o must resolve inside the work folder. Anything
   outside it (an absolute path elsewhere, .., ~, another drive) is REFUSED. It cannot be approved either.
-* Never, not even with approval: interpreters and shells (python, py, powershell, pwsh, cmd, bash, sh, wsl, node,
-  perl, ruby, ...), script files (.bat, .cmd, .ps1, ...), and git -c / --exec-path / config. There is no isolation
-  here, so an interpreter could reach anywhere on the PC.
+* ALLOWLIST: a program that is not on the list below is refused outright, even with approval. The list is in this
+  file only; adding to it is a code change the owner approves in a pull request, never a Telegram action.
+  Today: the Python read-only builtins (ls/dir, cat/type, head, tail, wc, grep/findstr, tree, pwd), git for
+  read-only subcommands, and pip list/show. Package installers (pip install, npm, uv, uvx, ...) are refused.
+  APPROVAL_PROGRAMS (programs that may run after the owner's click) is EMPTY today.
+* The program that would really run is checked, not just the typed name: shutil.which() on a PATH without the
+  current folder, the bot's own folder or the work folder, then the real file (symlinks resolved) must have an
+  allowed name, must not be a script (.bat/.cmd/.ps1/...), and must not live in the work folder or the bot's folder.
 * git runs with GIT_CEILING_DIRECTORIES set to the work folder's PARENT, so it never uses a repository above the
-  work folder. (Setting it to the work folder itself does not stop git from searching above it when started
-  there; tests/test_stage2.py proves both.)
+  work folder (setting it to the work folder itself does not stop git started there; a test proves both), with
+  GIT_CONFIG_GLOBAL pointing to an empty file, no system config, hooks and fsmonitor off, --no-pager, and
+  --no-ext-diff --no-textconv for diff/show/log. A repository in the work folder whose .git/config sets
+  diff.external, textconv, core.pager, an alias, an include, fsmonitor, hooksPath, sshCommand or editor is refused.
+* On Windows every started program is put in a Job Object that kills ALL its processes when it is closed, so a
+  grandchild dies with it even after its parent has exited; /stop and timeouts close the job.
 * Read-only commands run at once. They are implemented here in Python (ls/dir, cat/type, head, tail, wc,
   grep/findstr, tree), plus a few read-only subcommands of git.
 * Everything else (anything that writes, deletes, installs, or reaches the network, or that this file does not know)
@@ -46,10 +55,18 @@ APPROVAL_TTL = 600.0
 MAX_CMD_CHARS = 500
 _SHELL_META = re.compile(r"[|&;<>`$]|\$\(")
 READ_BUILTINS = {"ls", "dir", "cat", "type", "head", "tail", "wc", "grep", "findstr", "tree", "pwd"}
-READ_EXTERNAL = {  # program -> allowed first arguments (read-only)
+READ_EXTERNAL = {  # program -> allowed subcommands (read-only). THE allowlist of real programs.
     "git": {"status", "log", "diff", "show", "branch", "rev-parse", "ls-files"},
-    "pip": {"list", "show", "--version"},
+    "pip": {"list", "show"},
 }
+# programs that may run AFTER the owner's click. Empty today: adding one is a reviewed code change.
+APPROVAL_PROGRAMS: frozenset = frozenset()
+PACKAGE_INSTALLERS = {"pip", "pip3", "npm", "npx", "pnpm", "yarn", "uv", "uvx", "pipx", "conda", "mamba", "poetry",
+                      "choco", "winget", "scoop", "apt", "apt-get", "brew", "gem", "cargo", "go", "dotnet", "nuget"}
+ALLOWED_EXE_NAMES = {"git": {"git", "git.exe"}, "pip": {"pip", "pip.exe", "pip3", "pip3.exe"}}
+GIT_RISKY_CONFIG = re.compile(
+    r"^\s*(?:\[\s*(?:alias|include|includeif)\b|(?:external|textconv|pager|fsmonitor|hookspath|sshcommand|editor"
+    r"|askpass|gitproxy|exec)\s*=)", re.I | re.M)
 # refused even with the owner's approval: no isolation here, so any of these could reach anywhere on the PC
 NEVER_PROGRAMS = {"python", "python3", "pythonw", "py", "pyw", "powershell", "pwsh", "cmd", "command", "bash", "sh",
                   "zsh", "dash", "fish", "wsl", "wslhost", "node", "deno", "bun", "perl", "ruby", "php", "lua",
@@ -168,8 +185,10 @@ def _program_name(word: str) -> str:
     return name[:-4] if name.endswith(".exe") else name
 
 
-def plan(command: str, work: Path) -> Plan:
-    """Decide, without running anything: read (run now), approval (ask the owner) or refused (never)."""
+def plan(command: str, work: Path, *, approval_programs=None) -> Plan:
+    """Decide, without running anything: read (run now), approval (ask the owner) or refused (never).
+    `approval_programs` defaults to APPROVAL_PROGRAMS (empty); only code can change it."""
+    approval_programs = APPROVAL_PROGRAMS if approval_programs is None else frozenset(approval_programs)
     text = (command or "").strip()
     if not text:
         return Plan([], "refused", "empty command", text)
@@ -199,12 +218,17 @@ def plan(command: str, work: Path) -> Plan:
             return Plan(argv, "refused", f"path outside the work folder: {a}", text)
     if prog in READ_BUILTINS:
         return Plan(argv, "read", "read-only", text)
+    sub = _subcommand(argv)
+    if prog in PACKAGE_INSTALLERS and not (prog in READ_EXTERNAL and sub in READ_EXTERNAL[prog]):
+        return Plan(argv, "refused", f"package installers are never allowed: {prog} {sub}".strip(), text)
     allowed = READ_EXTERNAL.get(prog)
-    if allowed is not None and _subcommand(argv) in allowed:
-        if prog == "git" and any(a in ("--output", "-o") or a.startswith("--output=") for a in argv):
-            return Plan(argv, "approval", "writes a file", text)
-        return Plan(argv, "read", "read-only", text)
-    return Plan(argv, "approval", "may write, delete, install or use the network", text)
+    if allowed is not None:
+        if sub in allowed and not any(a in ("--output", "-o") or a.startswith("--output=") for a in argv):
+            return Plan(argv, "read", "read-only", text)
+        return Plan(argv, "refused", f"not on the allowed list: {prog} {sub} (only {', '.join(sorted(allowed))})", text)
+    if prog in approval_programs:
+        return Plan(argv, "approval", "on the approval list: runs only after the owner's click", text)
+    return Plan(argv, "refused", f"not on the allowed list: {prog}", text)
 
 
 # ------------------------------------------------------------------ read-only builtins (no shell, no process)
@@ -297,6 +321,71 @@ class Result:
     killed: bool = False
 
 
+BOT_DIR = Path(__file__).resolve().parents[2]          # the checkout Othman runs from
+
+
+def resolve_program(prog: str, work: Path, *, env=None) -> Path:
+    """The file that would REALLY run. PATH without the current folder, the bot's folder or the work folder; the
+    real file (symlinks resolved) must carry an allowed name, must not be a script, and must not live in the work
+    folder or the bot's folder. Raises CommandError otherwise."""
+    env = os.environ if env is None else env
+    bad_dirs = {Path.cwd().resolve(), Path(work).resolve(), BOT_DIR}
+    keep = []
+    for d in str(env.get("PATH", "")).split(os.pathsep):
+        if not d or d in (".", "./", ".\\"):
+            continue
+        try:
+            rd = Path(d).expanduser().resolve()
+        except OSError:
+            continue
+        if any(rd == b or b in rd.parents for b in bad_dirs):
+            continue
+        keep.append(str(rd))
+    found = shutil.which(prog, path=os.pathsep.join(keep))
+    if not found:
+        raise CommandError(f"program not found: {prog}")
+    real = Path(found).resolve()
+    if real.suffix.lower() in NEVER_EXTENSIONS:
+        raise CommandError(f"{prog} resolves to a script ({real.name}); refused")
+    if any(real == b or b in real.parents for b in bad_dirs):
+        raise CommandError(f"{prog} resolves inside the work folder or the bot folder; refused")
+    names = ALLOWED_EXE_NAMES.get(prog)
+    if names is not None and real.name.lower() not in names:
+        raise CommandError(f"{prog} resolves to {real.name}, not the real {prog}; refused")
+    return real
+
+
+def unsafe_git_config(work: Path) -> str:
+    """A reason when a repository in the work folder has config that can run a program, else ""."""
+    work = Path(work)
+    seen = 0
+    for g in work.rglob(".git"):
+        seen += 1
+        if seen > 50:
+            return "too many repositories in the work folder"
+        if g.is_file():
+            return f"{g.relative_to(work)} points to a repository elsewhere"
+        cfg = g / "config"
+        try:
+            text = cfg.read_text(encoding="utf-8", errors="replace") if cfg.is_file() else ""
+        except OSError:
+            return f"cannot read {cfg.relative_to(work)}"
+        m = GIT_RISKY_CONFIG.search(text)
+        if m:
+            return f"{cfg.relative_to(work)} sets «{m.group(0).strip()}»"
+    return ""
+
+
+def git_argv(argv: list) -> list:
+    """git read commands as actually run: --no-pager first; --no-ext-diff --no-textconv for diff/show/log."""
+    sub = _subcommand(argv)
+    out = [argv[0], "--no-pager"] + argv[1:]
+    if sub in ("diff", "show", "log"):
+        i = out.index(sub)
+        out = out[:i + 1] + ["--no-ext-diff", "--no-textconv"] + out[i + 1:]
+    return out
+
+
 def _child_env(prog: str = "", work: Path | None = None) -> dict:
     """Only what a program needs to start: no API keys, no tokens, nothing secret-shaped. For git: never a
     repository above the work folder, and no hooks or fsmonitor programs."""
@@ -305,10 +394,75 @@ def _child_env(prog: str = "", work: Path | None = None) -> dict:
     if prog == "git" and work is not None:
         env["GIT_CEILING_DIRECTORIES"] = str(Path(work).parent)     # git checks the work folder, never above it
         env["GIT_CONFIG_NOSYSTEM"] = "1"
+        empty = Path(work).parent / ".othman-empty-gitconfig"
+        try:
+            if not empty.is_file() or empty.stat().st_size:
+                empty.write_text("", encoding="utf-8")
+        except OSError:
+            pass
+        env["GIT_CONFIG_GLOBAL"] = str(empty)                       # no user config: no aliases, pagers, diffs
         env.update({"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.hooksPath",
                     "GIT_CONFIG_VALUE_0": str(Path(work) / ".othman-no-hooks"), "GIT_CONFIG_KEY_1": "core.fsmonitor",
                     "GIT_CONFIG_VALUE_1": "false"})
     return env
+
+
+def _kill_group(pid: int) -> None:
+    if sys.platform == "win32":
+        return
+    try:
+        os.killpg(pid, signal.SIGKILL)           # the group id is the pid: started with start_new_session=True
+    except (OSError, ProcessLookupError):
+        pass
+
+
+class _KillJob:
+    """Windows Job Object with KILL_ON_JOB_CLOSE: closing or terminating it kills EVERY process in it, including
+    grandchildren whose parent already exited. (No memory or process-count limits: those are the sandbox's job.)"""
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+        self.k = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.k.CreateJobObjectW.restype = wintypes.HANDLE
+        self.handle = self.k.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise OSError("CreateJobObject failed")
+
+        class BASIC(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class IO(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_ulonglong) for n in ("r", "w", "o", "rb", "wb", "ob")]
+
+        class EXT(ctypes.Structure):
+            _fields_ = [("Basic", BASIC), ("Io", IO), ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+        info = EXT()
+        info.Basic.LimitFlags = 0x2000                           # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not self.k.SetInformationJobObject(wintypes.HANDLE(self.handle), 9, ctypes.byref(info), ctypes.sizeof(info)):
+            self.close()
+            raise OSError("SetInformationJobObject failed")
+
+    def assign(self, proc: subprocess.Popen) -> None:
+        from ctypes import wintypes
+        if not self.k.AssignProcessToJobObject(wintypes.HANDLE(self.handle), wintypes.HANDLE(int(proc._handle))):
+            raise OSError("AssignProcessToJobObject failed")
+
+    def terminate(self) -> None:
+        from ctypes import wintypes
+        if self.handle:
+            self.k.TerminateJobObject(wintypes.HANDLE(self.handle), 1)
+
+    def close(self) -> None:
+        if self.handle:
+            self.k.CloseHandle(self.handle)                     # KILL_ON_JOB_CLOSE: everything left in it dies
+            self.handle = None
 
 
 def kill_tree(proc: subprocess.Popen) -> None:
@@ -332,11 +486,14 @@ def kill_tree(proc: subprocess.Popen) -> None:
 
 
 class Runner:
-    def __init__(self, work: Path, log_path: Path, *, timeout: float = DEFAULT_TIMEOUT, clock=time.monotonic):
-        self.work, self.log_path, self.timeout, self.clock = Path(work), Path(log_path), timeout, clock
+    def __init__(self, work: Path, log_path: Path, *, timeout: float = DEFAULT_TIMEOUT, clock=time.monotonic,
+                 approval_programs=None):
+        self.work, self.log_path, self.timeout, self.clock = Path(work).resolve(), Path(log_path), timeout, clock
+        self.approval_programs = APPROVAL_PROGRAMS if approval_programs is None else frozenset(approval_programs)
         self.pending: dict[str, Pending] = {}
         self._procs: dict[str, subprocess.Popen] = {}
         self._killed: set[str] = set()
+        self._jobs: dict[str, "_KillJob"] = {}
         self._lock = threading.Lock()
 
     def _log(self, **rec) -> None:
@@ -347,7 +504,7 @@ class Runner:
 
     def request(self, command: str, *, requested_by: str) -> tuple[Plan, Pending | None, Result | None]:
         """Plan a command. Read-only: run now. Otherwise: park it for the owner's button. Refused: log and stop."""
-        p = plan(command, self.work)
+        p = plan(command, self.work, approval_programs=self.approval_programs)
         if p.kind == "refused":
             self._log(request=p.text[:300], requested_by=requested_by, decision="refused", reason=p.reason)
             return p, None, None
@@ -396,33 +553,67 @@ class Runner:
             except (OSError, ValueError) as e:
                 code, out = 1, f"error: {type(e).__name__}"
             return self._result(code, out, t0)
-        exe = shutil.which(argv[0])
-        if exe is None:
-            return self._result(127, f"program not found: {argv[0]}", t0)
-        kw = {"creationflags": 0x00000200} if sys.platform == "win32" else {"start_new_session": True}
+        if prog == "git":
+            why = unsafe_git_config(self.work)
+            if why:
+                return self._result(126, f"refused: {why}", t0)
+            argv = git_argv(argv)
         try:
-            proc = subprocess.Popen([exe] + argv[1:], cwd=self.work, env=_child_env(prog, self.work),
-                                    stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kw)
+            exe = resolve_program(prog, self.work)
+        except CommandError as e:
+            return self._result(127, str(e), t0)
+        win = sys.platform == "win32"
+        # Windows: start suspended, put in a kill-on-close Job Object, then resume (no process escapes the job)
+        kw = {"creationflags": 0x00000200 | 0x00000004} if win else {"start_new_session": True}
+        job = None
+        try:
+            if win:
+                job = _KillJob()
+            proc = subprocess.Popen([str(exe)] + argv[1:], cwd=self.work, env=_child_env(prog, self.work),
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kw)
+            if job is not None:
+                try:
+                    job.assign(proc)
+                except OSError:
+                    proc.kill()
+                    raise
+                from .sandbox import _resume
+                _resume(proc)
         except OSError as e:
+            if job is not None:
+                job.close()
             return self._result(126, f"could not start: {type(e).__name__}", t0)
         with self._lock:
             self._procs[rid] = proc
+            if job is not None:
+                self._jobs[rid] = job
         timed_out = False
         try:
             out, _ = proc.communicate(timeout=self.timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            kill_tree(proc)
+            self._kill(rid, proc)
             out, _ = proc.communicate()
         finally:
             with self._lock:
                 self._procs.pop(rid, None)
+                job = self._jobs.pop(rid, None)
                 killed = rid in self._killed and not timed_out
                 self._killed.discard(rid)
+            if job is not None:
+                job.close()                       # kills anything the program left behind, even if it has exited
+            elif not win:
+                _kill_group(proc.pid)             # same on POSIX: leftovers in its process group
         r = self._result(proc.returncode, (out or b"").decode("utf-8", errors="replace"), t0)
         r.timed_out, r.killed = timed_out, killed
         return r
+
+    def _kill(self, rid: str, proc: subprocess.Popen) -> None:
+        with self._lock:
+            job = self._jobs.get(rid)
+        if job is not None:
+            job.terminate()
+        kill_tree(proc)
 
     def _result(self, code, out: str, t0: float) -> Result:
         out = policy.redact(out)
@@ -434,8 +625,8 @@ class Runner:
         with self._lock:
             procs = dict(self._procs)
             self._killed.update(procs)
-        for proc in procs.values():
-            kill_tree(proc)
+        for rid, proc in procs.items():
+            self._kill(rid, proc)
         return list(procs)
 
     def running(self) -> int:

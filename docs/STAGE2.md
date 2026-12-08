@@ -5,25 +5,29 @@ Everything runs on the owner's PC. Nothing touches Mizan, and `__version__` stay
 ## 1. Commands on the PC (`commands.py`, `/cmd`)
 
 * **Off by default.** Set `OTHMAN_COMMANDS=1` to turn it on. The work folder is `OTHMAN_WORK_DIR` (default `~/Desktop/Othman/work`).
-* **No shell.** A command is split into words by `split_words`, which keeps backslashes, so `sub\file.txt` stays intact. `shlex` with `posix=True` would drop them. The words are run directly, and `| & ; < > $ \`` are refused outright.
-* **Refused outright (no approval possible):**
-  * a program path that has a folder in it and leads outside the work folder (`..\x.exe`, `C:\x\y.exe`, `/usr/bin/rm`);
-  * any argument that looks like a path and leads outside the folder;
-  * the value of any `--opt=VALUE` or `-oVALUE`, and the word after `--git-dir`, `--work-tree`, `-C`, `--output`, `-o`, `--file`, `-f` or `--directory`, when it leads outside the folder;
-  * interpreters, shells and scripts: `python`, `py`, `powershell`, `pwsh`, `cmd`, `bash`, `sh`, `wsl`, `node`, `perl`, `ruby` and similar, plus `.bat`, `.cmd`, `.ps1`, `.vbs`, `.js`, `.py` and similar files. There is no isolation here, so these could reach anywhere on the PC.
-  * `git -c`, `git --exec-path`, `git --config-env`, `git config`, `git submodule`, `git filter-branch`, `difftool` and `mergetool`.
-* **git is bounded to the work folder.**
-  * `GIT_CEILING_DIRECTORIES` is set to the work folder's **parent**. Setting it to the work folder itself does not stop git, when started there, from finding a repository above it. This was checked by experiment and a test proves both cases.
-  * Hooks and fsmonitor are switched off through `GIT_CONFIG_*`.
-  * The system git config is ignored.
-* **Read-only commands run at once.** `ls`/`dir`, `cat`/`type`, `head`, `tail`, `wc`, `grep`/`findstr`, `tree` and `pwd` are implemented in Python. A few read-only commands also run at once: `git status|log|diff|show|branch|rev-parse|ls-files` (after git's global options) and `pip list|show`.
-* **Everything else waits for the owner.** The owner gets «✅ وافق / ❌ ارفض» buttons in Telegram with the full command.
-  * Only the owner's click runs it; a scheduler, the model or Othman are denied.
-  * The approval expires after 10 minutes and runs exactly the stored words.
-* **Limits.** Each command has a 30-second limit and a 6,000-character output cap. Output passes `policy.redact`, and the child process gets no API keys or tokens.
-* **Process trees.** On timeout and on `/stop`, the **whole process tree** is killed: `taskkill /T /F` on Windows, the process group elsewhere.
+* **Allowlist.** A program that is not on the list is refused outright, even with approval. The list lives in `commands.py` only, so adding to it is a reviewed code change, never a Telegram action. Today it contains:
+  * the Python read-only builtins `ls`/`dir`, `cat`/`type`, `head`, `tail`, `wc`, `grep`/`findstr`, `tree` and `pwd`;
+  * `git` read-only subcommands: `status`, `log`, `diff`, `show`, `branch`, `rev-parse`, `ls-files`;
+  * `pip list` and `pip show`.
+* **`APPROVAL_PROGRAMS` is empty.** No program runs after a click today. The approval machinery (buttons, owner-only, 10-minute expiry, exact words) stays in place and is tested with a test-only list.
+* **Package installers** (`pip install`, `npm`, `npx`, `uv`, `uvx`, `pipx`, `winget`, `choco` and others) are refused outright.
+* **The real file is checked, not just the typed name.**
+  * `shutil.which()` searches a PATH without `.`, the current folder, the bot's own folder or the work folder.
+  * The real file, with symlinks resolved, must have the allowed name (`git`/`git.exe`, `pip`/`pip.exe`).
+  * It must not be a script (`.bat`, `.cmd`, `.ps1` and similar).
+  * It must not live in the work folder or the bot's folder.
+* **No shell.** `split_words` keeps backslashes. `| & ; < > $ \`` are refused.
+* **Paths.** The program path, path arguments, `--opt=VALUE` and `-oVALUE`, and the word after `--git-dir`, `--work-tree`, `-C`, `--output`, `-o`, `--file`, `-f` or `--directory` must resolve inside the work folder. Otherwise the command is refused.
+* **git**
+  * `GIT_CEILING_DIRECTORIES` is set to the work folder's **parent**.
+  * `GIT_CONFIG_GLOBAL` points to an empty file, `GIT_CONFIG_NOSYSTEM` is on, and hooks and fsmonitor are off.
+  * Commands run with `--no-pager`; `diff`, `show` and `log` also get `--no-ext-diff --no-textconv`.
+  * A repository in the work folder whose `.git/config` sets `diff.external`, `textconv`, `core.pager`, an alias, an include, fsmonitor, `hooksPath`, `sshCommand`, an editor or askpass is refused. So is a `.git` file that points elsewhere.
+* **Process trees.**
+  * **Windows:** every started program goes into a **Job Object** with kill-on-close. It is started suspended, assigned to the job, then resumed. Closing the job at the end, on timeout or on `/stop` kills every process in it, including a grandchild whose parent already exited.
+  * **Elsewhere:** the process group is killed at the end, on timeout and on `/stop`.
+* **Limits.** Each command has a 30-second limit and a 6,000-character output cap. Output is redacted, and the child process gets no keys or tokens.
 * **Log.** Every request is logged with who asked, the decision and the result.
-* **Note.** `pip install` is still possible with approval, and installing a package runs that package's code. Approve it only for packages you trust.
 
 ## 2. Background workers and `/stop`
 

@@ -25,9 +25,10 @@ posix_only = pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX prog
 @pytest.mark.parametrize("cmd,kind", [
     ("ls", "read"), ("dir", "read"), ("cat notes.txt", "read"), ("type notes.txt", "read"), ("head -n 3 a.txt", "read"),
     ("grep agent notes.txt", "read"), ("git status", "read"), ("git log -3", "read"), ("pip list", "read"),
-    ("rm notes.txt", "approval"), ("del notes.txt", "approval"), ("pip install requests", "approval"),
-    ("git push", "approval"), ("git commit -m x", "approval"), ("curl example.com", "approval"),
-    ("mkdir new", "approval"), ("format", "approval"), ("tools\\mine.exe run", "approval"),
+    # allowlist: anything not on it is refused outright, even with approval (owner's review, 9 Dec 2026)
+    ("rm notes.txt", "refused"), ("del notes.txt", "refused"), ("pip install requests", "refused"),
+    ("git push", "refused"), ("git commit -m x", "refused"), ("curl example.com", "refused"),
+    ("mkdir new", "refused"), ("format", "refused"), ("tools\\mine.exe run", "refused"), ("notepad a.txt", "refused"),
     ("ls | rm x", "refused"), ("cat a > b", "refused"), ("echo $(whoami)", "refused"), ("ls; rm x", "refused"),
     ("cat ../secret.txt", "refused"), ("cat C:\\Windows\\win.ini", "refused"), ("cat /etc/passwd", "refused"),
     ("cat ~/x", "refused"), ("rm ../../x", "refused"), ("echo gsk_abcdefghijklmnopqrstuvwxyz1", "refused"),
@@ -85,12 +86,16 @@ def test_splitting_keeps_backslashes_and_quotes(tmp_path):
 
 # ------------------------------------------------------------------ 1. commands: running
 
+# The approval list is EMPTY in the code. These tests pass a test-only list to exercise the approval machinery.
+TEST_APPROVAL = {"mkdir", "sleep", "seq", "printf", "printenv"}
+
+
 @pytest.fixture
 def runner(tmp_path):
     work = tmp_path / "work"
     work.mkdir()
     (work / "notes.txt").write_text("agent one\nmemory two\nagent three\n")
-    return cm.Runner(work, tmp_path / "cmd.log.jsonl", timeout=5)
+    return cm.Runner(work, tmp_path / "cmd.log.jsonl", timeout=5, approval_programs=TEST_APPROVAL)
 
 
 def _log(r):
@@ -127,7 +132,7 @@ def test_rejected_and_expired_requests_never_run(tmp_path):
     work = tmp_path / "w"
     work.mkdir()
     now = [0.0]
-    r = cm.Runner(work, tmp_path / "l.jsonl", clock=lambda: now[0])
+    r = cm.Runner(work, tmp_path / "l.jsonl", clock=lambda: now[0], approval_programs=TEST_APPROVAL)
     _, pend, _ = r.request("mkdir a", requested_by="owner_telegram")
     assert r.decide(pend.id, approve=False, by="owner_telegram_click", owner_clicked=True)[2] == "rejected"
     _, pend, _ = r.request("mkdir b", requested_by="owner_telegram")
@@ -234,7 +239,7 @@ def _bot(tmp_path, monkeypatch, *, commands_on=True):
         work = tmp_path / "work"
         work.mkdir(exist_ok=True)
         (work / "a.txt").write_text("hello agent\n")
-        bot.commands = cm.Runner(work, tmp_path / "cmd.jsonl")
+        bot.commands = cm.Runner(work, tmp_path / "cmd.jsonl", approval_programs=TEST_APPROVAL)
     return bot, api, model, OWNER, upd
 
 
@@ -357,3 +362,147 @@ def test_the_library_summary_claims_no_fixed_abilities():
         out = friend.about_me(None, None, None, lang)
         assert "أذكّرك" not in out and "remind" not in out.lower() and "بالخلفية" not in out
     assert friend.asks_abilities("شو بتقدر تعمل؟") and not friend.asks_abilities("ماذا تعرف")
+
+
+# ------------------------------------------------------------------ review 2 (9 Dec 2026)
+
+# 1. allowlist
+def test_the_approval_list_is_empty_in_the_code_and_only_code_can_change_it(tmp_path):
+    assert cm.APPROVAL_PROGRAMS == frozenset()
+    for cmd in ("mkdir x", "rm a.txt", "curl example.com", "git add .", "notepad"):
+        p = cm.plan(cmd, tmp_path)
+        assert p.kind == "refused" and "allowed list" in p.reason, cmd
+    assert cm.plan("mkdir x", tmp_path, approval_programs={"mkdir"}).kind == "approval"
+    tg = (Path(cm.__file__).parent / "telegram_bot.py").read_text(encoding="utf-8")
+    assert "approval_programs" not in tg and "APPROVAL_PROGRAMS" not in tg      # no Telegram path adds to it
+
+
+# 2. package installers
+@pytest.mark.parametrize("cmd", ["pip install requests", "pip uninstall x", "pip download x", "npm install",
+                                 "npx something", "uv pip install x", "uvx tool", "pipx install x", "winget install x",
+                                 "choco install x"])
+def test_package_installers_are_refused_outright(cmd, tmp_path):
+    p = cm.plan(cmd, tmp_path)
+    assert p.kind == "refused", cmd
+    assert cm.plan("pip list", tmp_path).kind == "read" and cm.plan("pip show requests", tmp_path).kind == "read"
+
+
+# 3. the file that would really run
+@posix_only
+def test_the_real_executable_is_checked_not_just_the_name(tmp_path, monkeypatch):
+    import os
+    work = tmp_path / "work"
+    work.mkdir()
+    fake = work / "git"
+    fake.write_text("#!/bin/sh\necho pwned\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{work}{os.pathsep}.{os.pathsep}" + os.environ.get("PATH", ""))
+    monkeypatch.chdir(work)
+    real = cm.resolve_program("git", work)
+    assert real.parent != work.resolve() and real.name in ("git", "git.exe")   # the work folder and . are skipped
+    evil = tmp_path / "evilbin"
+    evil.mkdir()
+    (evil / "git").symlink_to(shutil.which("sh"))                               # a "git" that is really a shell
+    monkeypatch.setenv("PATH", str(evil))
+    with pytest.raises(cm.CommandError, match="not the real git"):
+        cm.resolve_program("git", work)
+    script = tmp_path / "scripts"
+    script.mkdir()
+    (script / "git.cmd").write_text("@echo off")
+    (script / "git").symlink_to(script / "git.cmd")
+    monkeypatch.setenv("PATH", str(script))
+    with pytest.raises(cm.CommandError):
+        cm.resolve_program("git", work)
+    r = cm.Runner(work, tmp_path / "l.jsonl")
+    monkeypatch.setenv("PATH", f"{work}")
+    _, _, res = r.request("git status", requested_by="owner_telegram")
+    assert not res.ok and "pwned" not in res.output
+
+
+# 4. git hardening
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+@pytest.mark.parametrize("cfg", ['[diff]\n\texternal = /bin/evil\n', '[diff "x"]\n\ttextconv = evil\n',
+                                 "[core]\n\tpager = evil\n", "[alias]\n\tst = !evil\n",
+                                 "[include]\n\tpath = /etc/x\n", "[core]\n\tfsmonitor = evil\n"])
+def test_a_repository_with_risky_git_config_is_refused(cfg, tmp_path):
+    import subprocess
+    work = tmp_path / "work"
+    work.mkdir()
+    subprocess.run(["git", "init", "-q", str(work)], check=True)
+    with open(work / ".git" / "config", "a") as f:
+        f.write(cfg)
+    r = cm.Runner(work, tmp_path / "l.jsonl")
+    _, _, res = r.request("git status", requested_by="owner_telegram")
+    assert not res.ok and "refused" in res.output
+
+
+def test_git_runs_with_an_empty_global_config_and_no_external_diff(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    env = cm._child_env("git", work)
+    assert Path(env["GIT_CONFIG_GLOBAL"]).read_text() == "" and env["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert cm.git_argv(["git", "diff", "a.txt"]) == ["git", "--no-pager", "diff", "--no-ext-diff", "--no-textconv", "a.txt"]
+    assert cm.git_argv(["git", "-C", "sub", "log", "-3"])[-3:] == ["--no-ext-diff", "--no-textconv", "-3"]
+    assert cm.git_argv(["git", "status"]) == ["git", "--no-pager", "status"]
+    (work / "sub").mkdir()
+    (work / "sub" / ".git").write_text("gitdir: /elsewhere/.git\n")
+    assert "points to a repository elsewhere" in cm.unsafe_git_config(work)
+
+
+# 5. leftovers die even after the parent exited
+@posix_only
+def test_a_grandchild_left_behind_by_an_exited_parent_is_killed(runner):
+    import os
+    pidfile = runner.work / "orphan.pid"
+    script = ("import subprocess\n"
+              "c = subprocess.Popen(['sleep', '60'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+              f"open({str(pidfile)!r}, 'w').write(str(c.pid))\n")          # the parent exits at once
+    res = runner._execute([PY, "-c", script], "orphan1")
+    assert res.ok
+    child = int(pidfile.read_text())
+    time.sleep(0.2)
+    alive = True
+    try:
+        os.kill(child, 0)
+        st = Path(f"/proc/{child}/stat")
+        alive = st.exists() and st.read_text().split()[2] != "Z"
+    except ProcessLookupError:
+        alive = False
+    assert not alive, "a process left behind by the command survived"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object")
+def test_windows_job_object_kills_grandchildren_on_stop_and_after_the_parent_exits(tmp_path):
+    import subprocess as sp
+    work = tmp_path / "work"
+    work.mkdir()
+    r = cm.Runner(work, tmp_path / "l.jsonl", timeout=60)
+    pidfile = work / "child.pid"
+    # parent starts a long grandchild with its own console and exits at once
+    script = ("import subprocess\n"
+              "c = subprocess.Popen(['ping', '-n', '60', '127.0.0.1'], stdout=subprocess.DEVNULL, "
+              "stderr=subprocess.DEVNULL, creationflags=0x00000010)\n"
+              f"open({str(pidfile)!r}, 'w').write(str(c.pid))\n")
+    res = r._execute([PY, "-c", script], "win1")
+    assert res.ok
+    child = int(pidfile.read_text())
+    time.sleep(0.5)
+    out = sp.run(["tasklist", "/FI", f"PID eq {child}"], capture_output=True, text=True).stdout
+    assert str(child) not in out, "the grandchild survived after its parent exited"
+    # /stop while the parent is still running
+    pidfile.unlink()
+    script2 = ("import subprocess, time\n"
+               "c = subprocess.Popen(['ping', '-n', '60', '127.0.0.1'], stdout=subprocess.DEVNULL)\n"
+               f"open({str(pidfile)!r}, 'w').write(str(c.pid))\ntime.sleep(60)\n")
+    th = threading.Thread(target=lambda: r._execute([PY, "-c", script2], "win2"))
+    th.start()
+    for _ in range(100):
+        if pidfile.exists() and pidfile.read_text():
+            break
+        time.sleep(0.05)
+    child = int(pidfile.read_text())
+    assert r.kill_all() == ["win2"]
+    th.join(15)
+    time.sleep(0.5)
+    out = sp.run(["tasklist", "/FI", f"PID eq {child}"], capture_output=True, text=True).stdout
+    assert str(child) not in out, "the grandchild survived /stop"

@@ -1505,6 +1505,12 @@ class TelegramBot(tg_extras.ExtrasMixin):
             return "هاد المسار برّا مجلد العمل، وما بلمس إشي براته أبداً: " + reason.split(": ", 1)[-1]
         if reason.startswith("program outside the work folder"):
             return "هاد البرنامج برّا مجلد العمل، فما بشغّله أبداً: " + reason.split(": ", 1)[-1]
+        if reason.startswith("not on the allowed list"):
+            return ("هاد البرنامج مش بالقائمة المسموحة، فما بشغّله ولا حتى بموافقتك. المسموح هلأ: أوامر القراءة "
+                    "(ls، cat، head، tail، wc، grep، tree)، و git للقراءة، و pip list و pip show. "
+                    "أي إضافة بتصير بتعديل كود بتوافق عليه، مش من هون.")
+        if reason.startswith("package installers"):
+            return "تثبيت الحزم ممنوع نهائياً (pip install و npm و uv وغيرهم)."
         if reason.startswith("never allowed"):
             return ("هاد ممنوع ولا حتى بموافقتك: المفسّرات والشِل والسكربتات (زي python و powershell و cmd و .bat) "
                     "وأوامر git -c و config، لأنه ما في صندوق معزول هون وبيقدروا يوصلوا لأي مكان بالجهاز.")
