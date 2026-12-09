@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
+  <title type="html">ArXiv Query: fixture for the AI radar tests (no network)</title>
+  <id>http://arxiv.org/api/fixture</id>
+  <updated>2026-12-09T00:00:00-05:00</updated>
+  <entry>
+    <id>http://arxiv.org/abs/2612.01001v1</id>
+    <updated>2026-12-08T19:30:00Z</updated>
+    <published>2026-12-08T19:30:00Z</published>
+    <title>Calibrated Agents:
+      Abstention under Uncertainty (old version)</title>
+    <summary>An older version of the paper.</summary>
+    <author><name>A. Author</name></author>
+    <arxiv:primary_category term="cs.AI"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.01001v2</id>
+    <updated>2026-12-08T21:00:00Z</updated>
+    <published>2026-12-08T19:30:00Z</published>
+    <title>Calibrated Agents:
+      Abstention under Uncertainty</title>
+    <summary>We study when LLM agents should abstain.
+      A Brier-score analysis shows calibration improves with memory.</summary>
+    <author><name>A. Author</name></author>
+    <author><name>B. Author</name></author>
+    <arxiv:primary_category term="cs.AI"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.01002v1</id>
+    <updated>2026-12-08T20:30:00Z</updated>
+    <published>2026-12-08T20:30:00Z</published>
+    <title>Tool Use and Memory for Forecasting Agents</title>
+    <summary>Agents that call tools forecast better.</summary>
+    <author><name>C. Author</name></author>
+    <arxiv:primary_category term="cs.CL"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.01003v1</id>
+    <updated>2026-12-08T20:00:00Z</updated>
+    <published>2026-12-08T20:00:00Z</published>
+    <title>On the Average Case of Sorting</title>
+    <summary>Average-case bounds for sorting; the average is taken over permutations.</summary>
+    <author><name>D. Author</name></author>
+    <arxiv:primary_category term="cs.DS"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.01004v1</id>
+    <updated>2026-12-08T10:00:00Z</updated>
+    <published>2026-12-08T10:00:00Z</published>
+    <title>Brier Score Calibration for Forecasting Agents with Memory</title>
+    <summary>Submitted before the cut-off: belongs to the previous batch.</summary>
+    <author><name>E. Author</name></author>
+    <arxiv:primary_category term="cs.LG"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.01005v1</id>
+    <updated>2026-12-08T20:10:00Z</updated>
+    <published>2026-12-08T20:10:00Z</published>
+    <title>Retrieval-Augmented Generation with Vector Stores</title>
+    <summary>A RAG system over embeddings.</summary>
+    <author><name>F. Author</name></author>
+    <arxiv:primary_category term="cs.CL"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.01006v1</id>
+    <updated>2026-12-08T20:20:00Z</updated>
+    <published>2026-12-08T20:20:00Z</published>
+    <title>A Chain-of-Thought Study</title>
+    <summary>CoT prompting and reasoning.</summary>
+    <author><name>G. Author</name></author>
+    <arxiv:primary_category term="cs.CL"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.01007v1</id>
+    <updated>2026-12-08T20:40:00Z</updated>
+    <published>2026-12-08T20:40:00Z</published>
+    <title>Mixture-of-Experts Planning</title>
+    <summary>An MoE planner.</summary>
+    <author><name>H. Author</name></author>
+    <arxiv:primary_category term="cs.LG"/>
+  </entry>
+</feed>

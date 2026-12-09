@@ -39,6 +39,7 @@ STATUSES = ("queued", "running", "waiting_on_owner", "done", "failed", "canceled
 SPEC_NAME = {"running": "in_progress"}
 TERMINAL = {"done", "failed", "canceled"}
 KINDS = ("research", "analyze", "inspire", "summarize", "extract_facts", "fetch_url", "reminder", "think", "reflect")
+SYSTEM_KINDS = ("radar",)            # made by Othman himself (created_by="system"); never offered to the owner or Claude
 MAX_ATTEMPTS = 3
 DEFAULT_MAX_RUNTIME = 600            # seconds
 MAX_STEPS_KEPT = 40
@@ -141,7 +142,7 @@ class Task:
     def from_dict(cls, d: dict) -> "Task":
         fields = {k: d.get(k) for k in cls.__dataclass_fields__ if k in d}
         t = cls(**{k: v for k, v in fields.items() if v is not None or k in ("schedule", "confidence", "chat_id")})
-        if t.kind not in KINDS:
+        if t.kind not in KINDS and not (t.kind in SYSTEM_KINDS and t.created_by == "system"):
             raise TaskError("unknown kind")
         if t.status not in STATUSES:
             t.status = "queued"
@@ -238,9 +239,9 @@ class TaskStore:
     def add(self, kind: str, request: str, *, params: dict | None = None, lang: str = "ar",
             created_by: str = "telegram", schedule: dict | None = None, voice: bool = False,
             notify: bool = True, chat_id: int | None = None, max_runtime: int = DEFAULT_MAX_RUNTIME,
-            now: datetime | None = None, daily_cap: int = DAILY_CREATE_CAP) -> Task:
+            now: datetime | None = None, daily_cap: int = DAILY_CREATE_CAP, task_id: str = "") -> Task:
         from .notes import refuse_secrets
-        if kind not in KINDS:
+        if kind not in KINDS and not (kind in SYSTEM_KINDS and created_by == "system"):
             raise TaskError("unknown kind")
         request = refuse_secrets((request or "").strip())[:MAX_REQUEST]
         if len(request) < 2:
@@ -251,7 +252,7 @@ class TaskStore:
         first = next_run(schedule, now) if schedule else now
         if schedule and first is None:
             raise TaskError("bad schedule")
-        t = Task(id=new_task_id(), kind=kind, request=request, params=dict(params or {}), lang=lang,
+        t = Task(id=task_id or new_task_id(), kind=kind, request=request, params=dict(params or {}), lang=lang,
                  created_by=created_by, created_at=iso(now), schedule=schedule or None, next_run_at=iso(first),
                  voice=bool(voice), notify=bool(notify), chat_id=chat_id,
                  max_runtime=max(30, min(int(max_runtime or DEFAULT_MAX_RUNTIME), 1800)))
@@ -658,7 +659,7 @@ T = {
            "next": "الجاي: {when}", "kinds": {"research": "بحث", "analyze": "تحليل", "inspire": "أفكار",
                                                "summarize": "تلخيص", "extract_facts": "استخراج معلومات",
                                                "fetch_url": "جلب رابط", "reminder": "تذكير", "think": "تفكير عميق",
-                                               "reflect": "تأمل"},
+                                               "reflect": "تأمل", "radar": "رادار الذكاء الاصطناعي"},
            "status": {"queued": "بالدور", "running": "شغّال", "waiting_on_owner": "بستنى ردّك", "done": "خلصت",
                       "failed": "فشلت", "canceled": "ملغاة"}},
     "en": {"ack": "Done ✅ {when}",
@@ -670,7 +671,7 @@ T = {
            "unknown": "No task with that id.", "need": "What's the task? e.g. /task summarize the MemGPT paper",
            "refuse": "That's outside what I can do: I don't message anyone but you, buy things, or run commands.",
            "cap": "Today's task limit is reached. Try again tomorrow.", "bad": "Couldn't save the task: {why}",
-           "next": "Next: {when}", "kinds": {k: k.replace("_", " ") for k in KINDS},
+           "next": "Next: {when}", "kinds": {k: k.replace("_", " ") for k in KINDS + SYSTEM_KINDS},
            "status": {s: SPEC_NAME.get(s, s) for s in STATUSES}},
 }
 

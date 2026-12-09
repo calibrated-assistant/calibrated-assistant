@@ -383,7 +383,7 @@ class TaskWorker:
                  threshold: float = 0.55, cap: float = 0.95, workers: int = 1, poll: float = 5.0,
                  fetcher=None, daily_cap: int = DAILY_CAP, clock=time.monotonic, sleep=time.sleep,
                  analyze_fn=None, inspire_fn=None, think_fn=None, reflect_fn=None, fetch=safe_fetch, gate=None,
-                 skills=None):
+                 skills=None, radar_fn=None):
         self.store, self.model, self.library, self.notes = store, model, library, notes
         self.sync, self.audit, self.send, self.executor = sync, audit, send, executor
         self.threshold, self.cap, self.poll = threshold, cap, poll
@@ -393,6 +393,7 @@ class TaskWorker:
         self.fetch = fetch
         self.gate = gate                 # callable -> bool: only the leader host runs tasks (None = always)
         self.skills = skills             # optional SkillStore: a sure expert answer is kept as an (untested) recipe
+        self.radar_fn = radar_fn         # the daily AI radar (ai_radar.Radar.run_task); None = not on this host
         self._active = 0
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -619,6 +620,8 @@ class TaskWorker:
     def _deliver(self, t: Task) -> None:
         if not (self.send and t.notify):
             return
+        if t.kind == "radar" and not (t.result or "").strip():
+            return                           # the radar skipped today (learning off, already ran): no message
         if t.kind == "reminder":
             self.send(t, T[t.lang]["reminder"].format(text=t.result), t.voice)
             return
@@ -661,4 +664,8 @@ class TaskWorker:
             th = think(self.model, topic, library=self.library, notes=self.notes, lang=t.lang,
                        threshold=self.threshold, cap=self.cap, step=ctx.step)
             return thought_result(th, t)
+        if t.kind == "radar":
+            if self.radar_fn is None:
+                raise TaskError("the AI radar is not available on this host")
+            return self.radar_fn(t, ctx)
         raise TaskError("unknown kind")

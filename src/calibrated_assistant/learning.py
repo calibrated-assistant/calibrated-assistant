@@ -38,7 +38,7 @@ log = logging.getLogger(__name__)
 DAILY_GAPS = 3
 DAILY_CALLS = 20
 MAX_ATTEMPTS = 3
-SOURCES = ("idk", "academy", "correction", "mizan")
+SOURCES = ("idk", "academy", "correction", "mizan", "radar")   # radar: a preprint that contradicts a TESTED skill
 STATUSES = ("open", "learned", "needs_task", "no_source", "tested", "failed", "waiting")
 _CORRECTION = re.compile(r"(^|\s)(غلط|خطأ|خطا|مش صح|مو صح|مش هيك|لا مش|تصحيح|الصح|صحّح|صحح|wrong|incorrect|"
                          r"not right|actually|correction)(\s|$|[،,.!؟?])", re.I)
@@ -428,7 +428,7 @@ class Learner:
                      else "ثابتة")
         lines = ["📚 تقرير التعلّم الأسبوعي",
                  f"فجوات جديدة: {len(new)} (ما بعرف {by_src['idk']}، أكاديمية {by_src['academy']}، "
-                 f"تصحيحاتك {by_src['correction']}، ميزان {by_src['mizan']})",
+                 f"تصحيحاتك {by_src['correction']}، ميزان {by_src['mizan']}، الرادار {by_src['radar']})",
                  "صارت مختبرة: " + ("، ".join(f"#{g.id}" for g in tested) if tested else "ولا وحدة"),
                  "فشلت وبتستنى إعادة: " + ("، ".join(f"#{g.id}" for g in failed) if failed else "ولا وحدة"),
                  f"معايرتي بالتدريب: {trend}"]
