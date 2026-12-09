@@ -402,8 +402,11 @@ def test_the_library_summary_claims_no_fixed_abilities():
 # ------------------------------------------------------------------ review 2 (9 Dec 2026)
 
 # 1. allowlist
-def test_the_approval_list_is_empty_in_the_code_and_only_code_can_change_it(tmp_path):
-    assert cm.APPROVAL_PROGRAMS == frozenset()
+def test_the_approval_list_is_off_by_default_and_only_code_can_change_it(tmp_path):
+    # the list lives in code (owner's spec, 9 Dec 2026) but is used only with OTHMAN_CMD_APPROVAL=1
+    assert cm.APPROVAL_PROGRAMS == frozenset({"mkdir", "cp", "copy", "mv", "move", "rm", "del", "git", "python",
+                                              "python3", "py"})
+    assert cm.Runner(tmp_path, tmp_path / "l.jsonl").approval_programs == frozenset()
     for cmd in ("mkdir x", "rm a.txt", "curl example.com", "git add .", "notepad"):
         p = cm.plan(cmd, tmp_path)
         assert p.kind == "refused" and "allowed list" in p.reason, cmd

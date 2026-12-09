@@ -11,7 +11,8 @@ Off unless OTHMAN_COMMANDS=1. The work folder is OTHMAN_WORK_DIR, by default ~/D
   file only; adding to it is a code change the owner approves in a pull request, never a Telegram action.
   Today: the Python read-only builtins (ls/dir, cat/type, head, tail, wc, grep/findstr, tree, pwd), git for
   read-only subcommands, and pip list/show. Package installers (pip install, npm, uv, uvx, ...) are refused.
-  APPROVAL_PROGRAMS (programs that may run after the owner's click) is EMPTY today.
+  APPROVAL_PROGRAMS (programs that may run after the owner's click) is used ONLY when OTHMAN_CMD_APPROVAL=1
+  (off by default; off = exactly the old read-only behaviour). See "Approval commands" below.
 * The program that would really run is checked, not just the typed name: shutil.which() on a PATH without the
   current folder, the bot's own folder or the work folder, then the real file (symlinks resolved) must have an
   allowed name, must not be a script (.bat/.cmd/.ps1/...), and must not live in the work folder or the bot's folder.
@@ -29,10 +30,25 @@ Off unless OTHMAN_COMMANDS=1. The work folder is OTHMAN_WORK_DIR, by default ~/D
   it (policy.check_action), it expires after 10 minutes, and it runs exactly the stored words.
 * Every command has a time limit and an output cap, and its output passes policy.redact before the owner sees it.
   Every request is logged (JSONL): who asked, the decision, the result.
+
+Approval commands (owner's spec, 9 Dec 2026; only with OTHMAN_CMD_APPROVAL=1):
+* Files inside the work folder only, implemented here in Python (no process): mkdir [-p], cp/copy [-r], mv/move,
+  rm/del [-r] [-f]. No wildcards for these; nothing may target the work folder itself.
+* Local git: add, commit (-m required; no -S signing), checkout, switch, branch (creating/deleting), restore, stash.
+  Commits are authored «Othman (approved by owner)». git push/fetch/pull/clone/remote/config/submodule and every
+  other network or config subcommand stay refused, even with approval.
+* python / py running ONE existing .py script inside the work folder (no -c, no -m, no options before the script),
+  started as `python -E -s script.py ...` with the same Job Object, timeout, output cap and clean environment.
+  This is NOT the no-network sandbox (/run is): the owner's click is the gate, so read the script first.
+* Every approval request has a one-time nonce that expires after 5 minutes and is bound to a hash of the exact argv,
+  the work folder and (for python) the script's content. If any of them changed, the click is refused.
+* Commands proposed by the model or read from text (a file, a page, a book) never run on their own, not even
+  read-only ones: anything not typed by the owner waits for the same click.
 """
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -51,7 +67,7 @@ from . import policy
 
 DEFAULT_TIMEOUT = 30.0
 MAX_OUTPUT = 6000
-APPROVAL_TTL = 600.0
+APPROVAL_TTL = 300.0                     # 5 minutes
 MAX_CMD_CHARS = 500
 _SHELL_META = re.compile(r"[|&;<>`$]|\$\(")
 READ_BUILTINS = {"ls", "dir", "cat", "type", "head", "tail", "wc", "grep", "findstr", "tree", "pwd"}
@@ -59,14 +75,27 @@ READ_EXTERNAL = {  # program -> allowed subcommands (read-only). THE allowlist o
     "git": {"status", "log", "diff", "show", "branch", "rev-parse", "ls-files"},
     "pip": {"list", "show"},
 }
-# programs that may run AFTER the owner's click. Empty today: adding one is a reviewed code change.
-APPROVAL_PROGRAMS: frozenset = frozenset()
+# programs that may run AFTER the owner's click, and only when OTHMAN_CMD_APPROVAL=1. Changing this list is a
+# reviewed code change, never a Telegram action.
+FILE_OPS = {"mkdir": "mkdir", "cp": "copy", "copy": "copy", "mv": "move", "move": "move", "rm": "delete",
+            "del": "delete"}
+GIT_APPROVAL = {"add", "commit", "checkout", "switch", "branch", "restore", "stash"}
+PYTHON_PROGRAMS = {"python", "python3", "py"}
+APPROVAL_PROGRAMS: frozenset = frozenset(set(FILE_OPS) | {"git"} | PYTHON_PROGRAMS)
+# refused even with approval (named here so the owner gets a clear reason)
+GIT_ALWAYS_REFUSED = {"push", "fetch", "pull", "clone", "remote", "config", "submodule", "ls-remote", "send-email",
+                      "request-pull", "daemon", "http-backend", "credential", "archive", "bundle", "svn", "p4",
+                      "worktree", "gc", "prune", "reflog", "update-ref", "replace", "notes", "hook"}
+GIT_ARG_NEVER = ("--recurse-submodules", "--upload-pack", "--receive-pack", "--exec", "-S", "--gpg-sign")
+GIT_BRANCH_LIST = {"-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--list", "--show-current",
+                   "--merged", "--no-merged", "--contains"}
 PACKAGE_INSTALLERS = {"pip", "pip3", "npm", "npx", "pnpm", "yarn", "uv", "uvx", "pipx", "conda", "mamba", "poetry",
                       "choco", "winget", "scoop", "apt", "apt-get", "brew", "gem", "cargo", "go", "dotnet", "nuget"}
 ALLOWED_EXE_NAMES = {"git": {"git", "git.exe"}, "pip": {"pip", "pip.exe", "pip3", "pip3.exe"}}
+_PYTHON_EXE = re.compile(r"^(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?$", re.I)
 GIT_RISKY_CONFIG = re.compile(
     r"^\s*(?:\[\s*(?:alias|include|includeif)\b|(?:external|textconv|pager|fsmonitor|hookspath|sshcommand|editor"
-    r"|askpass|gitproxy|exec)\s*=)", re.I | re.M)
+    r"|askpass|gitproxy|exec|clean|smudge|process|program|helper|driver)\s*=)", re.I | re.M)
 # refused even with the owner's approval: no isolation here, so any of these could reach anywhere on the PC
 NEVER_PROGRAMS = {"python", "python3", "pythonw", "py", "pyw", "powershell", "pwsh", "cmd", "command", "bash", "sh",
                   "zsh", "dash", "fish", "wsl", "wslhost", "node", "deno", "bun", "perl", "ruby", "php", "lua",
@@ -88,6 +117,12 @@ class CommandError(RuntimeError):
 def enabled(env=None) -> bool:
     env = os.environ if env is None else env
     return str(env.get("OTHMAN_COMMANDS", "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def approval_enabled(env=None) -> bool:
+    """OTHMAN_CMD_APPROVAL=1: the approval list is in force. Off (default): read-only commands only, as before."""
+    env = os.environ if env is None else env
+    return str(env.get("OTHMAN_CMD_APPROVAL", "")).strip().lower() in ("1", "true", "yes", "on")
 
 
 def work_dir(env=None) -> Path:
@@ -185,10 +220,84 @@ def _program_name(word: str) -> str:
     return name[:-4] if name.endswith(".exe") else name
 
 
+def _git_sub_index(argv: list) -> int:
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a in PATH_OPTIONS or a == "-c":
+            i += 2
+            continue
+        if a.startswith("-") and a not in ("--version",):
+            i += 1
+            continue
+        return i
+    return len(argv)
+
+
+def _plan_git(argv: list, text: str, approval_programs: frozenset) -> Plan:
+    si = _git_sub_index(argv)
+    sub = argv[si] if si < len(argv) else ""
+    glob_opts, rest = argv[1:si], argv[si + 1:]
+    if any(a == "-c" or a.startswith(("--exec-path", "--config-env")) for a in glob_opts) or \
+            any(a.startswith(("--exec-path", "--config-env")) for a in rest):
+        return Plan(argv, "refused", "never allowed, even with approval: git -c / --exec-path / config", text)
+    if sub in GIT_NEVER or sub in GIT_ALWAYS_REFUSED:
+        return Plan(argv, "refused", f"never allowed, even with approval: git {sub} (network, config or history "
+                                     "tools)", text)
+    if any(a == n or a.startswith(n + "=") for a in rest for n in GIT_ARG_NEVER):
+        return Plan(argv, "refused", "never allowed, even with approval: submodules, signing or remote helpers", text)
+    if any(a in ("--output", "-o") or a.startswith("--output=") for a in argv):
+        return Plan(argv, "refused", "not on the allowed list: git --output", text)
+    listing = sub != "branch" or all(a in GIT_BRANCH_LIST for a in rest)
+    if sub in READ_EXTERNAL["git"] and listing:
+        return Plan(argv, "read", "read-only", text)
+    if "git" in approval_programs and sub in GIT_APPROVAL:
+        if sub == "commit" and not any(a in ("-m", "--message") or a.startswith(("-m", "--message=")) for a in rest):
+            return Plan(argv, "refused", "git commit needs -m \"message\" (no editor can open here)", text)
+        return Plan(argv, "approval", "local git change: runs only after the owner's click", text)
+    allowed = sorted(READ_EXTERNAL["git"])
+    return Plan(argv, "refused", f"not on the allowed list: git {sub} (only {', '.join(allowed)})".strip(), text)
+
+
+def _plan_file_op(argv: list, work: Path, text: str) -> Plan:
+    op = FILE_OPS[_program_name(argv[0])]
+    flags = [a for a in argv[1:] if a.startswith("-")]
+    paths = [a for a in argv[1:] if not a.startswith("-")]
+    ok_flags = {"mkdir": {"-p"}, "copy": {"-r", "-R"}, "move": set(), "delete": {"-r", "-R", "-f", "-rf", "-fr"}}[op]
+    if any(f not in ok_flags for f in flags):
+        return Plan(argv, "refused", f"not on the allowed list: {argv[0]} {' '.join(flags)}", text)
+    if any(c in a for a in paths for c in "*?[]"):
+        return Plan(argv, "refused", "wildcards are not allowed for files that change: name each one", text)
+    need = {"mkdir": 1, "copy": 2, "move": 2, "delete": 1}[op]
+    if len(paths) < need or (op in ("copy", "move") and len(paths) != 2):
+        return Plan(argv, "refused", f"usage: {argv[0]} " + ("SRC DST" if op in ("copy", "move") else "PATH"), text)
+    for i, a in enumerate(paths):
+        if not inside(work, a):
+            return Plan(argv, "refused", f"path outside the work folder: {a}", text)
+        is_dest = op in ("copy", "move") and i == len(paths) - 1
+        if (work / a.replace("\\", "/")).resolve() == work and not is_dest:
+            return Plan(argv, "refused", "never allowed, even with approval: changing the work folder itself", text)
+    return Plan(argv, "approval", f"{op} inside the work folder: runs only after the owner's click", text)
+
+
+def _plan_python(argv: list, work: Path, text: str) -> Plan:
+    if len(argv) < 2 or argv[1].startswith("-"):
+        return Plan(argv, "refused", "never allowed, even with approval: python options (-c, -m, ...); only "
+                                     "`python script.py` for a script inside the work folder", text)
+    script = argv[1]
+    if not script.lower().endswith(".py") or not inside(work, script):
+        return Plan(argv, "refused", f"path outside the work folder: {script}" if not inside(work, script) else
+                    "never allowed, even with approval: python runs only a .py script inside the work folder", text)
+    if not (work / script.replace("\\", "/")).resolve().is_file():
+        return Plan(argv, "refused", f"no such script in the work folder: {script}", text)
+    return Plan(argv, "approval", "a script inside the work folder: runs only after the owner's click", text)
+
+
 def plan(command: str, work: Path, *, approval_programs=None) -> Plan:
     """Decide, without running anything: read (run now), approval (ask the owner) or refused (never).
-    `approval_programs` defaults to APPROVAL_PROGRAMS (empty); only code can change it."""
-    approval_programs = APPROVAL_PROGRAMS if approval_programs is None else frozenset(approval_programs)
+    `approval_programs` defaults to EMPTY (OTHMAN_CMD_APPROVAL off); the runner passes APPROVAL_PROGRAMS when on."""
+    approval_programs = frozenset() if approval_programs is None else frozenset(approval_programs)
+    work = Path(work).resolve()
     text = (command or "").strip()
     if not text:
         return Plan([], "refused", "empty command", text)
@@ -208,16 +317,22 @@ def plan(command: str, work: Path, *, approval_programs=None) -> Plan:
     if ("/" in first or "\\" in first or re.match(r"^[A-Za-z]:", first)) and not inside(work, first):
         return Plan(argv, "refused", f"program outside the work folder: {first}", text)
     prog = _program_name(first)
-    if prog in NEVER_PROGRAMS or first.lower().endswith(NEVER_EXTENSIONS):
+    is_python = prog in PYTHON_PROGRAMS and prog in approval_programs and first == argv[0] and \
+        not ("/" in first or "\\" in first)
+    if (prog in NEVER_PROGRAMS and not is_python) or first.lower().endswith(NEVER_EXTENSIONS):
         return Plan(argv, "refused", f"never allowed, even with approval: {prog} (an interpreter, shell or script "
                                      "could reach outside the work folder)", text)
-    if prog == "git" and any(a in GIT_NEVER or a.startswith(("--exec-path", "--config-env")) for a in argv[1:]):
-        return Plan(argv, "refused", "never allowed, even with approval: git -c / --exec-path / config", text)
     for a in [x for x in argv[1:] if _looks_like_path(x)] + _option_paths(argv):
         if a and not inside(work, a):
             return Plan(argv, "refused", f"path outside the work folder: {a}", text)
+    if is_python:
+        return _plan_python(argv, work, text)
     if prog in READ_BUILTINS:
         return Plan(argv, "read", "read-only", text)
+    if prog == "git":
+        return _plan_git(argv, text, approval_programs)
+    if prog in FILE_OPS and prog in approval_programs:
+        return _plan_file_op(argv, work, text)
     sub = _subcommand(argv)
     if prog in PACKAGE_INSTALLERS and not (prog in READ_EXTERNAL and sub in READ_EXTERNAL[prog]):
         return Plan(argv, "refused", f"package installers are never allowed: {prog} {sub}".strip(), text)
@@ -298,6 +413,55 @@ def run_builtin(argv: list, work: Path) -> tuple[int, str]:
     return 1, "unknown command"
 
 
+def run_file_op(argv: list, work: Path) -> tuple[int, str]:
+    """mkdir / copy / move / delete inside the work folder (re-checked here, at run time)."""
+    op = FILE_OPS[_program_name(argv[0])]
+    flags = {a for a in argv[1:] if a.startswith("-")}
+    rec = bool(flags & {"-r", "-R", "-rf", "-fr"})
+    force = bool(flags & {"-f", "-rf", "-fr"})
+    paths = []
+    for a in (x for x in argv[1:] if not x.startswith("-")):
+        if not inside(work, a):
+            return 126, f"refused: path outside the work folder: {a}"
+        paths.append((work / a.replace("\\", "/")).resolve())
+    if op == "mkdir":
+        for p in paths:
+            p.mkdir(parents="-p" in flags, exist_ok="-p" in flags)
+        return 0, "made: " + ", ".join(str(p.relative_to(work)) for p in paths)
+    if op == "delete":
+        out = []
+        for p in paths:
+            if p == work:
+                return 126, "refused: the work folder itself"
+            if p.is_symlink() or p.is_file():
+                p.unlink()
+            elif p.is_dir():
+                if not rec:
+                    return 1, f"{p.relative_to(work)} is a folder: use -r"
+                shutil.rmtree(p)                       # does not follow links out of the folder
+            elif not force:
+                return 1, f"no such file: {p.relative_to(work)}"
+            out.append(str(p.relative_to(work)))
+        return 0, "deleted: " + (", ".join(out) or "(nothing)")
+    src, dst = paths
+    if not src.exists():
+        return 1, f"no such file: {src.relative_to(work)}"
+    if dst.is_dir():
+        dst = dst / src.name
+    if dst == work or not dst.resolve().is_relative_to(work):
+        return 126, "refused: destination outside the work folder"
+    if op == "copy":
+        if src.is_dir():
+            if not rec:
+                return 1, f"{src.relative_to(work)} is a folder: use -r"
+            shutil.copytree(src, dst, symlinks=True)   # links are copied as links, never followed out
+        else:
+            shutil.copy2(src, dst, follow_symlinks=False)
+        return 0, f"copied: {src.relative_to(work)} -> {dst.relative_to(work)}"
+    shutil.move(str(src), str(dst))
+    return 0, f"moved: {src.relative_to(work)} -> {dst.relative_to(work)}"
+
+
 # ------------------------------------------------------------------ running, approvals, log
 
 @dataclass
@@ -308,6 +472,7 @@ class Pending:
     requested_by: str
     created: float
     reason: str = ""
+    binding: str = ""        # sha256 of argv + work folder (+ the script's content for python)
 
 
 @dataclass
@@ -349,6 +514,10 @@ def resolve_program(prog: str, work: Path, *, env=None) -> Path:
         raise CommandError(f"{prog} resolves to a script ({real.name}); refused")
     if any(real == b or b in real.parents for b in bad_dirs):
         raise CommandError(f"{prog} resolves inside the work folder or the bot folder; refused")
+    if prog in PYTHON_PROGRAMS:
+        if not _PYTHON_EXE.match(real.name):
+            raise CommandError(f"{prog} resolves to {real.name}, not a real Python; refused")
+        return real
     names = ALLOWED_EXE_NAMES.get(prog)
     if names is not None and real.name.lower() not in names:
         raise CommandError(f"{prog} resolves to {real.name}, not the real {prog}; refused")
@@ -401,6 +570,9 @@ def _child_env(prog: str = "", work: Path | None = None) -> dict:
         except OSError:
             pass
         env["GIT_CONFIG_GLOBAL"] = str(empty)                       # no user config: no aliases, pagers, diffs
+        env.update({"GIT_AUTHOR_NAME": "Othman (approved by owner)", "GIT_AUTHOR_EMAIL": "othman@localhost",
+                    "GIT_COMMITTER_NAME": "Othman (approved by owner)", "GIT_COMMITTER_EMAIL": "othman@localhost",
+                    "GIT_TERMINAL_PROMPT": "0"})
         env.update({"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.hooksPath",
                     "GIT_CONFIG_VALUE_0": str(Path(work) / ".othman-no-hooks"), "GIT_CONFIG_KEY_1": "core.fsmonitor",
                     "GIT_CONFIG_VALUE_1": "false"})
@@ -489,7 +661,8 @@ class Runner:
     def __init__(self, work: Path, log_path: Path, *, timeout: float = DEFAULT_TIMEOUT, clock=time.monotonic,
                  approval_programs=None):
         self.work, self.log_path, self.timeout, self.clock = Path(work).resolve(), Path(log_path), timeout, clock
-        self.approval_programs = APPROVAL_PROGRAMS if approval_programs is None else frozenset(approval_programs)
+        # None = OTHMAN_CMD_APPROVAL off: read-only, exactly as before. default_runner passes the list when it is on.
+        self.approval_programs = frozenset() if approval_programs is None else frozenset(approval_programs)
         self.pending: dict[str, Pending] = {}
         self._procs: dict[str, subprocess.Popen] = {}
         self._killed: set[str] = set()
@@ -497,28 +670,50 @@ class Runner:
         self._lock = threading.Lock()
 
     def _log(self, **rec) -> None:
-        rec = {"ts": _now(), **rec}
+        def clean(v):                                            # no secret reaches the audit log, even a refused one
+            if isinstance(v, str):
+                return policy.redact(v)
+            if isinstance(v, list):
+                return [clean(x) for x in v]
+            return v
+        rec = {"ts": _now(), **{k: clean(v) for k, v in rec.items()}}
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         with self.log_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
+    def approvals_on(self) -> bool:
+        return bool(self.approval_programs)
+
+    def binding(self, argv: list) -> str:
+        """What a click approves: the exact argv, the work folder and, for python, the script's bytes."""
+        script = ""
+        if _program_name(argv[0]) in PYTHON_PROGRAMS and len(argv) > 1:
+            try:
+                script = hashlib.sha256((self.work / argv[1].replace("\\", "/")).resolve().read_bytes()).hexdigest()
+            except OSError:
+                script = "missing"
+        blob = json.dumps({"argv": list(argv), "work": str(self.work), "script": script}, ensure_ascii=False)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
     def request(self, command: str, *, requested_by: str) -> tuple[Plan, Pending | None, Result | None]:
-        """Plan a command. Read-only: run now. Otherwise: park it for the owner's button. Refused: log and stop."""
+        """Plan a command. Read-only AND typed by the owner: run now. Otherwise: park it for the owner's button.
+        Refused: log and stop. A command proposed by the model or read from text never runs on its own."""
         p = plan(command, self.work, approval_programs=self.approval_programs)
         if p.kind == "refused":
             self._log(request=p.text[:300], requested_by=requested_by, decision="refused", reason=p.reason)
             return p, None, None
-        if p.kind == "read":
+        if p.kind == "read" and requested_by == "owner_telegram":
             res = self._execute(p.argv, "r-" + secrets.token_hex(3))
             self._log(request=p.text[:300], requested_by=requested_by, decision="auto_read_only",
                       exit_code=res.exit_code, seconds=round(res.seconds, 2), truncated=res.truncated,
                       timed_out=res.timed_out)
             return p, None, res
-        pid = secrets.token_hex(4)
-        pend = Pending(pid, p.argv, p.text, requested_by, self.clock(), p.reason)
+        pid = secrets.token_hex(8)                               # one-time nonce
+        pend = Pending(pid, list(p.argv), p.text, requested_by, self.clock(), p.reason, self.binding(p.argv))
         with self._lock:
             self.pending[pid] = pend
-        self._log(request=p.text[:300], requested_by=requested_by, decision="waiting_for_owner", id=pid, reason=p.reason)
+        self._log(request=p.text[:300], argv=p.argv, work=str(self.work), requested_by=requested_by,
+                  decision="waiting_for_owner", id=pid, reason=p.reason)
         return p, pend, None
 
     def decide(self, pid: str, *, approve: bool, by: str, owner_clicked: bool) -> tuple[Pending | None, Result | None, str]:
@@ -538,6 +733,12 @@ class Runner:
         except policy.ApprovalRequired:
             self._log(id=pid, request=pend.text[:300], decision="denied_not_owner", by=by)
             return pend, None, "denied"
+        # the click approves exactly what was shown: re-plan and re-hash; anything changed is refused
+        again = plan(" ".join(_quote(a) for a in pend.argv), self.work, approval_programs=self.approval_programs)
+        if again.kind == "refused" or again.argv != pend.argv or self.binding(pend.argv) != pend.binding:
+            self._log(id=pid, request=pend.text[:300], decision="refused_changed", by=by,
+                      reason=again.reason if again.kind == "refused" else "the command or script changed")
+            return pend, None, "changed"
         res = self._execute(pend.argv, pid)
         self._log(id=pid, request=pend.text[:300], requested_by=pend.requested_by, decision="approved", by=by,
                   exit_code=res.exit_code, seconds=round(res.seconds, 2), truncated=res.truncated,
@@ -553,6 +754,14 @@ class Runner:
             except (OSError, ValueError) as e:
                 code, out = 1, f"error: {type(e).__name__}"
             return self._result(code, out, t0)
+        if prog in FILE_OPS and prog in self.approval_programs:
+            try:
+                code, out = run_file_op(argv, self.work)
+            except (OSError, ValueError, shutil.Error) as e:
+                code, out = 1, f"error: {type(e).__name__}"
+            return self._result(code, out, t0)
+        if prog in PYTHON_PROGRAMS:
+            argv = [argv[0], "-E", "-s"] + argv[1:]            # no PYTHON* variables, no user site-packages
         if prog == "git":
             why = unsafe_git_config(self.work)
             if why:
@@ -634,6 +843,11 @@ class Runner:
             return len(self._procs)
 
 
+def _quote(word: str) -> str:
+    return f'"{word}"' if (not word or any(c.isspace() for c in word) or "'" in word) and '"' not in word else word
+
+
 def default_runner(env=None) -> Runner:
     from .paths import app_data_dir
-    return Runner(work_dir(env), app_data_dir(env) / "commands.log.jsonl")
+    return Runner(work_dir(env), app_data_dir(env) / "commands.log.jsonl",
+                  approval_programs=APPROVAL_PROGRAMS if approval_enabled(env) else None)

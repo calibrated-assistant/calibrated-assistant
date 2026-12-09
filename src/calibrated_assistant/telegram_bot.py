@@ -1506,14 +1506,31 @@ class TelegramBot(tg_extras.ExtrasMixin):
         if reason.startswith("program outside the work folder"):
             return "هاد البرنامج برّا مجلد العمل، فما بشغّله أبداً: " + reason.split(": ", 1)[-1]
         if reason.startswith("not on the allowed list"):
+            extra = ("\nوبموافقتك: mkdir و cp و mv و rm جوا مجلد العمل، و git add و commit و checkout و switch "
+                     "و branch و restore و stash، و python لسكربت جوا مجلد العمل."
+                     if self.commands is not None and self.commands.approvals_on() else "")
             return ("هاد البرنامج مش بالقائمة المسموحة، فما بشغّله ولا حتى بموافقتك. المسموح هلأ: أوامر القراءة "
-                    "(ls، cat، head، tail، wc، grep، tree)، و git للقراءة، و pip list و pip show. "
-                    "أي إضافة بتصير بتعديل كود بتوافق عليه، مش من هون.")
+                    "(ls، cat، head، tail، wc، grep، tree)، و git للقراءة، و pip list و pip show." + extra +
+                    "\nأي إضافة بتصير بتعديل كود بتوافق عليه، مش من هون.")
         if reason.startswith("package installers"):
             return "تثبيت الحزم ممنوع نهائياً (pip install و npm و uv وغيرهم)."
+        if reason.startswith("never allowed, even with approval: git") or "submodules, signing" in reason:
+            return ("هاد ممنوع ولا حتى بموافقتك: git push و fetch و pull و clone و remote و config وكل إشي بيوصل "
+                    "للنت أو بيغيّر الإعدادات.")
+        if reason.startswith("never allowed, even with approval: changing the work folder"):
+            return "ممنوع ولا حتى بموافقتك: ما بحذف ولا بنقل مجلد العمل نفسه."
+        if reason.startswith(("never allowed, even with approval: python options",
+                              "never allowed, even with approval: python runs only")):
+            return "python بيشغّل بس سكربت .py موجود جوا مجلد العمل، بدون -c أو -m أو أي خيار قبل السكربت."
         if reason.startswith("never allowed"):
-            return ("هاد ممنوع ولا حتى بموافقتك: المفسّرات والشِل والسكربتات (زي python و powershell و cmd و .bat) "
+            return ("هاد ممنوع ولا حتى بموافقتك: المفسّرات والشِل والسكربتات (زي powershell و cmd و bash و .bat) "
                     "وأوامر git -c و config، لأنه ما في صندوق معزول هون وبيقدروا يوصلوا لأي مكان بالجهاز.")
+        if reason.startswith("wildcards"):
+            return "ممنوع * و ? بالأوامر اللي بتغيّر ملفات. اكتب اسم كل ملف لحاله."
+        if reason.startswith("git commit needs -m"):
+            return "git commit بدّه رسالة: اكتب -m \"الرسالة\"."
+        if reason.startswith("no such script"):
+            return "ما في سكربت بهالاسم جوا مجلد العمل: " + reason.split(": ", 1)[-1]
         return self._CMD_REASON_AR.get(reason, reason)
 
     def _cmd(self, cid: int, text: str, lang: str) -> None:
@@ -1532,14 +1549,35 @@ class TelegramBot(tg_extras.ExtrasMixin):
                 elif res is not None:
                     self.api.send_message(cid, self._cmd_result_text(p.text, res))
                 else:
-                    self.api.send_message(
-                        cid, "هاد الأمر ممكن يعدّل أو يحذف أو يثبّت أو يستخدم النت، فبدي موافقتك. الأمر كامل:\n"
-                             f"{pend.text}\nبمجلد العمل: {self.commands.work}\nالموافقة صالحة 10 دقايق.",
-                        reply_markup=ui.inline([[("✅ وافق", f"a|{pend.id}"), ("❌ ارفض", f"r|{pend.id}")]]))
+                    self._ask_approval(cid, pend)
             except Exception as e:
                 log.warning("command failed: %s", type(e).__name__)
                 self.api.send_message(cid, "صار خلل وأنا بشغّل الأمر.")
         threading.Thread(target=work, name="othman-cmd", daemon=True).start()
+
+    def _ask_approval(self, cid: int, pend) -> None:
+        """The «وافق / ارفض» message: the exact argv and folder; the buttons carry a one-time nonce."""
+        origin = "" if pend.requested_by == "owner_telegram" else \
+            "هاد الأمر مش منك: اقترحه النموذج أو إجا من نص قرأته. ما بيتنفّذ إلا إذا وافقت.\n"
+        self.api.send_message(
+            cid, origin + "هاد الأمر بيغيّر إشي، فبدي موافقتك.\n"
+                 f"الأمر: {pend.text}\n"
+                 f"بالضبط (argv): {json.dumps(pend.argv, ensure_ascii=False)}\n"
+                 f"المجلد: {self.commands.work}\n"
+                 f"الموافقة صالحة {int(cmdmod.APPROVAL_TTL // 60)} دقايق، ولمرة وحدة.",
+            reply_markup=ui.inline([[("✅ وافق", f"a|{pend.id}"), ("❌ ارفض", f"r|{pend.id}")]]))
+
+    def propose_command(self, text: str, *, origin: str) -> str:
+        """A command the model proposed or that came from read text: never runs by itself. It goes to the OWNER
+        only (the paired owner id), with the same buttons. Returns the decision kind."""
+        owner = self.owners.load()
+        if self.commands is None or owner is None:
+            return "off"
+        p, pend, _ = self.commands.request(text, requested_by=origin)
+        if pend is not None:
+            self._ask_approval(owner["user_id"], pend)
+            return "waiting"
+        return p.kind
 
     def _cmd_decision(self, cid: int, pid: str, approve: bool, lang: str) -> None:
         if self.commands is None:
@@ -1550,7 +1588,12 @@ class TelegramBot(tg_extras.ExtrasMixin):
             if status == "unknown":
                 self.api.send_message(cid, "هاد الطلب مش موجود أو انحسم قبل.")
             elif status == "expired":
-                self.api.send_message(cid, "انتهت صلاحية الموافقة (10 دقايق). ابعت الأمر من جديد إذا لسا بدك إياه.")
+                self.api.send_message(cid, f"انتهت صلاحية الموافقة ({int(cmdmod.APPROVAL_TTL // 60)} دقايق). "
+                                           "ابعت الأمر من جديد إذا لسا بدك إياه.")
+            elif status == "changed":
+                self.api.send_message(cid, "ما شغّلته: الأمر أو السكربت تغيّر بعد ما طلبت موافقتك. ابعته من جديد.")
+            elif status == "denied":
+                self.api.send_message(cid, "ما شغّلته: الموافقة ما إجت منك.")
             elif status == "rejected":
                 self.api.send_message(cid, f"تمام، ما شغّلته: {pend.text}")
             elif res is not None:
