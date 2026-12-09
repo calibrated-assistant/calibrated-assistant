@@ -9,7 +9,8 @@ Everything runs on the owner's PC. Nothing touches Mizan, and `__version__` stay
   * the Python read-only builtins `ls`/`dir`, `cat`/`type`, `head`, `tail`, `wc`, `grep`/`findstr`, `tree` and `pwd`;
   * `git` read-only subcommands: `status`, `log`, `diff`, `show`, `branch`, `rev-parse`, `ls-files`;
   * `pip list` and `pip show`.
-* **`APPROVAL_PROGRAMS` is empty.** No program runs after a click today. The approval machinery (buttons, owner-only, 10-minute expiry, exact words) stays in place and is tested with a test-only list.
+* **`APPROVAL_PROGRAMS` is used only with `OTHMAN_CMD_APPROVAL=1`** (off by default; off = read-only, exactly as before). See section 1b.
+* **`git branch`** runs at once only to list branches (`-a`, `-r`, `-v`, `--list`, `--show-current`...). `git branch NAME` used to run at once and create a branch; it now needs the approval list (and is refused when it is off).
 * **Package installers** (`pip install`, `npm`, `npx`, `uv`, `uvx`, `pipx`, `winget`, `choco` and others) are refused outright.
 * **The real file is checked, not just the typed name.**
   * `shutil.which()` searches a PATH without `.`, the current folder, the bot's own folder or the work folder.
@@ -28,6 +29,27 @@ Everything runs on the owner's PC. Nothing touches Mizan, and `__version__` stay
   * **Elsewhere:** the process group is killed at the end, on timeout and on `/stop`.
 * **Limits.** Each command has a 30-second limit and a 6,000-character output cap. Output is redacted, and the child process gets no keys or tokens.
 * **Log.** Every request is logged with who asked, the decision and the result.
+
+## 1b. Commands that change things, after the owner's click (`OTHMAN_CMD_APPROVAL=1`)
+
+Needs `OTHMAN_COMMANDS=1` too. Tests: `tests/test_cmd_approval.py`.
+
+* **Files inside the work folder only**, done in Python (no process): `mkdir [-p]`, `cp`/`copy [-r]`, `mv`/`move`, `rm`/`del [-r] [-f]`.
+  * No wildcards. Windows switches like `/q` are refused (they read as a path outside the folder).
+  * Nothing may delete or move the work folder itself (`rm -r .` is refused).
+  * Links are never followed out: a link that points outside is refused, and `cp -r` copies links as links.
+* **Local git:** `add`, `commit` (needs `-m`; no `-S` signing), `checkout`, `switch`, `branch`, `restore`, `stash`.
+  * Commits are authored «Othman (approved by owner)», `othman@localhost`.
+  * Always refused, even with approval: `push`, `fetch`, `pull`, `clone`, `remote`, `config`, `submodule`, `ls-remote`, `worktree`, `gc` and other network, config or history tools, plus `-c`, `--recurse-submodules`, `--upload-pack`, `--receive-pack`.
+  * A repository whose `.git/config` sets a filter (`clean`/`smudge`/`process`), a signing `program`, a credential `helper` or a merge `driver` is refused too (on top of the earlier list).
+* **`python` / `py`** runs ONE existing `.py` script inside the work folder: `python script.py args`. No `-c`, no `-m`, no option before the script.
+  * Started as `python -E -s script.py` with the same clean environment (no keys), Job Object, timeout and output cap.
+  * This is **not** the no-network sandbox (`/run` is). The click is the gate, so read the script before you approve.
+* **The approval message** goes to the owner's chat only. It shows the command, the exact argv and the work folder, with ✅ وافق and ❌ ارفض.
+* **Nonce:** one-time (16 hex characters), expires after **5 minutes**, bound to a sha256 of the argv, the work folder and (for python) the script's bytes. A changed command or script is refused (`refused_changed`).
+* **Only the owner's click counts** (`policy.check_action`). A message from anyone else never creates a request; a click from anyone else is ignored.
+* **From the model or from read text** (a file, a page, a book): never runs on its own, not even a read-only command. `bot.propose_command(text, origin=...)` sends it to the owner with the same buttons.
+* **Audit log** (`commands.log.jsonl`): time, command, argv, folder, who asked, the decision (`waiting_for_owner`, `approved`, `rejected`, `expired`, `denied_not_owner`, `refused_changed`, `refused`) and the result. Every string passes `policy.redact`, refused ones included.
 
 ## 2. Background workers and `/stop`
 
@@ -52,4 +74,4 @@ Generated banks are now zlib-compressed inside the sandbox, so a larger bank fit
 
 ## Rollback
 
-Revert the merge commit. With `OTHMAN_COMMANDS` unset, the command feature is off.
+Revert the merge commit. With `OTHMAN_COMMANDS` unset, the command feature is off. With `OTHMAN_CMD_APPROVAL` unset, only read-only commands run.
