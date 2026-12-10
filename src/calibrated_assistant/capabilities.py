@@ -78,6 +78,9 @@ def detect(bot, env=None) -> list[Capability]:
         Capability("learning", "أتعلّم من أخطائي: «ما بعرف» وتصحيحاتك والمهمات الفاشلة، وما بعتبر إشي اتعلّمته قبل ما ينجح باختبار (/learning)",
                    "learn from my own mistakes; nothing counts as learned until it passes a test",
                    getattr(bot, "learner", None) is not None and bot.learner.switch.on()),
+        Capability("radar", "بقرأ كل يوم أهم أبحاث الذكاء الاصطناعي الجديدة من arXiv وبلخّص أعلى 3، وبتعامل معها كادّعاءات أولية مش حقائق (/radar)",
+                   "read the day's top new AI papers from arXiv and summarize the top 3, as preliminary claims, not facts",
+                   getattr(bot, "radar", None) is not None and bot.radar.switch.on()),
     ]
     return caps
 

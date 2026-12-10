@@ -81,7 +81,9 @@ whose `source_kind` is `file` or `url`. The link is stored on the fact (`cites`)
   from** (`source_kind`): `file` (a document in the sources folder or sent on Telegram), `url` (text copied from a web
   page, with `source_url`), `user_text` (the user's own words) or `model_written` (text an assistant composed or
   summarised; the default for inline text from Claude). Only `file` and `url` count as evidence: an answer that rests on
-  `user_text`, `model_written` or a remembered fact is capped at 0.70, like inference. Older libraries are migrated in
+  `user_text`, `model_written` or a remembered fact is capped at 0.70, like inference.
+  A fifth kind, `preprint`, is an arXiv paper saved by the AI radar (`docs/AI_RADAR.md`): it is a claim, not a fact,
+  so it is capped at 0.70 too, and the answer opens with «حسب بحث أولي لسا ما انراجع» and the paper's link. Older libraries are migrated in
   place (nothing is deleted; the old `origin` field is kept).
 * PDFs are read with pypdf (pure Python, a normal dependency), so text PDFs work on Windows with nothing else installed;
   poppler's `pdftotext` is only a fallback. "Scanned" is reported only when a reader ran and found no text.

@@ -879,6 +879,7 @@ class TelegramBot(tg_extras.ExtrasMixin):
         self.voice_name.update(self._load_voice_prefs())   # the owner's choice survives restarts
         self.tasks = tasks    # optional TaskStore (background tasks); the worker runs in this process
         self.learner = None   # self-learning (learning.Learner); /learning on|off
+        self.radar = None     # AI radar (ai_radar.Radar): /radar, daily digest; stopped by /learning off
         self.commands = None  # stage 2: the command runner, only when OTHMAN_COMMANDS=1
         if cmdmod.enabled():
             try:
@@ -1171,6 +1172,9 @@ class TelegramBot(tg_extras.ExtrasMixin):
             self.api.send_message(cid, self._learning_cmd(args, lang))
         elif cmd in ("/correct", "/صحح", "/تصحيح"):
             self.api.send_message(cid, self._correct(cid, " ".join(args)))
+        elif cmd in ("/radar", "/رادار"):               # read-only: the saved top 5, no fetch, no model call
+            self.api.send_message(cid, self.radar.top_text() if self.radar is not None else
+                                  "رادار الذكاء الاصطناعي مش مفعّل على هالجهاز.")
         elif cmd in ("/gaps", "/فجوات"):
             self.api.send_message(cid, self._gaps_text())
         elif cmd in ("/stop", "/وقف"):
@@ -1648,7 +1652,8 @@ class TelegramBot(tg_extras.ExtrasMixin):
         a = (args[0].lower() if args else "status")
         if a in ("off", "وقف", "اطفي"):
             self.learner.switch.set(False)
-            return "وقّفت التعلّم الذاتي فوراً. ما رح أتعلّم ولا أتدرّب على إشي لحد ما تكتب /learning on."
+            return ("وقّفت التعلّم الذاتي فوراً، ومعه رادار الذكاء الاصطناعي.\n"
+                    "ما رح أتعلّم ولا أتدرّب على إشي لحد ما تكتب /learning on.")
         if a in ("on", "شغل", "شغّل"):
             self.learner.switch.set(True)
             return (f"شغّلت التعلّم الذاتي: بالكتير {self.learner.daily_gaps} فجوات و{self.learner.daily_calls} طلب "
@@ -1676,7 +1681,8 @@ class TelegramBot(tg_extras.ExtrasMixin):
             return "التعلّم الذاتي مش مفعّل هون."
         names = {"open": "مفتوحة", "learned": "اتعلّمتها ومستنية تدريب", "needs_task": "بدها مهمة تدريب بالبنك",
                  "no_source": "ما في مصدر عندي", "tested": "مختبرة", "waiting": "فشلت، بعيد بكرا", "failed": "فشلت"}
-        src = {"idk": "ما بعرف", "academy": "الأكاديمية", "correction": "تصحيحك", "mizan": "ميزان"}
+        src = {"idk": "ما بعرف", "academy": "الأكاديمية", "correction": "تصحيحك", "mizan": "ميزان",
+               "radar": "الرادار"}
         items = self.learner.gaps.list(limit=500)[-12:]
         if not items:
             return "ما في فجوات مسجّلة لسا."
@@ -2054,7 +2060,7 @@ class TelegramBot(tg_extras.ExtrasMixin):
             self.api.send_message(cid, (ui.FOLLOW_UP if lang == "ar" else ui.FOLLOW_UP_EN)[tool])
         elif tool in ("skills", "academy"):
             self._extra_command(cid, "/" + tool, [], lang)
-        elif tool in ("books", "pool", "commands", "memory", "mizan_news"):
+        elif tool in ("books", "pool", "commands", "memory", "mizan_news", "radar"):
             self._command(cid, "/" + tool, [], lang)
 
     def _pending_input(self, cid: int, mode: str, text: str, lang: str, lang_hint: str | None) -> None:
@@ -2393,6 +2399,21 @@ def run_bot(cfg, *, env: dict | None = None, state_dir: Path | None = None, owne
             gate=(lease.is_leader if lease is not None else None),
             daily_cap=int(env.get("OTHMAN_TASK_DAILY_CAP") or taskmod.DAILY_CAP),
             skills=bot._skills())
+
+    # AI radar (continuous-learning addendum): one arXiv request a day on the task worker; shares the self-learning
+    # switch and daily call budget, so /learning off stops it too
+    try:
+        from . import ai_radar
+        from .paths import app_data_dir
+        gpath, spath = learnmod.default_paths(env)
+        bot.radar = ai_radar.Radar(ai_radar.RadarStore(ai_radar.default_path(env)), switch=learnmod.Switch(spath),
+                                   gaps=learnmod.GapStore(gpath), skills=bot._skills(), library=library, model=model,
+                                   data_dir=app_data_dir(env))
+        if bot.worker is not None:
+            bot.worker.radar_fn = bot.radar.run_task
+            ai_radar.ensure_daily_task(tasks)
+    except Exception as e:
+        log.info("AI radar not available here (%s)", type(e).__name__)
 
     # self-learning: only with the academy bank and the sandbox on this machine; off until /learning on
     try:
