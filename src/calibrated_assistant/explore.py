@@ -412,9 +412,14 @@ def analyze(model, topic: str, *, library: Library | None = None, notes=None,
         if kind == "local" and basis_of.get(sid, "file") not in REAL_SOURCE_KINDS:
             # a note, the user's own text or text an assistant wrote is not evidence: cap it like inference
             pcap = min(pcap, REASONING_CAP)
-            display += " — " + (("معلومة محفوظة" if basis_of.get(sid) == "note" else "نص مكتوب، مش مصدر أصلي")
-                                if lang == "ar" else
-                                ("remembered fact" if basis_of.get(sid) == "note" else "written text, not an original source"))
+            if basis_of.get(sid) == "preprint":         # AI radar: a preprint is a claim, not a fact
+                from .books import PREPRINT_NOTE_AR, PREPRINT_NOTE_EN
+                url = next((getattr(h, "url", "") for h in hits if h.book_id == sid), "")
+                display += " — " + (PREPRINT_NOTE_AR if lang == "ar" else PREPRINT_NOTE_EN) + (f" {url}" if url else "")
+            else:
+                display += " — " + (("معلومة محفوظة" if basis_of.get(sid) == "note" else "نص مكتوب، مش مصدر أصلي")
+                                    if lang == "ar" else
+                                    ("remembered fact" if basis_of.get(sid) == "note" else "written text, not an original source"))
         caps.append(pcap)
         conf, uncertain = clamp_conf(raw.get("confidence"), threshold=threshold, cap=pcap)
         source = display if kind != "reasoning" else ("استدلال فقط" if lang == "ar" else "reasoning only")

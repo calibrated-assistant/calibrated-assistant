@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import re
 import subprocess
 import sys
 import sysconfig
@@ -42,6 +43,36 @@ def enabled(env=None) -> bool:
 
 class SandboxDisabled(RuntimeError):
     pass
+
+
+SANDBOX_MARK = "_othman_sandbox_runner"
+
+
+def runner(env=None, **kw):
+    """A code runner that goes ONLY through run_python (the isolated sandbox). It carries a mark that
+    is_sandbox_runner() checks, so self-learning can refuse any other runner (bare exec / subprocess)."""
+    def run(code: str):
+        return run_python(code, env=env, **kw)
+    setattr(run, SANDBOX_MARK, True)
+    return run
+
+
+def is_sandbox_runner(fn) -> bool:
+    return bool(fn is not None and getattr(fn, SANDBOX_MARK, False) is True)
+
+
+# Self-learned code is checked BEFORE it goes to the sandbox (defence in depth: the audit hook blocks these at run
+# time too). Anything matching is never run; self-learning counts the attempt as failed.
+_UNSAFE_CODE = re.compile(
+    r"\b(?:subprocess|os\.system|os\.popen|os\.exec\w*|os\.spawn\w*|os\.fork|pty|ctypes|socket|urllib|"
+    r"http\.client|requests|httpx|shutil\.rmtree|importlib|__import__|builtins|sys\.modules|eval|exec|compile|"
+    r"globals|__subclasses__|__globals__|__code__)\b|\bopen\s*\([^)]*['\"][wax+]")
+
+
+def static_check(code: str) -> str:
+    """The first unsafe construct in the code, or "" when none is found."""
+    m = _UNSAFE_CODE.search(code or "")
+    return m.group(0) if m else ""
 
 
 @dataclass

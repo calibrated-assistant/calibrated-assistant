@@ -542,6 +542,8 @@ class Academy:
             return
         passed = {t["task"] for t in tasks_out if t["passed"]}
         for skill in self.skills.list():
+            if sk.is_self_learned(skill):
+                continue                                   # academy credit never promotes a self-learned skill
             if skill.academy_task in passed and skill.status != sk.TESTED and skill.code.strip():
                 ref = next((r for r in reversed(att_refs)
                             if (a := self.ledger.get(r)) and a["inputs"]["task"] == skill.academy_task
@@ -573,6 +575,84 @@ class Academy:
         if extra:
             probs, outcomes, n_tasks = probs + list(extra[0]), outcomes + list(extra[1]), n_tasks + extra[2]
         return {"tasks": n_tasks, "attempts": len(probs), "brier": round(brier(probs, outcomes), 4) if probs else None}
+
+    # ------------------------------------------------------------ practice (self-learning): one task, no exam
+    def find_task(self, task_id: str, *, seed: int = 0) -> tuple[int, dict] | None:
+        """(level, task) for a task id in any level's bank (generated with `seed`), or None."""
+        if self.bank is None:
+            return None
+        for lv in CURRICULUM:
+            if self.bank.fingerprint(lv.n) is None:
+                continue
+            try:
+                bank = self.bank.load(lv.n, seed=seed, runner=self.runner)
+            except AcademyError:
+                continue
+            for t in bank["tasks"]:
+                if t["id"] == task_id:
+                    return lv.n, t
+        return None
+
+    def task_catalog(self) -> list[dict]:
+        """Public facts about every bank task (id, level, title, topic, brief): what self-learning may match a gap to.
+        Never the hidden tests."""
+        out = []
+        if self.bank is None:
+            return out
+        for lv in CURRICULUM:
+            if self.bank.fingerprint(lv.n) is None:
+                continue
+            try:
+                bank = self.bank.load(lv.n, seed=0, runner=self.runner)
+            except AcademyError:
+                continue
+            out += [{"level": lv.n, **{k: v for k, v in public_task(t).items() if k != "examples"}} for t in bank["tasks"]]
+        return out
+
+    def practice(self, task_id: str, solver, *, model_name: str, ref: str = "", max_attempts: int = 3,
+                 seed: int | None = None) -> dict:
+        """One practice task from the bank: hidden tests, at most `max_attempts`, every attempt in the ledger
+        (subject "practice"). Returns {passed, attempts, last_code, diagnosis, fix, refs}."""
+        self._ledger_ok()
+        if self.runner is None:
+            raise AcademyError("practice needs the sandbox (set OTHMAN_SANDBOX=1)")
+        seed = secrets.randbelow(2 ** 31) if seed is None else int(seed)
+        found = self.find_task(task_id, seed=seed)
+        if found is None:
+            raise AcademyError(f"no bank task {task_id!r}")
+        n, task = found
+        attempts, crashes = self._solve_task(task, solver, ExamRule(tasks=1, max_attempts=max_attempts))
+        if crashes * 2 > len(attempts):
+            raise AcademyError("the model was unavailable; nothing was recorded")
+        refs = []
+        for a in attempts:
+            rec = self.ledger.append(
+                "task_attempt", "practice",
+                inputs={"level": n, "task": task_id, "attempt": a["n"], "of": max_attempts, "seed": seed,
+                        "bank_fp": self.bank.fingerprint(n), "ref": ref, "feedback_seen": a["n"] > 1},
+                model=model_name,
+                result={"all_passed": a["tests"]["all_passed"], "passed": a["tests"]["passed"],
+                        "total": a["tests"]["total"], "p_pass": a["p_pass"]},
+                evidence={"code": a["code"], "code_sha": a["code_sha"], "tests": a["tests"]["tests"],
+                          "run_error": a["tests"]["error"], "diagnosis": a["diagnosis"], "fix": a["fix"],
+                          "change": a["change"]},
+                limits={"hidden_tests": "generic test numbers and error types only; judged on the host",
+                        "practice": "self-learning practice, not an exam"})
+            refs.append(rec["id"])
+        last = attempts[-1]
+        return {"passed": last["tests"]["all_passed"], "attempts": len(attempts), "last_code": last["code"],
+                "diagnosis": last["diagnosis"], "fix": last["fix"], "refs": refs, "level": n, "seed": seed}
+
+    def practice_calibration(self, model_name: str, *, since: str = "") -> dict:
+        """Brier of p_pass over practice attempts by one model (optionally only since an ISO date)."""
+        probs, outcomes = [], []
+        for r in self.ledger.records("task_attempt", "practice"):
+            if r["model"] != model_name or (since and r["ts"] < since):
+                continue
+            p = r["result"].get("p_pass")
+            probs.append(0.5 if p is None else p)
+            outcomes.append(bool(r["result"]["all_passed"]))
+        return {"attempts": len(probs), "brier": round(brier(probs, outcomes), 4) if probs else None}
 
     def analyze(self, exam_id: str) -> dict:
         """After a failed exam: where it failed, how his own diagnoses went, what to practise. Never reveals tests."""
@@ -703,5 +783,5 @@ def default_academy(env=None, *, runner=None) -> Academy:
     from . import sandbox
     env = os.environ if env is None else env
     if runner is None and sandbox.enabled(env):
-        runner = lambda code: sandbox.run_python(code, env=env)
+        runner = sandbox.runner(env)
     return Academy(ev.default_ledger(env), sk.default_store(env), ExamBank(bank_dir(env)), runner=runner)

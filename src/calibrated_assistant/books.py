@@ -69,9 +69,12 @@ class BookError(RuntimeError):
     """A problem the owner should see, in a short English phrase the bot localises."""
 
 
-SOURCE_KINDS = ("file", "url", "user_text", "model_written")
+SOURCE_KINDS = ("file", "url", "user_text", "model_written", "preprint")
 REAL_SOURCE_KINDS = frozenset({"file", "url"})   # only these count as evidence; the rest are capped like inference
 UNSOURCED_CAP = 0.70
+# an arXiv preprint (AI radar) is a claim, not a fact: capped like inference, and the answer must say so
+PREPRINT_NOTE_AR = "حسب بحث أولي لسا ما انراجع"
+PREPRINT_NOTE_EN = "According to a preliminary paper that has not been peer reviewed yet"
 FP_MIN, FP_SAME = 40, 0.5
 
 
@@ -399,6 +402,7 @@ class Hit:
     score: float
     ordinal: int
     basis: str = "file"            # source_kind of the source (or "note" / "url" for facts and fetches)
+    url: str = ""                  # source_url of the source (a preprint's arxiv.org/abs link)
 
 
 class Library:
@@ -468,8 +472,9 @@ class Library:
         rows = self._run("SELECT book_id, title, locator, text, ordinal FROM chunks "
                          "JOIN books ON books.id = chunks.book_id ORDER BY book_id, ordinal", fetch="all") or []
         self._chunks = [Chunk(r["book_id"], r["title"], r["locator"], r["text"], r["ordinal"]) for r in rows]
-        self._basis = {r["id"]: r["source_kind"] or "file"
-                       for r in (self._run("SELECT id, source_kind FROM books", fetch="all") or [])}
+        meta = self._run("SELECT id, source_kind, source_url FROM books", fetch="all") or []
+        self._basis = {r["id"]: r["source_kind"] or "file" for r in meta}
+        self._urls = {r["id"]: r["source_url"] or "" for r in meta}
         self._fp = {k: v for k, v in getattr(self, "_fp", {}).items() if k in self._basis}
         self._index = BM25([tokens(c.text) for c in self._chunks]) if self._chunks else None
 
@@ -625,7 +630,7 @@ class Library:
             if book_id and c.book_id != book_id:
                 continue
             hits.append(Hit(c.book_id, c.title, c.locator, c.text, round(scores[i], 4), c.ordinal,
-                            self._basis.get(c.book_id, "file")))
+                            self._basis.get(c.book_id, "file"), self._urls.get(c.book_id, "")))
             if len(hits) >= k:
                 break
         return hits
@@ -724,7 +729,24 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
         return BookAnswer(idk, 0.5, False, citations=cites, hits=hits, idk=True)
     basis_of = {h.book_id: getattr(h, "basis", "file") for h in hits}
     cap = basis_cap([basis_of.get(c["book_id"], "file") for c in cites], cap)
-    return BookAnswer(ans[:900], min(conf, cap), True, citations=cites, hits=hits, idk=False)
+    ans = preprint_note([h for h in hits if any(c["book_id"] == h.book_id for c in cites)], ans[:900], lang)
+    return BookAnswer(ans, min(conf, cap), True, citations=cites, hits=hits, idk=False)
+
+
+def preprint_note(hits, answer: str, lang: str = "ar") -> str:
+    """An answer resting on a preprint opens with «حسب بحث أولي لسا ما انراجع» and its link (once)."""
+    urls = []
+    for h in hits:
+        if getattr(h, "basis", "") == "preprint":
+            u = getattr(h, "url", "") or h.title
+            if u not in urls:
+                urls.append(u)
+    if not urls:
+        return answer
+    note = PREPRINT_NOTE_AR if lang == "ar" else PREPRINT_NOTE_EN
+    if note in answer:
+        return answer
+    return f"{note} ({'، '.join(urls[:3]) if lang == 'ar' else ', '.join(urls[:3])}):\n{answer}"
 
 
 def format_book_answer(lang: str, result: BookAnswer, titles: dict[str, str] | None = None) -> str:

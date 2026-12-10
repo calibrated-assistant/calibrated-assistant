@@ -75,6 +75,18 @@ def detect(bot, env=None) -> list[Capability]:
                    "read the Mizan pool and passport, read-only", True),
         Capability("academy", "أتعلّم وأمتحن بالأكاديمية بمهمات عملية (/academy)",
                    "learn and take practical exams in the academy", has_bank),
+        Capability("learning", "أتعلّم من أخطائي: «ما بعرف» وتصحيحاتك والمهمات الفاشلة، وما بعتبر إشي اتعلّمته قبل ما ينجح باختبار (/learning)",
+                   "learn from my own mistakes; nothing counts as learned until it passes a test",
+                   getattr(bot, "learner", None) is not None and bot.learner.switch.on()),
+        Capability("radar", "بقرأ كل يوم أهم أبحاث الذكاء الاصطناعي الجديدة من arXiv وبلخّص أعلى 3، وبتعامل معها كادّعاءات أولية مش حقائق (/radar)",
+                   "read the day's top new AI papers from arXiv and summarize the top 3, as preliminary claims, not facts",
+                   getattr(bot, "radar", None) is not None and bot.radar.switch.on()),
+        Capability("journal", "بتأمل بشغلي كل يوم وبكتب دروس كفرضيات (أعلى ثقة 70%) ومسودات مهارات ما بستعملها قبل موافقتك (/journal، /reflect_now)",
+                   "reflect on my own day and write lessons as hypotheses (at most 70% confidence) and draft skills I never use before your OK",
+                   getattr(bot, "reflector", None) is not None),
+        Capability("strategy", "ببني خطة استراتيجية لهدفك: مراحل وافتراضات ومخاطر وخطوات جاية، وثقتها معايَرة (/plan)",
+                   "build a strategic plan for a goal: phases, assumptions, risks, next actions, with calibrated confidence",
+                   getattr(bot, "strategist", None) is not None),
     ]
     return caps
 

@@ -375,6 +375,28 @@ def thought_result(th, t: Task) -> tuple[str, float | None, dict]:
     return th.text + tail, th.confidence, data
 
 
+CALIBRATED_KINDS = ("research", "analyze", "summarize", "think", "inspire", "reflect", "extract_facts")
+_HAS_CONF = ("ثقتي", "ثقة:", "Confidence", "confidence", "ما بعرف بشكل أكيد", "I don't know for sure")
+
+
+def calibration_note(t: Task) -> str:
+    """A one-line calibration footer for a finished background task (same philosophy as live answers): the confidence
+    when there is one, an honest «hypothesis» label when there is not. Nothing is added when the text already
+    states its confidence, or for kinds that make no claim (reminders, fetches, the radar has its own note)."""
+    if t.kind not in CALIBRATED_KINDS or any(m in (t.result or "") for m in _HAS_CONF):
+        return ""
+    ar = t.lang != "en"
+    if t.kind in ("inspire", "reflect"):
+        return ("\n\n📏 هاي أفكار وإلهام، يعني فرضيات مش حقائق." if ar else
+                "\n\n📏 These are ideas: hypotheses, not facts.")
+    if t.confidence is None:
+        return ("\n\n📏 ثقتي أقل من إني أعتبرها مؤكدة، فتعامل معها كمسودة وراجع المصادر." if ar else
+                "\n\n📏 My confidence is below what I call sure: treat this as a draft and check the sources.")
+    pct = round(100 * float(t.confidence))
+    return (f"\n\n📏 ثقتي: {pct}% (معايرة: تحت 55% بقول ما بعرف)." if ar else
+            f"\n\n📏 Confidence: {pct}% (calibrated: below 55% I say I don't know).")
+
+
 class TaskWorker:
     """Background executor. Only the Telegram bot process on the box runs one (avoids double runs)."""
 
@@ -383,7 +405,7 @@ class TaskWorker:
                  threshold: float = 0.55, cap: float = 0.95, workers: int = 1, poll: float = 5.0,
                  fetcher=None, daily_cap: int = DAILY_CAP, clock=time.monotonic, sleep=time.sleep,
                  analyze_fn=None, inspire_fn=None, think_fn=None, reflect_fn=None, fetch=safe_fetch, gate=None,
-                 skills=None):
+                 skills=None, radar_fn=None):
         self.store, self.model, self.library, self.notes = store, model, library, notes
         self.sync, self.audit, self.send, self.executor = sync, audit, send, executor
         self.threshold, self.cap, self.poll = threshold, cap, poll
@@ -393,6 +415,7 @@ class TaskWorker:
         self.fetch = fetch
         self.gate = gate                 # callable -> bool: only the leader host runs tasks (None = always)
         self.skills = skills             # optional SkillStore: a sure expert answer is kept as an (untested) recipe
+        self.radar_fn = radar_fn         # the daily AI radar (ai_radar.Radar.run_task); None = not on this host
         self._active = 0
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -619,11 +642,14 @@ class TaskWorker:
     def _deliver(self, t: Task) -> None:
         if not (self.send and t.notify):
             return
+        if t.kind == "radar" and not (t.result or "").strip():
+            return                           # the radar skipped today (learning off, already ran): no message
         if t.kind == "reminder":
             self.send(t, T[t.lang]["reminder"].format(text=t.result), t.voice)
             return
         head = T[t.lang]["done"].format(id=t.id, kind=kind_label(t.kind, t.lang))
-        self.send(t, (head + "\n\n" if head else "") + t.result, t.voice)
+        body = t.result + calibration_note(t) if t.status == "done" else t.result
+        self.send(t, (head + "\n\n" if head else "") + body, t.voice)
 
     # -- kinds
     def _dispatch(self, t: Task, ctx: Ctx) -> tuple[str, float | None, dict]:
@@ -661,4 +687,8 @@ class TaskWorker:
             th = think(self.model, topic, library=self.library, notes=self.notes, lang=t.lang,
                        threshold=self.threshold, cap=self.cap, step=ctx.step)
             return thought_result(th, t)
+        if t.kind == "radar":
+            if self.radar_fn is None:
+                raise TaskError("the AI radar is not available on this host")
+            return self.radar_fn(t, ctx)
         raise TaskError("unknown kind")

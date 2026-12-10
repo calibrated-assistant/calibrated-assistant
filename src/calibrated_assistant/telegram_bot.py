@@ -72,6 +72,7 @@ TOKEN_RE = re.compile(r"\d{6,}:[A-Za-z0-9_-]{30,}")
 from . import policy  # noqa: E402  (the one security policy; see policy.py)
 from . import wording  # noqa: E402  (how Othman writes to the owner)
 from . import capabilities, commands as cmdmod  # noqa: E402  (stage 2)
+from . import learning as learnmod  # noqa: E402  (self-learning rule)
 from .notes import NoteError  # noqa: E402
 _SECRET_SHAPES = policy.TOKEN_RE    # kept for older imports; the patterns live in policy.py
 
@@ -877,6 +878,10 @@ class TelegramBot(tg_extras.ExtrasMixin):
         self.voice_name: dict[int, str] = {}  # per-chat Arabic voice (/voice_name); default OTHMAN_TTS_VOICE or Taim
         self.voice_name.update(self._load_voice_prefs())   # the owner's choice survives restarts
         self.tasks = tasks    # optional TaskStore (background tasks); the worker runs in this process
+        self.learner = None   # self-learning (learning.Learner); /learning on|off
+        self.radar = None     # AI radar (ai_radar.Radar): /radar, daily digest; stopped by /learning off
+        self.reflector = None  # reflection journal (journal.Reflector): /journal, /reflect_now
+        self.strategist = None  # strategic plans (strategy.Strategist): /plan
         self.commands = None  # stage 2: the command runner, only when OTHMAN_COMMANDS=1
         if cmdmod.enabled():
             try:
@@ -1085,6 +1090,11 @@ class TelegramBot(tg_extras.ExtrasMixin):
         if pend and self.clock() - pend[1] < 600:
             self._pending_input(cid, pend[0], text, lang, lang_hint)
             return
+        reply_to = msg.get("reply_to_message") or {}
+        if self.learner is not None and (reply_to.get("from") or {}).get("is_bot") and learnmod.looks_like_correction(text):
+            g = self.learner.note_correction(reply_to.get("text") or "", text)      # a reply that corrects him
+            self.api.send_message(cid, f"شكراً، سجّلت تصحيحك وبتعلّم منه" + (f" (فجوة #{g.id})." if g else "."))
+            return
         if self.tasks is not None and _TASK_PHRASE.search(text):
             self._create_task(cid, _TASK_PHRASE.sub("", text, count=1).strip(" :،,-") or text,
                               reply_lang(text, hint=lang_hint), raw=text)
@@ -1135,6 +1145,9 @@ class TelegramBot(tg_extras.ExtrasMixin):
         lang = reply_lang(text, hint=lang_hint or intent.lang)
         if intent.kind == "claim":
             thought = self.assistant.judge(intent.statement)
+            final = thought.get("final") or {}
+            if self.learner is not None and (final.get("answer") or "idk").lower() == "idk":
+                self.learner.note_idk(intent.statement, "confidence below the threshold")   # a gap to learn from
             return friend.friendly_claim(getattr(self.assistant, "model", None), intent.statement, thought, lang)
         book = self._try_book_answer(text, lang)
         if book is not None:
@@ -1157,6 +1170,21 @@ class TelegramBot(tg_extras.ExtrasMixin):
             self.api.send_message(cid, capabilities.describe(capabilities.detect(self), lang))
         elif cmd in ("/cmd", "/أمر"):
             self._cmd(cid, " ".join(args), lang)
+        elif cmd in ("/learning", "/تعلم", "/التعلم"):
+            self.api.send_message(cid, self._learning_cmd(args, lang))
+        elif cmd in ("/correct", "/صحح", "/تصحيح"):
+            self.api.send_message(cid, self._correct(cid, " ".join(args)))
+        elif cmd in ("/radar", "/رادار"):               # read-only: the saved top 5, no fetch, no model call
+            self.api.send_message(cid, self.radar.top_text() if self.radar is not None else
+                                  "رادار الذكاء الاصطناعي مش مفعّل على هالجهاز.")
+        elif cmd in ("/gaps", "/فجوات"):
+            self.api.send_message(cid, self._gaps_text())
+        elif cmd in ("/journal", "/يوميات"):
+            self.api.send_message(cid, self._journal_text())
+        elif cmd in ("/reflect_now", "/تأمل_الآن"):
+            self.api.send_message(cid, self._reflect_now())
+        elif cmd in ("/plan", "/خطة"):
+            self.api.send_message(cid, self._plan_cmd(" ".join(args)))
         elif cmd in ("/stop", "/وقف"):
             self.api.send_message(cid, self._stop_all(lang))
         elif cmd in ("/resume", "/كمل"):
@@ -1625,6 +1653,108 @@ class TelegramBot(tg_extras.ExtrasMixin):
         lines.append("ما رح تبلّش أي مهمة جديدة لحد ما تكتب /resume.")
         return "\n".join(lines)
 
+    # ---------------------------------------------------------------- self-learning
+    def _learning_cmd(self, args: list, lang: str) -> str:
+        if self.learner is None:
+            return "التعلّم الذاتي مش مفعّل هون (بدّه الأكاديمية والصندوق المعزول على الجهاز)."
+        a = (args[0].lower() if args else "status")
+        if a in ("off", "وقف", "اطفي"):
+            self.learner.switch.set(False)
+            return ("وقّفت التعلّم الذاتي فوراً، ومعه رادار الذكاء الاصطناعي.\n"
+                    "ما رح أتعلّم ولا أتدرّب على إشي لحد ما تكتب /learning on.")
+        if a in ("on", "شغل", "شغّل"):
+            self.learner.switch.set(True)
+            return (f"شغّلت التعلّم الذاتي: بالكتير {self.learner.daily_gaps} فجوات و{self.learner.daily_calls} طلب "
+                    "للنموذج باليوم، ومن مكتبتك وملاحظاتك بس. /learning off بيوقفه فوراً.")
+        if a in ("report", "تقرير"):
+            return self.learner.report()
+        if a in ("approve", "وافق", "revoke", "الغي"):
+            from . import skills as sk
+            if len(args) < 2:
+                return "اكتب اسم المهارة، مثلاً: /learning approve learned-gap-3"
+            try:
+                s = (sk.approve if a in ("approve", "وافق") else sk.revoke)(self.learner.skills, args[1])
+            except sk.SkillError as e:
+                return f"ما زبطت: {e}"
+            return (f"تمام، وافقت على «{s.name}»: صار مسموح أستعملها بأجوبتي (على هالكود بالزبط)." if a in ("approve", "وافق")
+                    else f"شلت موافقتك عن «{s.name}»: ما رح أستعملها بأجوبتي.")
+        if a in ("skills", "مهارات"):
+            from . import skills as sk
+            mine = [s for s in self.learner.skills.list() if sk.is_self_learned(s)][-12:]
+            if not mine:
+                return "لسا ما في مهارات تعلّمتها لحالي."
+            lines = ["مهارات تعلّمتها لحالي:"]
+            for s in mine:
+                ok = "✅ موافَق عليها" if sk.owner_approved(s) and s.status == sk.TESTED else (
+                    "⏳ بتستنى موافقتك" if s.status == sk.TESTED else sk.status_label(s.status))
+                lines.append(f"{s.id}: {ok}")
+            return "\n".join(lines)
+        on = self.learner.switch.on()
+        open_ = len(self.learner.gaps.list(status="open"))
+        return (f"التعلّم الذاتي: {'شغّال' if on else 'طافي'}.\nفجوات مفتوحة: {open_}.\n"
+                f"اليوم: {self.learner.gaps.count('gaps')} من {self.learner.daily_gaps} فجوات، "
+                f"{self.learner.gaps.count('calls')} من {self.learner.daily_calls} طلب للنموذج.")
+
+    def _journal_text(self) -> str:
+        if self.reflector is None:
+            return "يوميات التأمل مش مفعّلة هون."
+        from .journal import format_entry
+        items = self.reflector.store.list(limit=1)
+        return format_entry(items[0]) if items else "لسا ما كتبت ولا تأمل. اكتب /reflect_now لأتأمل هلأ."
+
+    def _reflect_now(self) -> str:
+        if self.reflector is None:
+            return "يوميات التأمل مش مفعّلة هون."
+        from .journal import format_entry
+        r = self.reflector.reflect("manual")
+        if r.get("did") == "daily_limit":
+            return "خلص حد التأمل لليوم (3 مرات). بكرا بتأمل من جديد."
+        return format_entry(r["entry"])
+
+    def _plan_cmd(self, goal: str) -> str:
+        if self.strategist is None:
+            return "بناء الخطط مش مفعّل هون."
+        if not goal.strip():
+            items = self.strategist.store.list(limit=5)
+            if not items:
+                return "اكتب الهدف بعد /plan، مثلاً: /plan أطلق قناة يوتيوب عن بناء الوكلاء خلال 3 شهور"
+            return "آخر خططك:\n" + "\n".join(f"{p['id']}: {p['title']} (نسخة {p['version']})" for p in items)
+        from .strategy import StrategyError, format_plan
+        from .notes import NoteError
+        try:
+            return format_plan(self.strategist.build(goal))
+        except (StrategyError, NoteError) as e:
+            return f"ما قدرت أبني الخطة: {e}"
+        except Exception as e:
+            log.warning("plan failed (%s)", type(e).__name__)
+            return "ما قدرت أبني الخطة هلأ (النموذج مشغول). جرّب كمان شوي."
+
+    def _correct(self, cid: int, text: str) -> str:
+        if self.learner is None:
+            return "التعلّم الذاتي مش مفعّل هون."
+        if not text.strip():
+            return "اكتب التصحيح بعد /correct، مثلاً: /correct الجواب الصح إنه..."
+        hist = list(self.history.get(cid) or [])
+        last = next((m["content"] for m in reversed(hist) if m.get("role") == "assistant"), "")
+        g = self.learner.note_correction(last, text)
+        return "شكراً، سجّلت تصحيحك وبتعلّم منه" + (f" (فجوة #{g.id})." if g else ".")
+
+    def _gaps_text(self) -> str:
+        if self.learner is None:
+            return "التعلّم الذاتي مش مفعّل هون."
+        names = {"open": "مفتوحة", "learned": "اتعلّمتها ومستنية تدريب", "needs_task": "بدها مهمة تدريب بالبنك",
+                 "no_source": "ما في مصدر عندي", "tested": "مختبرة", "waiting": "فشلت، بعيد بكرا", "failed": "فشلت"}
+        src = {"idk": "ما بعرف", "academy": "الأكاديمية", "correction": "تصحيحك", "mizan": "ميزان",
+               "radar": "الرادار"}
+        items = self.learner.gaps.list(limit=500)[-12:]
+        if not items:
+            return "ما في فجوات مسجّلة لسا."
+        lines = ["آخر الفجوات:"]
+        for g in items:
+            lines.append(f"#{g.id} {src.get(g.source, g.source)}: {wording.shorten(g.text, 70)}")
+            lines.append(f"الحالة: {names.get(g.status, g.status)}")
+        return "\n".join(lines)
+
     def _resume(self, lang: str) -> str:
         worker = getattr(self, "worker", None)
         if worker is None:
@@ -1993,7 +2123,7 @@ class TelegramBot(tg_extras.ExtrasMixin):
             self.api.send_message(cid, (ui.FOLLOW_UP if lang == "ar" else ui.FOLLOW_UP_EN)[tool])
         elif tool in ("skills", "academy"):
             self._extra_command(cid, "/" + tool, [], lang)
-        elif tool in ("books", "pool", "commands", "memory", "mizan_news"):
+        elif tool in ("books", "pool", "commands", "memory", "mizan_news", "radar"):
             self._command(cid, "/" + tool, [], lang)
 
     def _pending_input(self, cid: int, mode: str, text: str, lang: str, lang_hint: str | None) -> None:
@@ -2332,6 +2462,47 @@ def run_bot(cfg, *, env: dict | None = None, state_dir: Path | None = None, owne
             gate=(lease.is_leader if lease is not None else None),
             daily_cap=int(env.get("OTHMAN_TASK_DAILY_CAP") or taskmod.DAILY_CAP),
             skills=bot._skills())
+
+    # AI radar (continuous-learning addendum): one arXiv request a day on the task worker; shares the self-learning
+    # switch and daily call budget, so /learning off stops it too
+    try:
+        from . import ai_radar
+        from .paths import app_data_dir
+        gpath, spath = learnmod.default_paths(env)
+        bot.radar = ai_radar.Radar(ai_radar.RadarStore(ai_radar.default_path(env)), switch=learnmod.Switch(spath),
+                                   gaps=learnmod.GapStore(gpath), skills=bot._skills(), library=library, model=model,
+                                   data_dir=app_data_dir(env))
+        if bot.worker is not None:
+            bot.worker.radar_fn = bot.radar.run_task
+            ai_radar.ensure_daily_task(tasks)
+    except Exception as e:
+        log.info("AI radar not available here (%s)", type(e).__name__)
+
+    # self-learning, reflection and strategy (one runner: the leader lease AND the host-wide autonomy lock, so the bot
+    # and the A.A.O web app never both run the loops on the same data); off until /learning on
+    def _to_owner(text: str) -> None:
+        owner = owners.load()
+        if owner is not None:
+            api.send_message(owner["user_id"], text)
+    try:
+        from . import autonomy, journal, strategy
+        gpath, spath = learnmod.default_paths(env)
+        gaps = learnmod.GapStore(gpath)
+        switch = learnmod.Switch(spath)
+        bot.strategist = strategy.Strategist(strategy.StrategyStore(strategy.default_path(env)), model=model,
+                                             library=library, notes=notes)
+        bot.reflector = journal.Reflector(journal.JournalStore(journal.default_path(env)), switch=switch, gaps=gaps,
+                                          model=model, tasks=tasks, skills=bot._skills(),
+                                          radar_store=getattr(bot.radar, "store", None))
+        from . import academy as acmod
+        acad = acmod.default_academy(env)
+        if acad.runner is not None:
+            bot.learner = learnmod.Learner(gaps, switch, academy=acad, skills=bot._skills(), model=model,
+                                           library=library, notes=notes, memory=memory, send=_to_owner)
+            autonomy.start(bot.learner, send=_to_owner, gate=autonomy.make_gate(autonomy.default_lock(env), lease),
+                           extra=(bot.reflector.maybe_daily,), env=env)
+    except Exception as e:
+        log.info("self-learning not available here (%s)", type(e).__name__)
 
     def _term(signum, frame):
         raise SystemExit(0)

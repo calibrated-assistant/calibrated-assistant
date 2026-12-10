@@ -232,13 +232,54 @@ def default_store(env=None) -> SkillStore:
     return SkillStore(app_data_dir(env) / "skills")
 
 
+SELF_LEARNED_TAGS = ("learned", "radar", "reflection")
+OWNER_OK = "owner-ok:"
+
+
+def is_self_learned(skill: "Skill") -> bool:
+    """Made by Othman himself (self-learning, radar, reflection), not written by the owner."""
+    return any(t in SELF_LEARNED_TAGS for t in skill.tags)
+
+
+def owner_approved(skill: "Skill") -> bool:
+    """The owner approved exactly the current code (the tag carries its hash; any edit voids the approval)."""
+    return (OWNER_OK + skill.code_sha[:12]) in skill.tags
+
+
+def approve(store: "SkillStore", name: str) -> "Skill":
+    """The owner's explicit OK for a self-learned skill that already passed its practice task (TESTED)."""
+    s = store.get(name)
+    if s is None:
+        raise SkillError(f"no recipe named {name!r}")
+    if not is_self_learned(s):
+        raise SkillError("only self-learned skills need the owner's OK")
+    if s.status != TESTED:
+        raise SkillError("only a TESTED skill can be approved: it must pass its hidden-test practice task first")
+    s.tags = [t for t in s.tags if not t.startswith(OWNER_OK)][:9] + [OWNER_OK + s.code_sha[:12]]
+    return store.save(s, keep_test=True)
+
+
+def revoke(store: "SkillStore", name: str) -> "Skill":
+    s = store.get(name)
+    if s is None:
+        raise SkillError(f"no recipe named {name!r}")
+    s.tags = [t for t in s.tags if not t.startswith(OWNER_OK)]
+    return store.save(s, keep_test=True)
+
+
+def usable(skill: "Skill") -> bool:
+    """May this skill be shown to the model in an answer? TESTED, and for self-learned skills the owner's OK too."""
+    return skill.status == TESTED and (not is_self_learned(skill) or owner_approved(skill))
+
+
 def context_for(store: SkillStore, topic: str, k: int = 3) -> str:
-    """The block shown to the model before an expert task ("" when nothing matches)."""
-    found = store.search(topic, k=k)
+    """The block shown to the model before an expert task ("" when nothing matches).
+    Only TESTED skills: an UNTESTED, LEARNED or FAILED skill is never used in an answer (self-learning rule)."""
+    found = [(s, sc) for s, sc in store.search(topic, k=k * 4) if usable(s)][:k]
     if not found:
         return ""
-    lines = ["SAVED SKILLS (recipes that worked before; reuse them when they fit, adapt them otherwise. "
-             "'tested' means the code really ran in the sandbox and succeeded; 'untested' was never run):"]
+    lines = ["SAVED SKILLS (TESTED only: each one passed hidden tests or a sandbox run; reuse them when they fit. "
+             "Skills that are not tested are never shown here, and must never be presented as known):"]
     for s, _ in found:
         steps = "; ".join(s.steps[:6])
         lines.append(f"- {s.name} [{'tested' if s.tested else 'untested'}]: {s.problem[:300]}"
@@ -296,6 +337,9 @@ def test_skill(store: SkillStore, name: str, *, runner=None, env=None, ledger=No
         raise SkillError(f"no recipe named {name!r}")
     if not s.code.strip():
         raise SkillError("this recipe has no code to run")
+    if is_self_learned(s):
+        raise SkillError(f"«{s.name}» was learned by Othman himself: it becomes TESTED only by passing a practice "
+                         "task with hidden tests, never by running its own code")
     if s.academy_task:
         raise SkillError(f"«{s.name}» is a capability skill: it becomes TESTED only when its academy task "
                          f"({s.academy_task}) passes hidden tests, not by running its own code")

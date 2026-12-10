@@ -151,7 +151,8 @@ def _semantic_hits(index, question: str, *, library, notes, k: int, top: float =
             continue
         if v.kind == "chunk" and library is not None:
             basis = getattr(library, "_basis", {}).get(v.ref, "file")
-            out.append((Hit(v.ref, v.title, v.locator, v.text, 0.0, v.ordinal, basis), b))
+            out.append((Hit(v.ref, v.title, v.locator, v.text, 0.0, v.ordinal, basis,
+                            getattr(library, "_urls", {}).get(v.ref, "")), b))
         elif v.kind == "note" and v.ref in by_note:
             n = by_note[v.ref]
             out.append((Hit(f"note:{n.id}", n.topic or "remembered fact", "note", n.fact, 0.0, 0,
@@ -192,7 +193,7 @@ def search_knowledge(question: str, *, library: Library | None = None, notes=Non
         cur = merged.get(key)
         if cur is None or score > cur.score:
             merged[key] = Hit(h.book_id, h.title, h.locator, h.text, round(score, 4), h.ordinal,
-                              getattr(h, "basis", "file"))
+                              getattr(h, "basis", "file"), getattr(h, "url", ""))
 
     if library is not None and library.list():
         for q in queries:
@@ -242,7 +243,7 @@ def search_knowledge(question: str, *, library: Library | None = None, notes=Non
             base = cur.score if cur is not None else 0.0
             src = cur if cur is not None else h
             merged[key] = Hit(src.book_id, src.title, src.locator, src.text, round(base + b, 4), src.ordinal,
-                              getattr(src, "basis", "file"))
+                              getattr(src, "basis", "file"), getattr(src, "url", ""))
 
     hits = sorted(merged.values(), key=lambda h: -h.score)
     if len(named) >= 2:
