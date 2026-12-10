@@ -104,6 +104,7 @@ NEVER_PROGRAMS = {"python", "python3", "pythonw", "py", "pyw", "powershell", "pw
 NEVER_EXTENSIONS = (".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".lnk",
                     ".scr", ".msi", ".com", ".py", ".pyw", ".sh")
 GIT_NEVER = {"-c", "--exec-path", "--config-env", "config", "submodule", "filter-branch", "difftool", "mergetool"}
+GIT_REPO_OPTIONS = ("--git-dir", "--work-tree", "--namespace", "--super-prefix", "--attr-source")
 PATH_OPTIONS = {"--git-dir", "--work-tree", "-C", "--output", "-o", "--file", "-f", "--directory", "--prefix",
                 "--namespace", "--attr-source"}
 _ENV_KEEP = ("PATH", "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "HOME", "USERPROFILE",
@@ -248,6 +249,9 @@ def _plan_git(argv: list, text: str, approval_programs: frozenset) -> Plan:
         return Plan(argv, "refused", "never allowed, even with approval: submodules, signing or remote helpers", text)
     if any(a in ("--output", "-o") or a.startswith("--output=") for a in argv):
         return Plan(argv, "refused", "not on the allowed list: git --output", text)
+    if any(a in GIT_REPO_OPTIONS or a.startswith(tuple(o + "=" for o in GIT_REPO_OPTIONS)) for a in argv[1:]):
+        return Plan(argv, "refused", "never allowed, even with approval: git --git-dir / --work-tree / --namespace "
+                                     "(git works only on the repository in the work folder)", text)
     listing = sub != "branch" or all(a in GIT_BRANCH_LIST for a in rest)
     if sub in READ_EXTERNAL["git"] and listing:
         return Plan(argv, "read", "read-only", text)
@@ -257,6 +261,12 @@ def _plan_git(argv: list, text: str, approval_programs: frozenset) -> Plan:
         return Plan(argv, "approval", "local git change: runs only after the owner's click", text)
     allowed = sorted(READ_EXTERNAL["git"])
     return Plan(argv, "refused", f"not on the allowed list: git {sub} (only {', '.join(allowed)})".strip(), text)
+
+
+def _touches_git_dir(arg: str) -> bool:
+    """A path with a .git component (or one of Othman's .othman-* git helper files): file ops never touch those."""
+    parts = [p for p in re.split(r"[\\/]+", arg.strip()) if p not in ("", ".")]
+    return any(p.lower() in (".git",) or p.lower().startswith(".othman-") for p in parts)
 
 
 def _plan_file_op(argv: list, work: Path, text: str) -> Plan:
@@ -274,6 +284,9 @@ def _plan_file_op(argv: list, work: Path, text: str) -> Plan:
     for i, a in enumerate(paths):
         if not inside(work, a):
             return Plan(argv, "refused", f"path outside the work folder: {a}", text)
+        if _touches_git_dir(a):
+            return Plan(argv, "refused", "never allowed, even with approval: changing a .git folder or Othman's own "
+                                         "git settings files", text)
         is_dest = op in ("copy", "move") and i == len(paths) - 1
         if (work / a.replace("\\", "/")).resolve() == work and not is_dest:
             return Plan(argv, "refused", "never allowed, even with approval: changing the work folder itself", text)
@@ -423,6 +436,8 @@ def run_file_op(argv: list, work: Path) -> tuple[int, str]:
     for a in (x for x in argv[1:] if not x.startswith("-")):
         if not inside(work, a):
             return 126, f"refused: path outside the work folder: {a}"
+        if _touches_git_dir(a):
+            return 126, "refused: a .git folder is never changed by a file command"
         paths.append((work / a.replace("\\", "/")).resolve())
     if op == "mkdir":
         for p in paths:
@@ -573,8 +588,10 @@ def _child_env(prog: str = "", work: Path | None = None) -> dict:
         env.update({"GIT_AUTHOR_NAME": "Othman (approved by owner)", "GIT_AUTHOR_EMAIL": "othman@localhost",
                     "GIT_COMMITTER_NAME": "Othman (approved by owner)", "GIT_COMMITTER_EMAIL": "othman@localhost",
                     "GIT_TERMINAL_PROMPT": "0"})
+        # hooks point at the null device (never a folder inside the work folder, where an approved file op could
+        # plant a hook that the next approved commit would run)
         env.update({"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.hooksPath",
-                    "GIT_CONFIG_VALUE_0": str(Path(work) / ".othman-no-hooks"), "GIT_CONFIG_KEY_1": "core.fsmonitor",
+                    "GIT_CONFIG_VALUE_0": os.devnull, "GIT_CONFIG_KEY_1": "core.fsmonitor",
                     "GIT_CONFIG_VALUE_1": "false"})
     return env
 
@@ -844,7 +861,16 @@ class Runner:
 
 
 def _quote(word: str) -> str:
-    return f'"{word}"' if (not word or any(c.isspace() for c in word) or "'" in word) and '"' not in word else word
+    """One word written so that split_words() reads back exactly that word (adjacent quoted parts join up).
+    Double quotes are wrapped in single quotes, everything else in double quotes."""
+    if word and not any(c.isspace() or c in "\"'" for c in word):
+        return word
+    if not word:
+        return '""'
+    out = []
+    for chunk in re.findall(r'"+|[^"]+', word):
+        out.append(f"'{chunk}'" if chunk[0] == '"' else f'"{chunk}"')
+    return "".join(out)
 
 
 def default_runner(env=None) -> Runner:

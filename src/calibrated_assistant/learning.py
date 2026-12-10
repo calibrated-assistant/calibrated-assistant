@@ -40,8 +40,15 @@ DAILY_CALLS = 20
 MAX_ATTEMPTS = 3
 SOURCES = ("idk", "academy", "correction", "mizan", "radar")   # radar: a preprint that contradicts a TESTED skill
 STATUSES = ("open", "learned", "needs_task", "no_source", "tested", "failed", "waiting")
-_CORRECTION = re.compile(r"(^|\s)(غلط|خطأ|خطا|مش صح|مو صح|مش هيك|لا مش|تصحيح|الصح|صحّح|صحح|wrong|incorrect|"
-                         r"not right|actually|correction)(\s|$|[،,.!؟?])", re.I)
+# A correction must OPEN with a clear marker (first words), must not be a question, and must be short: ordinary
+# chat that merely contains «الصح» or «actually» somewhere is not a correction (review finding T-27).
+_CORRECTION_START = re.compile(
+    r"^\s*(?:لا\s*[،,]?\s*)?(?:غلط|غلطان|خطأ|خطا|مش صح|مو صح|مش مزبوط|مش هيك|هاد غلط|هذا خطأ|"
+    r"تصحيح\s*[:：]|الصح(?:يح)?\s+(?:إنه|انه|إن|ان|هو|هي)|صحّح|wrong|incorrect|that'?s (?:wrong|not right|incorrect)|"
+    r"not right|correction\s*:)(?=$|[\s،,.!:：])", re.I)
+_QUESTION = re.compile(r"[?؟]\s*$|^\s*(?:هل|شو|ليش|كيف|وين|مين|قديش|ايمتى|إيمتى|what|why|how|when|where|who|is|are|can|could|do|does)\b",
+                       re.I)
+CORRECTION_MAX_CHARS = 400
 
 
 class LearningError(RuntimeError):
@@ -62,7 +69,21 @@ def _day(d: datetime | None = None) -> str:
 
 
 def looks_like_correction(text: str) -> bool:
-    return bool(_CORRECTION.search(" " + (text or "") + " "))
+    """Strict: a short, non-question message that STARTS with a correction marker («غلط، ...», «wrong: ...»).
+    /correct stays the explicit way; this only catches a clear reply to Othman's own message."""
+    s = " ".join(str(text or "").split())
+    if not (3 <= len(s) <= CORRECTION_MAX_CHARS) or s.startswith("/"):
+        return False
+    if _QUESTION.search(s):
+        return False
+    return bool(_CORRECTION_START.search(s))
+
+
+def unsafe_code(code: str) -> str:
+    """The first unsafe construct in code Othman wrote while learning ("" when none). The check lives in sandbox.py:
+    such code is never sent to the sandbox at all (defence in depth; the sandbox blocks it at run time too)."""
+    from . import sandbox
+    return sandbox.static_check(code)
 
 
 @dataclass
@@ -223,11 +244,20 @@ def _tokens(text: str) -> set:
 class Learner:
     def __init__(self, gaps: GapStore, switch: Switch, *, academy, skills: sk.SkillStore, model=None,
                  library=None, notes=None, memory=None, send=None, clock=_now,
-                 daily_gaps: int = DAILY_GAPS, daily_calls: int = DAILY_CALLS):
+                 daily_gaps: int = DAILY_GAPS, daily_calls: int = DAILY_CALLS, require_sandbox: bool = True):
         self.gaps, self.switch, self.academy, self.skills = gaps, switch, academy, skills
         self.model, self.library, self.notes, self.memory = model, library, notes, memory
         self.send, self.clock = send, clock
         self.daily_gaps, self.daily_calls = daily_gaps, daily_calls
+        self.require_sandbox = require_sandbox            # tests may inject a fake runner; production never does
+
+    def sandbox_ok(self) -> bool:
+        """Practice code runs ONLY through Othman's isolated sandbox runner (never a bare exec or child process)."""
+        from . import sandbox
+        runner = getattr(self.academy, "runner", None)
+        if runner is None:
+            return False
+        return sandbox.is_sandbox_runner(runner) or not self.require_sandbox
 
     # ------------------------------------------------ the four gap sources
     def note_idk(self, statement: str, why: str = "") -> Gap | None:
@@ -281,7 +311,13 @@ class Learner:
             if self._halted:
                 raise LearningError(self._halted)        # the sandbox loop sees a crash; we report a stop
             self.gaps.bump("calls")
-            return inner(task, history)
+            out = inner(task, history)
+            bad = unsafe_code(str((out or {}).get("code") or "")) if isinstance(out, dict) else ""
+            if bad:
+                # never sent to the sandbox: the attempt is recorded as a failure with the reason
+                out = dict(out, code="", diagnosis=f"blocked before the sandbox: unsafe construct «{bad}»",
+                           fix="solve it with plain computation only (no processes, network, files or eval)")
+            return out
         return solve
 
     # ------------------------------------------------ one step
@@ -313,6 +349,8 @@ class Learner:
         try:
             if g.status == "open":
                 return self._learn(g)
+            if not self.sandbox_ok():
+                return {"did": "stopped", "why": "practice runs only inside Othman's isolated sandbox", "gap": g.id}
             return self._practise(g)
         except (LearningError, AcademyError) as e:
             return {"did": "stopped", "why": getattr(self, "_halted", "") or str(e), "gap": g.id}
@@ -353,11 +391,16 @@ class Learner:
             if h and h not in allowed and re.match(r"^[a-z0-9.-]+\.[a-z]{2,}$", h):
                 self.gaps.suggest_host(h, f"for gap #{g.id}: {g.text[:120]}", g.id)   # a suggestion, never an addition
         task = self._match_task(g, out)
-        skill = sk.Skill(name=f"learned-gap-{g.id}", problem=g.text,
-                         steps=[str(out.get("summary_ar") or "")[:600], str(out.get("lesson") or "")[:600]],
-                         code=str(out.get("code") or "")[:4000], origin="task",
+        code = str(out.get("code") or "")[:4000]
+        steps = [str(out.get("summary_ar") or "")[:600], str(out.get("lesson") or "")[:600]]
+        bad = unsafe_code(code)
+        if bad:
+            code = ""                                     # never kept, never run
+            steps.append(f"(الكود المقترح انحذف: فيه «{bad}» وهاد ممنوع)")
+        # practice:<task> (NOT academy:<task>): exam credit can never promote a self-learned skill
+        skill = sk.Skill(name=f"learned-gap-{g.id}", problem=g.text, steps=steps, code=code, origin="task",
                          worked_when="learned from: " + ", ".join(s["id"] or s["title"] for s in used)[:280],
-                         tags=["learned", f"gap:{g.id}"] + ([f"academy:{task}"] if task else []))
+                         tags=["learned", f"gap:{g.id}"] + ([f"practice:{task}"] if task else []))
         self.skills.save(skill)                           # UNTESTED (or LEARNED without code): never used in answers
         g.skill, g.task = skill.id, task
         g.status = "learned" if task else "needs_task"
@@ -397,6 +440,13 @@ class Learner:
                 skill.steps = (skill.steps + [f"diagnosis: {res['diagnosis'][:300]}", f"fix: {res['fix'][:300]}"])[:12]
             self.skills.save(skill, keep_test=True)
         g.attempts += res["attempts"]
+        if res["passed"] and skill is not None and callable(self.send):
+            try:                                          # explicit owner visibility: nothing is used before his OK
+                self.send(f"🧩 مهارة تعلّمتها لحالي نجحت باختبار مخفي: {skill.name}\n"
+                          f"المشكلة: {skill.problem[:200]}\n"
+                          "ما رح أستعملها بأجوبتي قبل ما توافق عليها (/learning approve " + skill.id + ").")
+            except Exception:
+                pass
         if res["passed"]:
             g.status, g.next_try = "tested", ""
         else:
@@ -447,15 +497,28 @@ def due_weekly_report(learner: "Learner", now: datetime | None = None) -> bool:
     return learner.gaps.count("weekly_report", local.strftime("%Y-%m-%d")) == 0
 
 
-def run_loop(learner: "Learner", *, send, stop: threading.Event, interval: float = 900.0) -> None:
-    """The background learner: one step every `interval` seconds while switched on, and the weekly report."""
+def run_loop(learner: "Learner | None", *, send, stop: threading.Event, interval: float = 900.0, gate=None,
+             extra=()) -> None:
+    """The background learner: one step every interval seconds while switched on, and the weekly report.
+
+    gate (callable -> bool) is the single-runner guard: the step runs only while it says yes (leader lease and/or
+    the host-wide autonomy lock), so two processes or two hosts never learn on the same data at once. extra are
+    more callables run on each allowed tick (the daily reflection)."""
     while not stop.is_set():
         try:
-            if learner.switch.on():
+            if gate is not None and not gate():
+                stop.wait(interval)
+                continue
+            for fn in extra:
+                try:
+                    fn()
+                except Exception as e:
+                    log.warning("autonomy extra step failed (%s)", type(e).__name__)
+            if learner is not None and learner.switch.on():
                 r = learner.step()
                 if r.get("did") not in ("off", "nothing", "daily_gap_limit", "daily_call_limit"):
                     log.info("self-learning: %s", r)
-            if due_weekly_report(learner):
+            if learner is not None and due_weekly_report(learner):
                 learner.gaps.bump("weekly_report")
                 send(learner.report())
         except Exception as e:                            # the learner must never take the bot down

@@ -542,6 +542,8 @@ class Academy:
             return
         passed = {t["task"] for t in tasks_out if t["passed"]}
         for skill in self.skills.list():
+            if sk.is_self_learned(skill):
+                continue                                   # academy credit never promotes a self-learned skill
             if skill.academy_task in passed and skill.status != sk.TESTED and skill.code.strip():
                 ref = next((r for r in reversed(att_refs)
                             if (a := self.ledger.get(r)) and a["inputs"]["task"] == skill.academy_task
@@ -781,5 +783,5 @@ def default_academy(env=None, *, runner=None) -> Academy:
     from . import sandbox
     env = os.environ if env is None else env
     if runner is None and sandbox.enabled(env):
-        runner = lambda code: sandbox.run_python(code, env=env)
+        runner = sandbox.runner(env)
     return Academy(ev.default_ledger(env), sk.default_store(env), ExamBank(bank_dir(env)), runner=runner)

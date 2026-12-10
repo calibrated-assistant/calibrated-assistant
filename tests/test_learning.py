@@ -18,8 +18,7 @@ GOOD_ADD = "def add(a, b):\n    return a + b\n"
 BAD_ADD = "def add(a, b):\n    return a - b\n"
 
 
-def run(code):
-    return sandbox.run_python(code, force=True, timeout=20)
+run = sandbox.runner(force=True, timeout=20)      # the real isolated sandbox (marked runner)
 
 
 class FakeModel:
@@ -82,8 +81,15 @@ def test_secrets_never_become_gaps(world):
 
 def test_correction_markers():
     assert L.looks_like_correction("غلط، الجواب 5")
-    assert L.looks_like_correction("actually it's 5")
+    assert L.looks_like_correction("wrong: it's 5")
+    assert L.looks_like_correction("لا، مش صح، الجواب 7")
     assert not L.looks_like_correction("شكراً كتير")
+    # strict (T-27): ordinary chat that merely contains a marker is not a correction
+    assert not L.looks_like_correction("actually it's 5")
+    assert not L.looks_like_correction("بدي أعرف الصح عن هالموضوع")
+    assert not L.looks_like_correction("هل هاد غلط؟")
+    assert not L.looks_like_correction("غلط " + "x" * 500)
+    assert not L.looks_like_correction("/correct غلط")
 
 
 def test_learning_module_never_touches_mizan_or_its_own_config():
@@ -106,7 +112,8 @@ def test_learn_then_practise_pass_makes_it_tested(world):
     assert r["did"] == "learned" and r["task"] == "s-add"
     skill = lr.skills.get(r["skill"])
     assert skill.status in (sk.LEARNED, sk.UNTESTED) and f"gap:{g.id}" in skill.tags
-    assert "academy:s-add" in skill.tags                                     # only a practice task can test it
+    assert "practice:s-add" in skill.tags                                    # only a practice task can test it
+    assert not skill.academy_task                                            # exam credit can never promote it (T-27)
     assert lr.gaps.get(g.id).detail["sources"]                                # the source it learned from
     r = lr.step()
     assert r["did"] == "tested"
@@ -167,6 +174,9 @@ def test_untested_skill_is_never_used_in_answers(world, tmp_path):
     assert sid not in m.systems[-1]
     assert sk.context_for(lr.skills, "sample add function") == ""
     lr.step()                                                                # practice passes -> TESTED
+    assert lr.skills.get(sid).status == sk.TESTED
+    assert sk.context_for(lr.skills, "sample add function") == ""            # ...but not before the owner's OK
+    sk.approve(lr.skills, sid)
     assert sid in sk.context_for(lr.skills, "sample add function")
 
 
