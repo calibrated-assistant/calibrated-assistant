@@ -72,6 +72,7 @@ TOKEN_RE = re.compile(r"\d{6,}:[A-Za-z0-9_-]{30,}")
 from . import policy  # noqa: E402  (the one security policy; see policy.py)
 from . import wording  # noqa: E402  (how Othman writes to the owner)
 from . import capabilities, commands as cmdmod  # noqa: E402  (stage 2)
+from . import learning as learnmod  # noqa: E402  (self-learning rule)
 from .notes import NoteError  # noqa: E402
 _SECRET_SHAPES = policy.TOKEN_RE    # kept for older imports; the patterns live in policy.py
 
@@ -877,6 +878,7 @@ class TelegramBot(tg_extras.ExtrasMixin):
         self.voice_name: dict[int, str] = {}  # per-chat Arabic voice (/voice_name); default OTHMAN_TTS_VOICE or Taim
         self.voice_name.update(self._load_voice_prefs())   # the owner's choice survives restarts
         self.tasks = tasks    # optional TaskStore (background tasks); the worker runs in this process
+        self.learner = None   # self-learning (learning.Learner); /learning on|off
         self.commands = None  # stage 2: the command runner, only when OTHMAN_COMMANDS=1
         if cmdmod.enabled():
             try:
@@ -1085,6 +1087,11 @@ class TelegramBot(tg_extras.ExtrasMixin):
         if pend and self.clock() - pend[1] < 600:
             self._pending_input(cid, pend[0], text, lang, lang_hint)
             return
+        reply_to = msg.get("reply_to_message") or {}
+        if self.learner is not None and (reply_to.get("from") or {}).get("is_bot") and learnmod.looks_like_correction(text):
+            g = self.learner.note_correction(reply_to.get("text") or "", text)      # a reply that corrects him
+            self.api.send_message(cid, f"شكراً، سجّلت تصحيحك وبتعلّم منه" + (f" (فجوة #{g.id})." if g else "."))
+            return
         if self.tasks is not None and _TASK_PHRASE.search(text):
             self._create_task(cid, _TASK_PHRASE.sub("", text, count=1).strip(" :،,-") or text,
                               reply_lang(text, hint=lang_hint), raw=text)
@@ -1135,6 +1142,9 @@ class TelegramBot(tg_extras.ExtrasMixin):
         lang = reply_lang(text, hint=lang_hint or intent.lang)
         if intent.kind == "claim":
             thought = self.assistant.judge(intent.statement)
+            final = thought.get("final") or {}
+            if self.learner is not None and (final.get("answer") or "idk").lower() == "idk":
+                self.learner.note_idk(intent.statement, "confidence below the threshold")   # a gap to learn from
             return friend.friendly_claim(getattr(self.assistant, "model", None), intent.statement, thought, lang)
         book = self._try_book_answer(text, lang)
         if book is not None:
@@ -1157,6 +1167,12 @@ class TelegramBot(tg_extras.ExtrasMixin):
             self.api.send_message(cid, capabilities.describe(capabilities.detect(self), lang))
         elif cmd in ("/cmd", "/أمر"):
             self._cmd(cid, " ".join(args), lang)
+        elif cmd in ("/learning", "/تعلم", "/التعلم"):
+            self.api.send_message(cid, self._learning_cmd(args, lang))
+        elif cmd in ("/correct", "/صحح", "/تصحيح"):
+            self.api.send_message(cid, self._correct(cid, " ".join(args)))
+        elif cmd in ("/gaps", "/فجوات"):
+            self.api.send_message(cid, self._gaps_text())
         elif cmd in ("/stop", "/وقف"):
             self.api.send_message(cid, self._stop_all(lang))
         elif cmd in ("/resume", "/كمل"):
@@ -1623,6 +1639,51 @@ class TelegramBot(tg_extras.ExtrasMixin):
         if killed:
             lines.append(f"{len(killed)} أمر كان شغّال، وقّفته.")
         lines.append("ما رح تبلّش أي مهمة جديدة لحد ما تكتب /resume.")
+        return "\n".join(lines)
+
+    # ---------------------------------------------------------------- self-learning
+    def _learning_cmd(self, args: list, lang: str) -> str:
+        if self.learner is None:
+            return "التعلّم الذاتي مش مفعّل هون (بدّه الأكاديمية والصندوق المعزول على الجهاز)."
+        a = (args[0].lower() if args else "status")
+        if a in ("off", "وقف", "اطفي"):
+            self.learner.switch.set(False)
+            return "وقّفت التعلّم الذاتي فوراً. ما رح أتعلّم ولا أتدرّب على إشي لحد ما تكتب /learning on."
+        if a in ("on", "شغل", "شغّل"):
+            self.learner.switch.set(True)
+            return (f"شغّلت التعلّم الذاتي: بالكتير {self.learner.daily_gaps} فجوات و{self.learner.daily_calls} طلب "
+                    "للنموذج باليوم، ومن مكتبتك وملاحظاتك بس. /learning off بيوقفه فوراً.")
+        if a in ("report", "تقرير"):
+            return self.learner.report()
+        on = self.learner.switch.on()
+        open_ = len(self.learner.gaps.list(status="open"))
+        return (f"التعلّم الذاتي: {'شغّال' if on else 'طافي'}.\nفجوات مفتوحة: {open_}.\n"
+                f"اليوم: {self.learner.gaps.count('gaps')} من {self.learner.daily_gaps} فجوات، "
+                f"{self.learner.gaps.count('calls')} من {self.learner.daily_calls} طلب للنموذج.")
+
+    def _correct(self, cid: int, text: str) -> str:
+        if self.learner is None:
+            return "التعلّم الذاتي مش مفعّل هون."
+        if not text.strip():
+            return "اكتب التصحيح بعد /correct، مثلاً: /correct الجواب الصح إنه..."
+        hist = list(self.history.get(cid) or [])
+        last = next((m["content"] for m in reversed(hist) if m.get("role") == "assistant"), "")
+        g = self.learner.note_correction(last, text)
+        return "شكراً، سجّلت تصحيحك وبتعلّم منه" + (f" (فجوة #{g.id})." if g else ".")
+
+    def _gaps_text(self) -> str:
+        if self.learner is None:
+            return "التعلّم الذاتي مش مفعّل هون."
+        names = {"open": "مفتوحة", "learned": "اتعلّمتها ومستنية تدريب", "needs_task": "بدها مهمة تدريب بالبنك",
+                 "no_source": "ما في مصدر عندي", "tested": "مختبرة", "waiting": "فشلت، بعيد بكرا", "failed": "فشلت"}
+        src = {"idk": "ما بعرف", "academy": "الأكاديمية", "correction": "تصحيحك", "mizan": "ميزان"}
+        items = self.learner.gaps.list(limit=500)[-12:]
+        if not items:
+            return "ما في فجوات مسجّلة لسا."
+        lines = ["آخر الفجوات:"]
+        for g in items:
+            lines.append(f"#{g.id} {src.get(g.source, g.source)}: {wording.shorten(g.text, 70)}")
+            lines.append(f"الحالة: {names.get(g.status, g.status)}")
         return "\n".join(lines)
 
     def _resume(self, lang: str) -> str:
@@ -2332,6 +2393,26 @@ def run_bot(cfg, *, env: dict | None = None, state_dir: Path | None = None, owne
             gate=(lease.is_leader if lease is not None else None),
             daily_cap=int(env.get("OTHMAN_TASK_DAILY_CAP") or taskmod.DAILY_CAP),
             skills=bot._skills())
+
+    # self-learning: only with the academy bank and the sandbox on this machine; off until /learning on
+    try:
+        from . import academy as acmod
+        acad = acmod.default_academy(env)
+        if acad.runner is not None:
+            gpath, spath = learnmod.default_paths(env)
+            bot.learner = learnmod.Learner(learnmod.GapStore(gpath), learnmod.Switch(spath), academy=acad,
+                                           skills=bot._skills(), model=model, library=library, notes=notes,
+                                           memory=memory)
+
+            def _to_owner(text: str) -> None:
+                owner = owners.load()
+                if owner is not None:
+                    api.send_message(owner["user_id"], text)
+            threading.Thread(target=learnmod.run_loop, args=(bot.learner,),
+                             kwargs={"send": _to_owner, "stop": threading.Event()},
+                             name="othman-learning", daemon=True).start()
+    except Exception as e:
+        log.info("self-learning not available here (%s)", type(e).__name__)
 
     def _term(signum, frame):
         raise SystemExit(0)

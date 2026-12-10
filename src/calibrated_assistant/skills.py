@@ -233,12 +233,13 @@ def default_store(env=None) -> SkillStore:
 
 
 def context_for(store: SkillStore, topic: str, k: int = 3) -> str:
-    """The block shown to the model before an expert task ("" when nothing matches)."""
-    found = store.search(topic, k=k)
+    """The block shown to the model before an expert task ("" when nothing matches).
+    Only TESTED skills: an UNTESTED, LEARNED or FAILED skill is never used in an answer (self-learning rule)."""
+    found = [(s, sc) for s, sc in store.search(topic, k=k * 4) if s.status == TESTED][:k]
     if not found:
         return ""
-    lines = ["SAVED SKILLS (recipes that worked before; reuse them when they fit, adapt them otherwise. "
-             "'tested' means the code really ran in the sandbox and succeeded; 'untested' was never run):"]
+    lines = ["SAVED SKILLS (TESTED only: each one passed hidden tests or a sandbox run; reuse them when they fit. "
+             "Skills that are not tested are never shown here, and must never be presented as known):"]
     for s, _ in found:
         steps = "; ".join(s.steps[:6])
         lines.append(f"- {s.name} [{'tested' if s.tested else 'untested'}]: {s.problem[:300]}"
