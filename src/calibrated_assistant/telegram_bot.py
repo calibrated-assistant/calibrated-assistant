@@ -880,6 +880,7 @@ class TelegramBot(tg_extras.ExtrasMixin):
         self.tasks = tasks    # optional TaskStore (background tasks); the worker runs in this process
         self.learner = None   # self-learning (learning.Learner); /learning on|off
         self.radar = None     # AI radar (ai_radar.Radar): /radar, daily digest; stopped by /learning off
+        self.lookup = None    # arXiv lookup (arxiv_lookup.Lookup): /verify and /addarxiv, owner commands only
         self.reflector = None  # reflection journal (journal.Reflector): /journal, /reflect_now
         self.strategist = None  # strategic plans (strategy.Strategist): /plan
         self.commands = None  # stage 2: the command runner, only when OTHMAN_COMMANDS=1
@@ -1154,6 +1155,41 @@ class TelegramBot(tg_extras.ExtrasMixin):
             return book
         return self.assistant.chat(list(hist), lang, extra=caps)
 
+    def _arxiv_cmd(self, cid: int, text: str, *, add: bool) -> None:
+        """/verify and /addarxiv: look citations up on arXiv by id; /addarxiv also adds the found ones as preprints."""
+        from . import arxiv_lookup as al
+        items = al.parse_request(text)
+        if not items:
+            self.api.send_message(cid, "اكتب رقم arXiv واحد أو أكثر.\n"
+                                       "مثال: /verify 1706.04599 | On Calibration of Modern Neural Networks | 2017\n"
+                                       "أكثر من بحث: افصل بينهم بـ ;\n"
+                                       "/addarxiv 1706.04599 2305.14975: بتحقق وبضيف للمكتبة")
+            return
+        if self.lookup is None:
+            self.api.send_message(cid, "التحقق من arXiv مش مفعّل على هالجهاز.")
+            return
+        self.api.send_typing(cid)
+        try:
+            checks = self.lookup.check(items)
+        except Exception as e:                                    # RadarError: limit, network, refused
+            self.api.send_message(cid, f"ما قدرت أتحقق هلأ.\nالسبب: {e}")
+            return
+        added = None
+        if add:
+            from .books import BookError
+            added = {}
+            for c in checks:
+                if not c.addable:
+                    continue
+                if self.library is None:
+                    added[c.id] = "ما انضاف: المكتبة مش مفعّلة هون"
+                    continue
+                try:
+                    added[c.id] = f"انضاف للمكتبة كبحث أولي (أعلى ثقة 70%): {al.add_to_library(self.library, c)}"
+                except BookError as e:
+                    added[c.id] = f"ما انضاف للمكتبة: {e}"
+        self.api.send_message(cid, al.report_ar(checks, added) + f"\nباقي اليوم: {self.lookup.left_today()} طلب")
+
     def _command(self, cid: int, cmd: str, args: list[str], lang: str) -> None:
         t = TEXT[lang]
         if cmd == "/start":
@@ -1177,6 +1213,10 @@ class TelegramBot(tg_extras.ExtrasMixin):
         elif cmd in ("/radar", "/رادار"):               # read-only: the saved top 5, no fetch, no model call
             self.api.send_message(cid, self.radar.top_text() if self.radar is not None else
                                   "رادار الذكاء الاصطناعي مش مفعّل على هالجهاز.")
+        elif cmd in ("/verify", "/تحقق"):                # check citations by arXiv id: GET only, no model call
+            self._arxiv_cmd(cid, " ".join(args), add=False)
+        elif cmd in ("/addarxiv", "/أضف_بحث"):           # owner adds checked papers to the library as preprints
+            self._arxiv_cmd(cid, " ".join(args), add=True)
         elif cmd in ("/gaps", "/فجوات"):
             self.api.send_message(cid, self._gaps_text())
         elif cmd in ("/journal", "/يوميات"):
@@ -2472,6 +2512,8 @@ def run_bot(cfg, *, env: dict | None = None, state_dir: Path | None = None, owne
         bot.radar = ai_radar.Radar(ai_radar.RadarStore(ai_radar.default_path(env)), switch=learnmod.Switch(spath),
                                    gaps=learnmod.GapStore(gpath), skills=bot._skills(), library=library, model=model,
                                    data_dir=app_data_dir(env))
+        from . import arxiv_lookup
+        bot.lookup = arxiv_lookup.Lookup(bot.radar.store)       # shares the radar's on-disk counters, not its budget
         if bot.worker is not None:
             bot.worker.radar_fn = bot.radar.run_task
             ai_radar.ensure_daily_task(tasks)

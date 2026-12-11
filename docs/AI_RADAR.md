@@ -71,3 +71,17 @@
 - اعمل revert لهالدمج.
 - `radar.sqlite3` ومجلد `<data>/radar` ممكن تمسحهم بدون ما يتأثّر إشي تاني.
 - مهارات `radar-*` ملفات عادية بمخزن المهارات، ومصادرها بالمكتبة بتنشال من 📚 مصادري.
+
+## arXiv lookup by id (`/verify`, `/addarxiv`)
+
+`arxiv_lookup.py` checks a citation by its arXiv id, on the same single site and with the same safety as the radar.
+It reads, it never calls a model, and it has its own budget: 20 requests a day, up to 10 ids each, apart from the
+radar's one request.
+
+* `/verify 1706.04599 | On Calibration of Modern Neural Networks | 2017` (several with `;`): for each id,
+  `✅ متحقق`, `✅ موجود` (no title given), `⚠️ مش مطابق` (the id belongs to another paper or another year; the real
+  title is shown), `❌ مش موجود على arXiv` or `❌ مش رقم arXiv`.
+* `/addarxiv 1706.04599 2305.14975`: the same check, then each found or verified paper is added to the library as
+  `source_kind="preprint"` (capped at 0.70), `added_by="lookup"`. A mismatch is never added; a paper already there is
+  not added twice; the radar's rotation never removes these. The library limit (40 sources) still applies.
+* Owner commands only. Nothing is looked up or added on its own.
