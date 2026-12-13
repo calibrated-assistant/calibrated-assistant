@@ -21,6 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from .calibration import HARD_CAP
+from . import cutoff
 from .memory import Memory
 from .models import Answer, Model
 from .percept import Percept
@@ -35,6 +36,7 @@ class Decision:
     trace: list[str] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
     status: str = "answered"   # answered | honest_idk | error_after_retries
+    reason: str = ""           # why it is IDK when that matters to the wording, e.g. "post_cutoff"
 
 
 # Evidence caps (v1.1): confidence never exceeds the cap that matches how the answer was produced.
@@ -107,8 +109,10 @@ def _metacognize(percept: Percept, first: Answer, *, source: str, model: Model, 
         d.status = "honest_idk"
         return d
 
+    reasons = [first.rationale or ""]
     if critique and source != "data":
         c = model.critique(percept.statement, first, percept.risk_flags)
+        reasons.append(getattr(c, "rationale", "") or "")
         d.failures += c.failures if c is not first else first.failures
         if c is not first and not c.failures:
             d.trace.append(f"critique: {c.answer} @ {c.confidence:.2f} - {c.rationale or 'no doubt stated'}")
@@ -124,6 +128,13 @@ def _metacognize(percept: Percept, first: Answer, *, source: str, model: Model, 
         d.answer, d.confidence = "idk", 0.5
         d.status = "honest_idk"
         return d
+
+    if source == "model":
+        pc = cutoff.guard(percept.statement, ans, " ".join(reasons))
+        if pc:     # a «no» from memory about something that may be newer than the model: not evidence
+            d.trace.append(f"post-cutoff guard: {pc} -> IDK (no flat «no» on what may be newer than the model)")
+            d.answer, d.confidence, d.status, d.reason = "idk", 0.5, "honest_idk", "post_cutoff"
+            return d
 
     cap, why = evidence_cap(source, source_url, cited_cap=cited_cap, memory_cap=memory_cap, tool_cap=tool_cap)
     if cap is not None and conf > cap:

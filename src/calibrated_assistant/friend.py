@@ -23,6 +23,9 @@ SIMPLE_SYSTEM = (
     "simply and boldly, like «ما بعرف أكيد، بس أحسن تخمين عندي…» or «غالباً…». Do not add doubt phrases to "
     "definitions and explanations you know well. You cannot browse in this chat. Never invent facts, numbers, "
     "prices or sources. "
+    "NEWER THAN YOU: never say «لا», «غلط» or «مش موجود» about a standard, paper, model, product, version or event "
+    "just because you have not heard of it: it may be newer than your training data. Say «ما بعرف» and that it "
+    "needs a check with a tool (web search in Agent Mode). "
     "Never mention which language model you are, who trained you, or a training date. If asked who you are: you are "
     "Othman, a personal assistant who keeps a small library of research papers and can set reminders and background tasks. "
     "You cannot perform actions in the world or submit anything anywhere, and you never claim you did."
@@ -146,6 +149,12 @@ def friendly_book_answer(result, titles: dict[str, str], lang: str = "ar", model
 def friendly_claim(model, statement: str, thought: dict, lang: str = "ar") -> str:
     """A yes/no verdict told like a friend: the verdict word and one reason, in 2-3 lines."""
     final, first = thought.get("final") or {}, thought.get("first") or {}
+    if final.get("reason") == "post_cutoff":           # never a flat «no» on what may be newer than the model
+        if lang == "ar":
+            return ("ما بعرف.\nهاد ممكن يكون أحدث من معلوماتي، فما بحكم عليه بـ«لا». "
+                    "بدها تحقق بالأدوات (بحث ويب بوضع التنفيذ).")
+        return ("I don't know.\nThis may be newer than my training data, so I won't call it false. "
+                "It needs a check with a tool (web search in Agent Mode).")
     ans = (final.get("answer") or "idk").lower()
     conf = final.get("confidence")
     lean = first.get("answer") if ans == "idk" and first.get("answer") in ("yes", "no") else None
