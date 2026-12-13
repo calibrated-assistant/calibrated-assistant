@@ -49,6 +49,7 @@ import httpx
 from . import AGENT_NAME, DISPLAY_NAME
 from . import calibration
 from . import cutoff
+from . import claims as claimsmod
 from .brain import build_cognition
 from .mcp_client import ToolNotAllowed
 from .retry import RetryableError
@@ -819,6 +820,19 @@ class Assistant:
     def judge(self, statement: str) -> dict:
         return self._brain().invoke({"statement": statement})
 
+    def judge_many(self, statements: list[str]) -> list[tuple[str, dict]]:
+        """Each claim through the calibration brain ON ITS OWN (own caps, critique and threshold).
+        One item failing (busy model) does not sink the others."""
+        brain, out = self._brain(), []
+        for st in statements:
+            try:
+                out.append((st, brain.invoke({"statement": st})))
+            except RetryableError as e:
+                log.warning("list item not judged (%s)", type(e).__name__)
+                out.append((st, {"final": {"answer": "idk", "confidence": 0.5, "status": "error_after_retries",
+                                           "error": type(e).__name__}}))
+        return out
+
     def pool(self, force: bool = False) -> dict:
         if not force and self._pool_cache and self.clock() - self._pool_cache[0] < POOL_CACHE_SECONDS:
             return self._pool_cache[1]
@@ -1145,6 +1159,15 @@ class TelegramBot(tg_extras.ExtrasMixin):
                 return capabilities.describe(capabilities.detect(self), lang)
             return friend.about_me(self.library, self.notes, getattr(self.assistant, "model", None), lang)
         caps = capabilities.prompt_block(capabilities.detect(self))
+        items = claimsmod.claim_list(text)
+        if items:                              # a LIST of claims: split it and judge every item on its own
+            lang = reply_lang(text, hint=lang_hint)
+            results = self.assistant.judge_many(items)
+            if self.learner is not None:
+                for st, th in results:
+                    if ((th.get("final") or {}).get("answer") or "idk").lower() == "idk":
+                        self.learner.note_idk(st, "confidence below the threshold")
+            return claimsmod.format_results(results, lang, total=len(claimsmod.split_items(text)[1]))
         if friend.is_chitchat(text):          # small talk: a greeting is not a claim, so no confidence line
             return friend.strip_conf_line(self.assistant.chat(list(hist), lang, extra=caps))
         intent = self.assistant.classify(text)
