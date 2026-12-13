@@ -50,6 +50,7 @@ from . import AGENT_NAME, DISPLAY_NAME
 from . import calibration
 from . import cutoff
 from . import claims as claimsmod
+from .context import context_for
 from .brain import build_cognition
 from .mcp_client import ToolNotAllowed
 from .retry import RetryableError
@@ -1169,7 +1170,7 @@ class TelegramBot(tg_extras.ExtrasMixin):
                         self.learner.note_idk(st, "confidence below the threshold")
             return claimsmod.format_results(results, lang, total=len(claimsmod.split_items(text)[1]))
         if friend.is_chitchat(text):          # small talk: a greeting is not a claim, so no confidence line
-            return friend.strip_conf_line(self.assistant.chat(list(hist), lang, extra=caps))
+            return friend.strip_conf_line(self.assistant.chat(context_for(hist, text), lang, extra=caps))
         intent = self.assistant.classify(text)
         lang = reply_lang(text, hint=lang_hint or intent.lang)
         if intent.kind == "claim":
@@ -1181,7 +1182,7 @@ class TelegramBot(tg_extras.ExtrasMixin):
         book = self._try_book_answer(text, lang)
         if book is not None:
             return book
-        return self.assistant.chat(list(hist), lang, extra=caps)
+        return self.assistant.chat(context_for(hist, text), lang, extra=caps)    # clean context unless a follow-up
 
     def _command(self, cid: int, cmd: str, args: list[str], lang: str) -> None:
         t = TEXT[lang]
