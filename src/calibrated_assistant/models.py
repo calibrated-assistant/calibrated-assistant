@@ -23,6 +23,7 @@ from typing import Any, Protocol
 
 import httpx
 
+from . import clock as dateclock
 from .retry import RetryableError, with_retries
 
 log = logging.getLogger(__name__)
@@ -160,6 +161,7 @@ class OpenAICompatModel:
             timeout=httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0),
             transport=transport)
         self.error_retry_waits = tuple(ERROR_RETRY_WAITS if error_retry_waits is None else error_retry_waits)
+        self.now = None   # optional clock override (tests); None = the real current time
 
     # ------------------------------------------------------------------ fallback chain
     def budget_low(self) -> bool:
@@ -180,6 +182,7 @@ class OpenAICompatModel:
 
     def _call_one(self, model: str, system: str, user: str, raws: list, *, messages, json_mode: bool,
                   temperature: float, max_tokens: int | None, reasoning_effort: str | None) -> str:
+        system = dateclock.with_date(system, self.now() if self.now else None)   # today's date on EVERY request
         body = {"model": model, "temperature": temperature, "max_tokens": max_tokens or self.max_tokens,
                 "messages": [{"role": "system", "content": system}] + (messages or [{"role": "user", "content": user}])}
         if reasoning_effort in ("low", "medium", "high") and "gpt-oss" in model:
