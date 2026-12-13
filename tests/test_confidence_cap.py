@@ -83,4 +83,5 @@ def test_chat_reply_text_is_capped():
         def converse(self, system, history):
             return "| بند | ثقة |\n|---|---|\n| أ | 0.99 |"
     a = Assistant(load_config(env={}), M(), None, mcp_factory=lambda: None)
-    assert a.chat([{"role": "user", "content": "x"}], "ar").endswith("| أ | 0.95 |")
+    out = a.chat([{"role": "user", "content": "x"}], "ar")
+    assert "| أ | 0.95 |" in out and "0.99" not in out
