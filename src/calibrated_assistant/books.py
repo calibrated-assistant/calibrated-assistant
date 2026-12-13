@@ -303,6 +303,40 @@ def _html_text(raw: str) -> str:
     return _WS.sub(" ", html.unescape(raw)).strip()
 
 
+# ---------------------------------------------------------------- reference lists
+
+# A paper's bibliography matches almost any query on names, years and "arXiv", so it used to crowd the top hits
+# (a search for "agent memory" returned four reference-list chunks out of six). A chunk that reads like a
+# reference list is demoted in keyword search and left out of the vector index. It stays stored: a question
+# about a citation can still reach it. In-text citations such as "(Yao et al., 2023)" are prose and do not count.
+REF_DEMOTE = 0.15
+REF_MIN_CHARS, REF_MIN_DENSITY, REF_MIN_CAPS = 150, 3.0, 0.45
+_REF_PAREN = re.compile(r"\([^()]{0,200}\)")
+_REF_SIGNALS = (
+    re.compile(r"arXiv(?: preprint)?[: ]?\s*(?:abs/)?\d{4}\.\d{4,5}|\babs/\d{4}\.\d{4,5}", re.I),
+    re.compile(r"\bdoi[:\s]|doi\.org/", re.I),
+    re.compile(r"\bet al\.", re.I),
+    re.compile(r"\bProceedings of\b|\bCoRR\b|\b[Pp]reprint\b"),
+    re.compile(r"\b(?:19|20)\d{2}[a-z]?[.,;:]"),
+    re.compile(r"\[\d{1,3}\]"),
+)
+_REF_WORD = re.compile(r"[A-Za-z][A-Za-z'-]*")
+
+
+def looks_like_references(text: str) -> bool:
+    """True when a chunk is mostly a bibliography: many citation marks per 1000 characters AND mostly
+    capitalised words (author names, titles). Ordinary prose, Arabic text and in-text citations stay False."""
+    t = _REF_PAREN.sub(" ", text or "")
+    if len(t.strip()) < REF_MIN_CHARS:
+        return False
+    marks = sum(len(p.findall(t)) for p in _REF_SIGNALS)
+    words = _REF_WORD.findall(t)
+    if not words:
+        return False
+    caps = sum(1 for w in words if w[0].isupper()) / len(words)
+    return marks * 1000 / len(t) >= REF_MIN_DENSITY and caps >= REF_MIN_CAPS
+
+
 # ---------------------------------------------------------------- chunking
 
 @dataclass
@@ -452,6 +486,7 @@ class Library:
             pass
         self._index: BM25 | None = None
         self._chunks: list[Chunk] = []
+        self._refs: list[bool] = []
         self._reload()
 
     def close(self) -> None:
@@ -476,6 +511,7 @@ class Library:
         self._basis = {r["id"]: r["source_kind"] or "file" for r in meta}
         self._urls = {r["id"]: r["source_url"] or "" for r in meta}
         self._fp = {k: v for k, v in getattr(self, "_fp", {}).items() if k in self._basis}
+        self._refs = [looks_like_references(c.text) for c in self._chunks]
         self._index = BM25([tokens(c.text) for c in self._chunks]) if self._chunks else None
 
     def list(self) -> list[BookMeta]:
@@ -621,6 +657,8 @@ class Library:
         if not q or self._index is None:
             return []
         scores = self._index.scores(q)
+        refs = self._refs if len(self._refs) == len(scores) else [False] * len(scores)
+        scores = [s * REF_DEMOTE if r else s for s, r in zip(scores, refs)]
         ranked = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
         hits = []
         for i in ranked:

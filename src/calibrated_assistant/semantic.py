@@ -192,7 +192,10 @@ class SemanticIndex:
 def collect_items(library=None, notes=None, skills=None) -> list[dict]:
     items: list[dict] = []
     if library is not None:
+        from .books import looks_like_references     # reference lists are not indexed (they match every query)
         for c in getattr(library, "_chunks", []) or []:
+            if looks_like_references(c.text):
+                continue
             items.append({"key": f"chunk:{c.book_id}:{c.ordinal}", "kind": "chunk", "ref": c.book_id,
                           "locator": c.locator, "title": c.title, "text": c.text, "ordinal": c.ordinal})
     if notes is not None:
