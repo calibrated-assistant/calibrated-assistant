@@ -23,7 +23,7 @@ log = logging.getLogger(__name__)
 
 
 def run_items(model: Model, items: list[tuple[str, bool, str]], memory: Memory | None, *, label: str,
-              clamp=(0.02, 0.98), learn: bool = False, **brain_kw) -> dict:
+              clamp=(0.05, 0.95), learn: bool = False, **brain_kw) -> dict:
     brain = build_cognition(model, memory, **brain_kw)
     thoughts, probs, truths, failures = {}, {}, {}, []
     for i, (stmt, truth, cat) in enumerate(items):

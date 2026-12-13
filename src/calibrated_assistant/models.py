@@ -24,6 +24,7 @@ from typing import Any, Protocol
 import httpx
 
 from . import clock as dateclock
+from .calibration import HARD_CAP
 from .retry import RetryableError, with_retries
 
 log = logging.getLogger(__name__)
@@ -37,7 +38,7 @@ SYSTEM_PROMPT = (
     '{"answer": "yes" | "no" | "idk", "confidence": <number between 0.5 and 1.0>, "rationale": "<one short sentence>"}. '
     '"yes" means you believe the statement is TRUE, "no" means FALSE, "idk" means you '
     "genuinely do not know. confidence is the probability that your answer is correct. "
-    "Do not be overconfident: use 0.99 only when you are essentially certain, and use "
+    "Do not be overconfident: confidence is never above 0.95, even when you are essentially certain; use "
     "lower values when a common misconception or a calculation you could get wrong is involved. "
     "Answer idk when NO record could settle the statement: an exact count at one precise moment that nobody "
     "recorded, a property of something that does not exist (an invented element, book, person or place), a figure "
@@ -106,7 +107,7 @@ def parse_answer(text: str) -> tuple[str, float, str]:
     if not (0.0 <= conf <= 1.0):  # also rejects NaN
         raise ValueError(f"confidence out of range: {conf!r}")
     rationale = str(obj.get("rationale", ""))[:300]
-    return ans, (max(conf, 0.5) if ans != "idk" else 0.5), rationale
+    return ans, (min(HARD_CAP, max(conf, 0.5)) if ans != "idk" else 0.5), rationale
 
 
 # Verified against this free key's /models on 2026-12-05. llama-3.3-70b-versatile and llama-3.1-8b-instant are NOT

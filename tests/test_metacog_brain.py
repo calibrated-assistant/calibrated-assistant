@@ -29,7 +29,7 @@ def test_risk_cap(scripted):
     d = meta("Humans use only 10% of the brain.", Answer("no", 0.99), scripted(), critique=False, soft_cap=1.0)
     assert d.confidence == 0.95
     d = meta("Canberra is the capital.", Answer("yes", 0.99), scripted(), critique=False, soft_cap=1.0)
-    assert d.confidence == 0.99
+    assert d.confidence == 0.95   # no flags: risk cap does not bind, the hard cap 0.95 does
 
 
 def test_memory_shrink_applies(scripted):
@@ -49,7 +49,7 @@ def test_abstain_threshold(scripted):
 def test_tool_verified_skips_everything(scripted):
     m = scripted()
     d = metacognize(perceive("x"), Answer("yes", 1.0), source="tool", model=m, memory=None)
-    assert d.confidence == 0.98 and m.critiqued == [] and any("tool-verified" in t for t in d.trace)
+    assert d.confidence == 0.95 and m.critiqued == [] and any("tool-verified" in t for t in d.trace)
 
 
 def test_cognition_routes_tool_without_calling_model(scripted):
@@ -89,8 +89,8 @@ def test_evidence_caps_by_source(scripted):
     assert d.confidence == 0.80 and d.status == "answered"
     d = meta("Will views be at least 10?", Answer("yes", 0.56), scripted(), critique=False, source="model")
     assert d.answer == "yes" and d.confidence == 0.56 and d.status == "answered"   # IDK threshold stays 0.55
-    assert evidence_cap("tool") == (0.98, "tool-verified")
+    assert evidence_cap("tool") == (0.95, "tool-verified")
     d = meta("x", Answer("yes", 1.0), scripted(), critique=False, source="tool")
-    assert d.confidence == 0.98 and d.status == "answered"     # tool-verified cap 0.98 (never 1.0)
+    assert d.confidence == 0.95 and d.status == "answered"     # tool-verified cap = hard cap 0.95
     d = meta("x", Answer("idk", 0.5), scripted(), critique=False, source="model")
     assert d.status == "honest_idk"
