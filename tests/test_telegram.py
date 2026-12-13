@@ -308,9 +308,10 @@ def test_claim_gets_answer_confidence_and_evidence(tmp_path):
     bot, api, _ = make_bot(tmp_path, model=model)
     bot.handle_update(upd(1, OWNER, "is Venus hotter than mercury?"))
     out = api.texts()[-1]
-    assert out == "أهلين، هاي Othman وأنا هون معك"                       # the model's friendly wording, passed through as it is
+    assert out.splitlines()[0] == "Yes · 80% confidence"                # verdict + confidence NUMBER, from the code
+    assert "أهلين، هاي Othman وأنا هون معك" in out                       # the model only words the reason
     asked = model.conversations[-1][-1]["content"]
-    assert "Probably yes" in asked and "because reasons" in asked      # the verdict comes from the code, not the model
+    assert "because reasons" in asked and "Yes" not in asked           # the verdict never goes through the model
     assert "first answer" not in out and "How I got there" not in out
 
 
@@ -319,7 +320,7 @@ def test_claim_below_threshold_says_ma_baaref_in_arabic(tmp_path):
     bot, api, _ = make_bot(tmp_path, model=model)
     bot.handle_update(upd(1, OWNER, "هل رح يصير X بكرة؟"))
     out = api.texts()[-1]
-    assert "مش متأكد" in model.conversations[-1][-1]["content"] and "الجواب:" not in out and "%" not in out
+    assert out.startswith("ما بعرف") and "ثقة 50٪" in out and "الجواب:" not in out and "غالباً" not in out
 
 
 def test_classifier_falls_back_to_heuristics_when_the_router_breaks(tmp_path):

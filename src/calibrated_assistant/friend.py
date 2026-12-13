@@ -17,10 +17,11 @@ SIMPLE_SYSTEM = (
     "UNDERSTAND ON THE FLY: guess what he means from short, typo'd, half-finished messages and answer it; "
     "do not ask clarifying questions unless the message truly has no guessable meaning. "
     "Keep it SHORT: 2 to 5 short lines, plain text. No headings, no bullet lists, no tables, no Markdown, no "
-    "labels like «الدليل» or «المصدر», no numbers or percentages unless the user asks. "
+    "labels like «الدليل» or «المصدر», no numbers or percentages unless the user asks (the confidence number is "
+    "added separately; never use vague confidence words like «غالباً» or «متأكد تقريباً» instead of it). "
     "Greetings and small talk get a natural friendly reply; never answer those with «ما بعرف». "
     "HONESTY: sound confident but never claim certainty you do not have. If you are not sure about a fact, say it "
-    "simply and boldly, like «ما بعرف أكيد، بس أحسن تخمين عندي…» or «غالباً…». Do not add doubt phrases to "
+    "simply and boldly, like «ما بعرف أكيد، بس أحسن تخمين عندي…». Do not add doubt phrases to "
     "definitions and explanations you know well. You cannot browse in this chat. Never invent facts, numbers, "
     "prices or sources. "
     "NEWER THAN YOU: never say «لا», «غلط» or «مش موجود» about a standard, paper, model, product, version or event "
@@ -30,6 +31,58 @@ SIMPLE_SYSTEM = (
     "Othman, a personal assistant who keeps a small library of research papers and can set reminders and background tasks. "
     "You cannot perform actions in the world or submit anything anywhere, and you never claim you did."
 )
+
+# Every chat answer ends with a machine-readable confidence marker; with_confidence() turns it into the visible
+# number (12 Dec 2026: «the UI must show the confidence as a number on every answer, never words like غالباً»).
+CONF_RULE = (
+    " CONFIDENCE: end EVERY answer with one last line exactly like [[ثقة: 72]] : your calibrated probability, "
+    "5 to 95, that the answer is correct and complete (low when you guessed or could not check). Nothing after it."
+)
+_CONF_MARK = re.compile(r"\n?[ \t]*\[\[\s*(?:ثقة|الثقة|confidence|conf)\s*[:：=]?\s*([0-9]{1,3}(?:[.,][0-9]+)?)\s*[%٪]?\s*\]\][ \t]*",
+                        re.I)
+NO_ESTIMATE = 0.5          # the model gave no number: p = 0.5 is the honest "no information" value
+
+
+def pct_text(confidence) -> int:
+    """A confidence as a whole percent inside the calibration band [5, 95]."""
+    try:
+        v = float(confidence)
+    except (TypeError, ValueError):
+        v = NO_ESTIMATE
+    if v != v:
+        v = NO_ESTIMATE
+    if v > 1.0:
+        v /= 100.0
+    return int(round(min(0.95, max(0.05, v)) * 100))
+
+
+def conf_line(confidence, lang: str = "ar") -> str:
+    return f"⚖️ ثقة {pct_text(confidence)}٪" if lang == "ar" else f"⚖️ Confidence {pct_text(confidence)}%"
+
+
+def split_confidence(text: str) -> tuple[str, float | None]:
+    """(reply without the marker, confidence 0..1 or None when the model gave none)."""
+    found = _CONF_MARK.findall(text or "")
+    body = _CONF_MARK.sub("", text or "").rstrip()
+    if not found:
+        return body, None
+    raw = found[-1].replace(",", ".")
+    v = float(raw)
+    return body, (v / 100.0 if v > 1.0 or "." not in raw else v)     # [[ثقة: 72]] is a percent; 0.72 a fraction
+
+
+def with_confidence(text: str, lang: str = "ar") -> tuple[str, float]:
+    """The reply with its confidence as a visible number on the last line, and that confidence (0..1)."""
+    body, c = split_confidence(text)
+    c = pct_text(NO_ESTIMATE if c is None else c) / 100.0
+    return (body + "\n\n" + conf_line(c, lang)).strip(), c
+
+
+def strip_conf_line(text: str) -> str:
+    """Small talk keeps no confidence line (a greeting is not a claim)."""
+    body, _ = split_confidence(text)
+    return re.sub(r"\n*\s*⚖️ (?:ثقة \d{1,3}٪|Confidence \d{1,3}%)\s*$", "", body).rstrip()
+
 
 _TASHKEEL = re.compile(r"[\u064b-\u065f\u0670\u0640]")
 
@@ -83,12 +136,11 @@ def is_chitchat(text: str) -> bool:
 
 # ---------------------------------------------------------------- one short phrase for confidence
 
-def conf_phrase(confidence: float | None, answer: str = "yes") -> str:
+def conf_phrase(confidence: float | None, answer: str = "yes", lang: str = "ar") -> str:
+    """The confidence as a NUMBER (never «غالباً» / «متأكد تقريباً»). IDK is p = 0.5."""
     if answer == "idk" or confidence is None or confidence < 0.55:
-        return "مش متأكد"
-    if confidence >= 0.85:
-        return "متأكد تقريباً"
-    return "غالباً"
+        return f"ما بعرف · ثقة {pct_text(0.5)}٪" if lang == "ar" else f"I don't know · {pct_text(0.5)}% confidence"
+    return f"ثقة {pct_text(confidence)}٪" if lang == "ar" else f"{pct_text(confidence)}% confidence"
 
 
 def clean_title(title: str) -> str:
@@ -139,7 +191,7 @@ def friendly_book_answer(result, titles: dict[str, str], lang: str = "ar", model
     body = shorten(model, result.answer)
     phrase = conf_phrase(result.confidence, "yes")
     if lang == "ar":
-        tail = f"({phrase})" if phrase != "متأكد تقريباً" else "(متأكد تقريباً)"
+        tail = f"({phrase})"
         names = [titles.get(c["book_id"], "") for c in result.citations]
         src = source_line(names)
         return "\n".join(x for x in (body, tail + (" · " + src if src else "")) if x)
@@ -158,27 +210,36 @@ def friendly_claim(model, statement: str, thought: dict, lang: str = "ar") -> st
     ans = (final.get("answer") or "idk").lower()
     conf = final.get("confidence")
     lean = first.get("answer") if ans == "idk" and first.get("answer") in ("yes", "no") else None
-    phrase = conf_phrase(conf, ans)
     why = (first.get("rationale") or (thought.get("forecast") or {}).get("error") or "").strip()
     src = thought.get("first_source")
     src_line = f"المصدر: {src}" if src and str(src).lower() not in ("model", "none", "") else ""
-    verdict = {"yes": "صح", "no": "غلط"}.get(ans) or ({"yes": "بميل إنو صح", "no": "بميل إنو غلط"}.get(lean) if lean else None)
-    head = f"{phrase}" if ans == "idk" and not lean else f"{phrase}، {verdict}" if ans != "idk" else f"{phrase}، {verdict}"
-    if lang != "ar":
-        head = {"yes": "Probably yes", "no": "Probably no"}.get(ans if ans != "idk" else lean or "", "Not sure")
+    head = claim_head(ans, conf, lean, lang)          # the verdict + the confidence NUMBER, never rewritten by a model
     fn = getattr(model, "converse", None)
     if fn is not None and why:
         try:
-            prompt = (f"Claim: {statement}\nVerdict to give: {head}\nReason (may be English, paraphrase it): {why[:500]}\n\n"
-                      "Write the reply: line 1 starts with the verdict phrase exactly as given; then ONE short sentence "
-                      "of reason in your own words. Max 3 short lines. No numbers, no headers, no bullets.")
+            prompt = (f"Claim: {statement}\nReason (may be English, paraphrase it): {why[:500]}\n\n"
+                      "Write ONE short sentence that gives this reason in your own words, in the reply language. "
+                      "No verdict word, no numbers, no percentages, no confidence words, no headers, no bullets.")
             out = fn(SIMPLE_SYSTEM, [{"role": "user", "content": prompt}]).strip()
             if out:
-                return "\n".join(x for x in (out, src_line) if x)
+                return "\n".join(x for x in (head, out, src_line) if x)
         except Exception:
             pass
     short = " ".join(why.split())[:160]
-    return "\n".join(x for x in (head + ("." if not head.endswith(".") else ""), short if lang != "ar" else "", src_line) if x)
+    return "\n".join(x for x in (head, short, src_line) if x)
+
+
+def claim_head(ans: str, conf, lean: str | None = None, lang: str = "ar") -> str:
+    """«صح · ثقة 80٪» / «غلط · ثقة 80٪» / «ما بعرف · ثقة 50٪»: always a number."""
+    if lang != "ar":
+        if ans in ("yes", "no"):
+            return f"{'Yes' if ans == 'yes' else 'No'} · {pct_text(conf)}% confidence"
+        tip = f" (leaning {'yes' if lean == 'yes' else 'no'})" if lean else ""
+        return f"I don't know{tip} · {pct_text(0.5)}% confidence"
+    if ans in ("yes", "no"):
+        return f"{'صح' if ans == 'yes' else 'غلط'} · ثقة {pct_text(conf)}٪"
+    tip = f" ({'بميل إنو صح' if lean == 'yes' else 'بميل إنو غلط'})" if lean else ""
+    return f"ما بعرف{tip} · ثقة {pct_text(0.5)}٪"
 
 
 # ---------------------------------------------------------------- «what do you know?»

@@ -80,7 +80,7 @@ def test_short_ambiguous_messages_get_arabic_replies(tmp_path):
 def test_a_full_english_sentence_may_get_an_english_reply(tmp_path):
     bot, api, _ = make_bot(tmp_path, model=EnglishLlm())
     bot.handle_update(upd(1, OWNER, "tell me a joke please"))
-    assert _last(api) == ENGLISH_REPLY
+    assert _last(api) == ENGLISH_REPLY + "\n\n⚖️ Confidence 50%"   # every answer carries a number
 
 
 def test_chitchat_and_more_button_are_enforced_too(tmp_path):
@@ -163,7 +163,7 @@ def test_a_typo_ridden_message_is_answered_not_questioned_and_no_task_is_made(tm
     bot, api, _ = mk(tmp_path)
     bot.assistant.model = m
     bot.handle_update(upd(1, OWNER, "شو ي زلمه هاد الاي ايجنت بسرعه"))
-    assert _last(api) == m.chat_reply and bot.tasks.list() == []
+    assert _last(api) == m.chat_reply + "\n\n⚖️ ثقة 50٪" and bot.tasks.list() == []
     assert "?" not in _last(api) and "؟" not in _last(api)                # it answered, it did not ask back
     assert "do not ask clarifying questions" in m.systems[-1]
     assert m.conversations[-1][-1]["content"] == "شو ي زلمه هاد الاي ايجنت بسرعه"
@@ -176,5 +176,5 @@ def test_a_down_mood_gets_a_warm_short_reply_not_idk(tmp_path):
     bot.assistant.model = m
     bot.handle_update(upd(1, OWNER, "حاسس حالي تعبان وزهقان"))
     out = _last(api)
-    assert out == m.chat_reply and "ما بعرف" not in out and len(out.splitlines()) <= 5
+    assert out == m.chat_reply + "\n\n⚖️ ثقة 50٪" and "ما بعرف" not in out and len(out.splitlines()) <= 5
     assert "if the owner sounds down, lift him up" in m.systems[-1]
