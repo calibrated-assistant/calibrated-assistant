@@ -79,18 +79,18 @@ def test_claim_reply_is_human_with_one_phrase_and_no_debug_lines(tmp_path):
     thought = {"final": {"answer": "yes", "confidence": 0.9, "trace": ["first answer: idk @ 0.50 (source=model)"]},
                "first": {"answer": "yes", "confidence": 0.9, "rationale": "because reasons"}, "first_source": "model"}
     out = friend.friendly_claim(None, "الأرض أكبر من القمر", thought, "ar")       # no model: the plain template
-    assert out.startswith("متأكد تقريباً، صح") and not any(b in out for b in BAD) and "%" not in out
+    assert out.startswith("صح · ثقة 90٪") and not any(b in out for b in BAD)
     idk = {"final": {"answer": "idk", "confidence": None}, "first": {"answer": "yes", "confidence": 0.52, "rationale": "x"}}
-    assert friend.friendly_claim(None, "x", idk, "ar").startswith("مش متأكد")
+    assert friend.friendly_claim(None, "x", idk, "ar").startswith("ما بعرف (بميل إنو صح) · ثقة 50٪")
     mid = {"final": {"answer": "no", "confidence": 0.7}, "first": {"rationale": ""}}
-    assert friend.friendly_claim(None, "x", mid, "ar").startswith("غالباً، غلط")
+    assert friend.friendly_claim(None, "x", mid, "ar").startswith("غلط · ثقة 70٪")
 
 
 def test_confidence_phrase_only_one_short_phrase():
-    assert friend.conf_phrase(0.95) == "متأكد تقريباً"
-    assert friend.conf_phrase(0.7) == "غالباً"
-    assert friend.conf_phrase(0.4) == "مش متأكد"
-    assert friend.conf_phrase(0.9, "idk") == "مش متأكد"
+    assert friend.conf_phrase(0.95) == "ثقة 95٪"
+    assert friend.conf_phrase(0.7) == "ثقة 70٪"
+    assert friend.conf_phrase(0.4) == "ما بعرف · ثقة 50٪"
+    assert friend.conf_phrase(0.9, "idk") == "ما بعرف · ثقة 50٪"
 
 
 def test_source_line_is_one_short_line_without_arxiv_ids():

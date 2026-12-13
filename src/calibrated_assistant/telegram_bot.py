@@ -776,6 +776,7 @@ class Assistant:
         self.cfg, self.model, self.memory = cfg, model, memory
         self.mcp_factory, self.fetcher_factory, self.now, self.clock = mcp_factory, fetcher_factory, now, clock
         self._pool_cache: tuple[float, dict] | None = None
+        self.last_confidence: float | None = None
 
     @property
     def threshold(self) -> float:
@@ -810,8 +811,10 @@ class Assistant:
         fn = getattr(self.model, "converse", None)
         if fn is None:
             return TEXT[lang]["no_model"]
-        raw = fn(friend.SIMPLE_SYSTEM + extra, history).strip()
-        return cutoff.chat_postcheck(calibration.cap_text(raw), lang)   # no «0.99» in the text; no flat denial of the new
+        raw = fn(friend.SIMPLE_SYSTEM + friend.CONF_RULE + extra, history).strip()
+        text, conf = friend.with_confidence(cutoff.chat_postcheck(calibration.cap_text(raw), lang), lang)
+        self.last_confidence = conf               # the number shown on this reply (front-ends may also show a badge)
+        return text
 
     def judge(self, statement: str) -> dict:
         return self._brain().invoke({"statement": statement})
@@ -1142,8 +1145,8 @@ class TelegramBot(tg_extras.ExtrasMixin):
                 return capabilities.describe(capabilities.detect(self), lang)
             return friend.about_me(self.library, self.notes, getattr(self.assistant, "model", None), lang)
         caps = capabilities.prompt_block(capabilities.detect(self))
-        if friend.is_chitchat(text):
-            return self.assistant.chat(list(hist), lang, extra=caps)
+        if friend.is_chitchat(text):          # small talk: a greeting is not a claim, so no confidence line
+            return friend.strip_conf_line(self.assistant.chat(list(hist), lang, extra=caps))
         intent = self.assistant.classify(text)
         lang = reply_lang(text, hint=lang_hint or intent.lang)
         if intent.kind == "claim":
