@@ -25,6 +25,7 @@ import httpx
 
 from . import clock as dateclock
 from .calibration import HARD_CAP
+from .cutoff import PROMPT_RULE as CUTOFF_RULE
 from .retry import RetryableError, with_retries
 
 log = logging.getLogger(__name__)
@@ -43,7 +44,7 @@ SYSTEM_PROMPT = (
     "Answer idk when NO record could settle the statement: an exact count at one precise moment that nobody "
     "recorded, a property of something that does not exist (an invented element, book, person or place), a figure "
     "for a future date, or a private detail no public source holds. Saying no to such a statement is a claim "
-    "without evidence; idk is the honest answer there."
+    "without evidence; idk is the honest answer there. " + CUTOFF_RULE
 )
 
 
@@ -57,7 +58,7 @@ CRITIC_PROMPT = (
     '{"answer": "yes" | "no" | "idk", "confidence": <number between 0.5 and 1.0>, "rationale": "<main doubt, one sentence>"}. '
     "confidence is the probability the final answer is correct; lower it if you found a real doubt, "
     "keep it if you found none. Choose idk if you truly cannot tell, or if no record could settle the statement "
-    "(an unrecorded exact count, something that does not exist, a future figure, a private detail)."
+    "(an unrecorded exact count, something that does not exist, a future figure, a private detail). " + CUTOFF_RULE
 )
 
 

@@ -135,7 +135,8 @@ def build_cognition(model: Model, memory: Memory | None, *, critique: bool = Tru
                         risky_cap=risky_cap, idk_threshold=idk_threshold, min_n=min_n,
                         cited_cap=cited_cap, memory_cap=memory_cap, tool_cap=tool_verified_cap,
                         source_url=(s.get("source") or {}).get("resolution_url", ""))
-        return {"final": {"answer": d.answer, "confidence": d.confidence, "trace": d.trace, "status": d.status},
+        return {"final": {"answer": d.answer, "confidence": d.confidence, "trace": d.trace, "status": d.status,
+                          "reason": d.reason},
                 "first_source": src, "failures": list(s.get("failures", [])) + d.failures}
 
     g = StateGraph(Thought)

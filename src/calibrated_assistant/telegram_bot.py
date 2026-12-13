@@ -48,6 +48,7 @@ import httpx
 
 from . import AGENT_NAME, DISPLAY_NAME
 from . import calibration
+from . import cutoff
 from .brain import build_cognition
 from .mcp_client import ToolNotAllowed
 from .retry import RetryableError
@@ -809,7 +810,8 @@ class Assistant:
         fn = getattr(self.model, "converse", None)
         if fn is None:
             return TEXT[lang]["no_model"]
-        return calibration.cap_text(fn(friend.SIMPLE_SYSTEM + extra, history).strip())   # no «0.99» in the text
+        raw = fn(friend.SIMPLE_SYSTEM + extra, history).strip()
+        return cutoff.chat_postcheck(calibration.cap_text(raw), lang)   # no «0.99» in the text; no flat denial of the new
 
     def judge(self, statement: str) -> dict:
         return self._brain().invoke({"statement": statement})
