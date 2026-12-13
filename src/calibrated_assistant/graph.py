@@ -26,13 +26,14 @@ from langgraph.graph import END, START, StateGraph
 
 from . import DISPLAY_NAME
 from .brain import build_cognition
+from .calibration import FLOOR, HARD_CAP
 from .mcp_client import McpClient
 from .memory import Memory
 from .models import Model
 from .reflect import reflect as reflect_fn
 
 log = logging.getLogger(__name__)
-CLAMP_LO, CLAMP_HI = 0.02, 0.98  # defaults; the real values come from config.toml
+CLAMP_LO, CLAMP_HI = FLOOR, HARD_CAP  # 0.05 / 0.95; config.toml may tighten, never loosen
 REQUIRED_TOOLS = {"mizan_try", "mizan_status"}
 
 
@@ -52,7 +53,7 @@ class State(TypedDict, total=False):
 def to_probability(answer: str, confidence: float, lo: float = CLAMP_LO, hi: float = CLAMP_HI) -> float:
     """'yes' at 90% -> p(true)=0.90. 'no' at 90% -> 0.10. 'idk' -> 0.5. Clamped so one miss can't cost everything."""
     p = confidence if answer == "yes" else (1.0 - confidence) if answer == "no" else 0.5
-    return min(hi, max(lo, p))
+    return min(hi, HARD_CAP, max(lo, FLOOR, p))
 
 
 def build_graph(mcp: McpClient, model: Model, memory: Memory | None = None, *,

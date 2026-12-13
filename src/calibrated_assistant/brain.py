@@ -56,7 +56,7 @@ class Thought(TypedDict, total=False):
 
 def build_cognition(model: Model, memory: Memory | None, *, critique: bool = True, risky_cap: float = 0.95,
                     idk_threshold: float = 0.55, min_n: int = 5, recall_exact: bool = False,
-                    cited_cap: float = 0.90, memory_cap: float = 0.80, tool_verified_cap: float = 0.98,
+                    cited_cap: float = 0.90, memory_cap: float = 0.80, tool_verified_cap: float = 0.95,
                     fetcher_factory=PublicFetcher, now=None):
     # keep rich objects out of the (JSON-saved) state: closures hold them
     objs: dict = {}

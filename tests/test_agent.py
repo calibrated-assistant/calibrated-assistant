@@ -35,7 +35,7 @@ def test_to_probability():
     assert to_probability("yes", 0.9) == 0.9
     assert to_probability("no", 0.9) == pytest.approx(0.1)
     assert to_probability("idk", 0.9) == 0.5
-    assert to_probability("yes", 1.0) == 0.98 and to_probability("no", 1.0) == 0.02
+    assert to_probability("yes", 1.0) == 0.95 and to_probability("no", 1.0) == 0.05   # hard band 0.05..0.95
 
 
 def test_parse_answer():

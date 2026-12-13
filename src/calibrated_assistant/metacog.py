@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .calibration import HARD_CAP
 from .memory import Memory
 from .models import Answer, Model
 from .percept import Percept
@@ -39,7 +40,7 @@ class Decision:
 # Evidence caps (v1.1): confidence never exceeds the cap that matches how the answer was produced.
 CITED_CAP = 0.90      # a cited public source (Wikipedia, CoinGecko, npm, ECB, ...): the source is named
 MEMORY_CAP = 0.80     # the model's own memory, with no source behind it
-TOOL_CAP = 0.98       # a verified computation can still misread the question; 1.0 on a wrong answer is the worst score
+TOOL_CAP = HARD_CAP   # 0.95: a verified computation can still misread the question; never above the hard cap
 # The IDK threshold stays 0.55 (config). The wording/forecast ceiling (risky_cap, default 0.95) is kept but
 # is looser than the cited and memory caps, so it does not bind unless those caps are raised.
 
@@ -73,6 +74,18 @@ def metacognize(percept: Percept, first: Answer, *, source: str, model: Model, m
                 tool_cap: float = TOOL_CAP) -> Decision:
     if soft_cap is not None:
         memory_cap = soft_cap          # older callers passed soft_cap for the no-source case
+    d = _metacognize(percept, first, source=source, model=model, memory=memory, critique=critique,
+                     risky_cap=risky_cap, idk_threshold=idk_threshold, min_n=min_n, source_url=source_url,
+                     cited_cap=cited_cap, memory_cap=memory_cap, tool_cap=tool_cap)
+    if d.answer in ("yes", "no") and d.confidence > HARD_CAP:          # hard cap, whatever the path or settings
+        d.trace.append(f"hard cap: {d.confidence:.2f} capped to {HARD_CAP:.2f}")
+        d.confidence = HARD_CAP
+    return d
+
+
+def _metacognize(percept: Percept, first: Answer, *, source: str, model: Model, memory: Memory | None,
+                 critique: bool, risky_cap: float, idk_threshold: float, min_n: int, source_url: str,
+                 cited_cap: float, memory_cap: float, tool_cap: float) -> Decision:
     if getattr(first, "status", None) == "error_after_retries":
         d = Decision(first.answer or "", first.confidence or 0.0,
                      [f"error_after_retries: the model failed after every retry (not an IDK)"],
