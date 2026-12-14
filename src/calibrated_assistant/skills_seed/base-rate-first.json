@@ -1,0 +1,13 @@
+{
+ "name": "base-rate-first",
+ "problem": "Estimating the chance that a count or value crosses a threshold on a future day (earthquakes, downloads, commits, exchange rates, temperatures).",
+ "steps": [
+  "Collect the same measure for comparable past days: the last 14-28 days, and the same weekday when the measure has a weekly pattern (downloads, commits).",
+  "Count how often the past days met the threshold: that share is the base rate.",
+  "Adjust only for a reason you can name and check: a trend, a holiday, a weekend, a known event, a forecast for weather.",
+  "Keep the adjustment small unless the evidence is strong; write the base rate and each adjustment next to the answer.",
+  "With fewer than 7 comparable days, widen the uncertainty and lean towards IDK."
+ ],
+ "code": "past = [14, 19, 12, 17, 22, 15, 13, 18, 16, 11, 20, 14, 15, 17]\nthreshold = 16\nbase = sum(v >= threshold for v in past) / len(past)\nprint('base rate', round(base, 2))\n",
+ "tags": ["forecast", "base-rate", "mizan"]
+}

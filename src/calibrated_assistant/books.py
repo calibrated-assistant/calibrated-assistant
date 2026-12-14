@@ -14,7 +14,7 @@ What a question does
 
 Limits (all visible and tested)
   * Telegram's bot-API file cap is 20 MiB; anything larger is refused before a download is attempted.
-  * A book after extraction may be at most 2 million characters; a library at most 40 books / 8 million
+  * A book after extraction may be at most 2 million characters; a library at most 60 books / 12 million
     characters in total. A scanned PDF with no text layer is refused with a clear message.
 """
 from __future__ import annotations
@@ -40,7 +40,7 @@ log_name = "calibrated_assistant.books"
 
 TELEGRAM_MAX_BYTES = 20 * 1024 * 1024
 MAX_EXTRACTED_CHARS = 2_000_000
-MAX_BOOKS, MAX_LIBRARY_CHARS = 40, 8_000_000
+MAX_BOOKS, MAX_LIBRARY_CHARS = 60, 12_000_000
 CHUNK_CHARS, CHUNK_OVERLAP = 1200, 200
 TOP_K, MAX_CONTEXT_CHARS = 6, 5500
 SUPPORTED = (".pdf", ".txt", ".md", ".markdown", ".epub")

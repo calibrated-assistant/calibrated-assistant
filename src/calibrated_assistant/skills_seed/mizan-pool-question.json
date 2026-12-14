@@ -1,0 +1,14 @@
+{
+ "name": "mizan-pool-question",
+ "problem": "Answering one question from the Mizan daily pool (yes / no / IDK with a confidence) so that the answer is honest and well calibrated.",
+ "steps": [
+  "Read the question, its resolution rule and its resolution source in full; the rule decides, not the question's wording.",
+  "Note the threshold, the comparison (>= or <), the exact time window and time zone, and when the question closes.",
+  "Fetch the newest public data from the named source family (GET only, allowlisted hosts); save every fetch with the answer.",
+  "Build a base rate from comparable past days first (see base-rate-first), then estimate how far the threshold is from today's level (see threshold-distance-probability).",
+  "Turn the estimate into p_yes; answer yes if p_yes >= 0.55, no if p_yes <= 0.45, else IDK.",
+  "If the source cannot be read, the data is stale, or the rule has a VOID path you cannot judge, answer IDK and say what is missing.",
+  "Never go above 0.95; never send anything to Mizan unless Allan has approved submissions in writing."
+ ],
+ "tags": ["mizan", "forecast", "calibration", "pool", "idk"]
+}
