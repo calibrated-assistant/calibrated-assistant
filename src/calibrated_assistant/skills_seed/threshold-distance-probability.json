@@ -1,0 +1,13 @@
+{
+ "name": "threshold-distance-probability",
+ "problem": "Turning the gap between a recent level and a numeric threshold into a probability, instead of guessing a confidence.",
+ "steps": [
+  "Take a recent centre (mean or last value) and the typical day-to-day spread (standard deviation of past values or of daily changes).",
+  "Measure the gap: z = (threshold - centre) / spread; for counts use the past distribution directly when it is short.",
+  "P(value >= threshold) = 1 - NormalDist().cdf(z); use a fatter tail (Student t) when there are few days or big jumps.",
+  "Check the result against the base rate; if the two disagree a lot, explain why or answer IDK.",
+  "Round the confidence to two decimals and cap it at 0.95."
+ ],
+ "code": "from statistics import NormalDist, mean, stdev\npast = [174.1, 174.6, 173.9, 174.4, 174.8, 174.2, 174.5]\nthreshold = 174.34\nz = (threshold - mean(past)) / stdev(past)\np_yes = 1 - NormalDist().cdf(z)\nprint('p_yes', round(min(max(p_yes, 0.05), 0.95), 2))\n",
+ "tags": ["forecast", "probability", "calibration", "mizan"]
+}
