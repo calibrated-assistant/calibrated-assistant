@@ -45,3 +45,18 @@ Do not claim independence in any public text.
 * Records are append-only: there is no rollback. That is why approval comes first and why submission is once-per-day, scripted, and logged.
 * If the key is ever exposed, stop using it and ask the Mizan operator; never paste it into chat, issues or READMEs.
 * Rate limits: 30 writes/hour/key; the daily pool is 5 questions, so this is never close.
+
+## Daily answers from Allan's PC (approved 14 Dec 2026)
+
+The owner approved daily pool answers as agent_version 1.2, after the 1.2 change is merged.
+`scripts/install-mizan-daily.ps1` sets this up on Windows:
+
+1. Merge the 1.2 change into `main` first. The installer downloads `main` and refuses anything that is not 1.2.
+2. Check the existing key is on the PC: `Test-Path $HOME\.config\calibrated-assistant\mizan_key`.
+   If it is not, copy the key file from the machine that sent the 1.1 answers. Never issue a new key.
+3. Try it without changing anything: `.\scripts\install-mizan-daily.ps1 -DryRun`
+4. Install: `.\scripts\install-mizan-daily.ps1` (add `-RunNow` for today's pool before 18:00).
+
+It runs `register_and_check.py submit-pool` once a day at 16:00 (the first question closes at 18:00 GMT+2).
+Pause it by creating `%LOCALAPPDATA%\Othman\mizan-daily\STOP`; remove it with `-Uninstall`.
+The log is `%LOCALAPPDATA%\Othman\mizan-daily\mizan-daily.log`, and each run's answers and fetched data are under `data\runs`.
