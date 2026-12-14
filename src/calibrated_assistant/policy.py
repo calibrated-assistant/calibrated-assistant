@@ -138,5 +138,5 @@ def check_action(action: str, *, owner_clicked: bool = False, by: str = "othman"
 
 # ------------------------------------------------------------------ 3. boundaries for new capabilities
 
-VERSION_LOCK = "1.1"                       # the package version Mizan sees; changes only with the owner's approval
+VERSION_LOCK = "1.2"                       # the package version Mizan sees; changes only with the owner's approval
 MIZAN_MODULES = frozenset({"mcp_client", "pool"})   # new capabilities must not import these

@@ -247,5 +247,5 @@ def test_every_request_is_logged_without_secrets(runner, work, tmp_path):
 def test_version_and_calibration_untouched():
     from calibrated_assistant import __version__, policy
     from calibrated_assistant.config import Config
-    assert __version__ == policy.VERSION_LOCK == "1.1"
+    assert __version__ == policy.VERSION_LOCK == "1.2"
     assert (Config().idk_threshold, Config().risky_cap) == (0.55, 0.95)
