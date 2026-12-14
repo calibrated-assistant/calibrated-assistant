@@ -55,8 +55,18 @@ The owner approved daily pool answers as agent_version 1.2, after the 1.2 change
 2. Check the existing key is on the PC: `Test-Path $HOME\.config\calibrated-assistant\mizan_key`.
    If it is not, copy the key file from the machine that sent the 1.1 answers. Never issue a new key.
 3. Try it without changing anything: `.\scripts\install-mizan-daily.ps1 -DryRun`
-4. Install: `.\scripts\install-mizan-daily.ps1` (add `-RunNow` for today's pool before 18:00).
+4. Install: `.\scripts\install-mizan-daily.ps1` (add `-LogonMode S4U` from an elevated PowerShell to run while logged off).
 
-It runs `register_and_check.py submit-pool` once a day at 16:00 (the first question closes at 18:00 GMT+2).
+The task runs `scripts/mizan_daily.py` every hour from 09:00 to 13:00 Jerusalem (trigger times converted to the PC's
+clock zone; a GMT PC gets 07:00-11:00 in winter). The script decides in Asia/Jerusalem time, never from the PC zone:
+send_at = 10:00 Jerusalem, or 2 hours before the earliest open question that closes before 12:00 Jerusalem. Earlier
+runs log `WAIT`; after the server accepts the answers a per-day marker (`sent-YYYY-MM-DD.json`) stops later runs; a
+question that is closed or closes within 10 minutes is never sent. Answers go to `POST /v1/check` and every attempt is
+one log line: `SEND <iso-time> status=<http> agent_id=<id> question_id=<qid> response=<json>` (key-like values
+redacted; full record under `runs/`). If the server rejects an answer, or nothing was sent by 13:00 Jerusalem, one line
+goes to the owner on Telegram (direct Bot API `sendMessage`, at most once a day; the Telegram bot stays off).
+The task wakes the PC and runs after a missed start. `-LogonMode S4U` (elevated PowerShell) runs it whether or not the
+user is logged on, with the secrets also stored under machine-scope DPAPI. To prove the task works without sending,
+create `DRYRUN-ONCE` in the install folder and start the task.
 Pause it by creating `%LOCALAPPDATA%\Othman\mizan-daily\STOP`; remove it with `-Uninstall`.
 The log is `%LOCALAPPDATA%\Othman\mizan-daily\mizan-daily.log`, and each run's answers and fetched data are under `data\runs`.
