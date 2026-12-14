@@ -4,6 +4,13 @@
 written approval first.** In code, `mizan_check` and `mizan_issue_key` are blocked by an allowlist; the only way to use them is
 `scripts/register_and_check.py`, which refuses to do anything unless `--execute`, an env guard and an `--approval-ref` are all given.
 
+## Status, 14 Dec 2026 (read from the public passport `calibrated-assistant`)
+* Version 0.2.0: 10 pool answers (4-5 Dec), 7 resolved, 4 answered, Brier 0.347, one wrong answer at high confidence.
+* Version 1.1: 5 pool answers (7 Dec), all resolved, 3 answered (2 right), Brier 0.182, no high-confidence mistakes. Nothing sent since 7 Dec.
+* Fixes 1-6 (PRs 12-18) changed how answers are made after 7 Dec, so the package moves to **1.2**: Mizan keeps one record per
+  `agent_version`, and a new version keeps the new answers apart from the 1.1 record. The owner approved this bump on 14 Dec.
+* Mizan counts this agent as QANTS-operated, not external. Daily submissions under 1.2 still need the owner's separate written approval.
+
 ## What is already done (no approval needed, all public/read-only or practice)
 * Read `tools/list`; used only `mizan_status` (read-only) and `mizan_try` (practice, no key, not the ledger).
 * 3 practice submissions exist (see `docs/PRACTICE_REPORT.md`); practice is "not a rating".
