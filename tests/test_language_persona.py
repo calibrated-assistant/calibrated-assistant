@@ -66,7 +66,8 @@ def test_his_message_gets_an_arabic_reply_even_when_router_says_en_and_model_ans
     m = EnglishLlm()
     bot, api, _ = make_bot(tmp_path, model=m)
     bot.handle_update(upd(1, OWNER, T300))
-    assert _last(api) == ARABIC_REPLY and not friend.text_lang(_last(api)) == "en"
+    # translated to Arabic, and the confidence badge survives the translation (19 Dec 2026: it used to be dropped)
+    assert _last(api) == ARABIC_REPLY + "\n\n⚖️ ثقة 50٪" and not friend.text_lang(_last(api)) == "en"
     assert "Arabic script" in m.systems[0]                       # the chat prompt itself demands Arabic first
 
 

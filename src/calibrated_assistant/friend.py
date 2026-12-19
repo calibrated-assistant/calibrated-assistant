@@ -364,24 +364,50 @@ def titles_to_allowed(titles) -> set[str]:
     return out
 
 
+# the library footer «(ثقة 75٪) · من: …» and the chat badge «⚖️ ثقة 70٪» are computed, never re-written by a model
+_FOOTER = re.compile(r"\n*[ \t]*(?:\((?:ما بعرف · )?ثقة \d{1,3}٪\)(?: · من: [^\n]*)?|⚖️ (?:ثقة \d{1,3}٪|Confidence \d{1,3}%))[ \t]*$")
+_STRUCTURE = re.compile(r"^\s*(?:#{1,4} |[-*•] |\d{1,2}[.)] |>)", re.M)
+
+
+def _split_footer(text: str) -> tuple[str, str]:
+    m = _FOOTER.search(text or "")
+    return (text[: m.start()], text[m.start():]) if m else (text, "")
+
+
+def is_structured_text(text: str) -> bool:
+    """Headings, bullets or a numbered list on at least two lines."""
+    return len(_STRUCTURE.findall(text or "")) >= 2
+
+
 def enforce_arabic(model, text: str, allowed: set[str] | None = None, *, lang: str = "ar") -> str:
-    """The final reply MUST be Arabic (Levantine). If it is mostly Latin, translate it once with the model under a strict
-    instruction; if that still is not Arabic, use a short fixed Arabic sentence. Names like ReAct stay Latin."""
+    """The final reply MUST be Arabic (Levantine). If it is mostly Latin, translate it with the model under a strict
+    instruction (one retry); if that still is not Arabic, use a short fixed Arabic sentence. Names like ReAct stay Latin.
+
+    19 Dec 2026: the translation used to say «at most 5 lines, no headings», which cut a structured review to two
+    bullets, and it re-wrote the confidence footer. Now the footer is set aside and re-attached unchanged, the
+    translation keeps every heading, bullet and item, and a structured answer whose translation fails is sent as
+    it is rather than replaced by the fixed sentence (losing the whole answer is worse than a mixed-language one)."""
     if lang != "ar" or not (text or "").strip() or is_mostly_arabic(text, allowed):
         return text
+    body, footer = _split_footer(text)
+    structured = is_structured_text(body)
     fn = getattr(model, "converse", None)
     if fn is not None:
+        shape = ("Keep EXACTLY the same structure: every heading, bullet, number, line break and item stays, "
+                 "nothing is dropped or merged; keep Markdown markers (##, -, 1.) as they are."
+                 if structured else "Keep it short (at most 5 lines), friendly, no headings.")
         strict = ("Translate the text below into natural Levantine (Palestinian) colloquial Arabic, written in Arabic "
                   "script. The output MUST be Arabic: translate every English sentence and word, except proper names "
-                  "of papers, products and models (like ReAct, MemGPT, LLM) which stay in Latin letters. Keep it short "
-                  "(at most 5 lines), friendly, no headings. Output only the Arabic text.\n\n" + text[:3500])
+                  "of papers, products and models (like ReAct, MemGPT, LLM) and code identifiers, which stay in Latin "
+                  "letters. " + shape + " Output only the Arabic text.\n\n" + body[:3500])
         for _ in range(2):
             try:
                 out = fn(SIMPLE_SYSTEM, [{"role": "user", "content": strict}]).strip()
             except Exception:
                 break
             if out and is_mostly_arabic(out, allowed):
-                return out
+                return (out + footer).strip()
             strict = "Your answer was not Arabic enough. Write ONLY in Arabic script now. " + strict
-            break
+    if structured:
+        return text
     return ARABIC_FALLBACK
