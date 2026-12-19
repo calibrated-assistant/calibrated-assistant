@@ -64,6 +64,7 @@ from .pool import answer_pool, redact as redact_mizan
 from .telegram_bot import PASSPORT_URL, ReadOnlyMcp, RedactingFilter, scrub
 from .books import REAL_SOURCE_KINDS, BookError, DuplicateText, Hit, Library, format_book_answer, grounded_answer
 from .retrieve import search_knowledge, reply_lang
+from .rephrase import AnswerMemory, is_redo, rephrase
 from .notes import AuditLog, NoteError, Notes, note_basis, refuse_secrets
 from .sync import build_sync, safe_call, safe_pull
 from .paths import PathError, app_data_dir, books_dir, ensure_dir, notes_path, resolve_under, sources_dir, audit_path, tasks_path
@@ -342,6 +343,7 @@ class OthmanService:
         self.sync = sync   # optional shared store (OTHMAN_SYNC); None = local only
         self.tasks = tasks  # optional TaskStore; the box worker executes, this side only queues and reads
         self._pool_cache: tuple[float, dict] | None = None
+        self._last_answer = AnswerMemory()   # last source answer, for «أعد بالقالب» without a new search
         self._pool_lock = threading.Lock()
 
     def _brain(self):
@@ -355,6 +357,16 @@ class OthmanService:
         if not isinstance(st, str) or not (5 <= len(st.strip()) <= MAX_STATEMENT):
             raise ToolError(f"statement must be a string of 5-{MAX_STATEMENT} characters")
         st = st.strip()
+        if is_redo(st):                       # re-write the last source answer from the same excerpts
+            last = self._last_answer.get("owner")
+            if last is not None:
+                result = rephrase(self.model, last, st, threshold=self.cfg.idk_threshold, cap=self.cfg.risky_cap)
+                if not result.idk:
+                    self._last_answer.put("owner", last.question, last.hits, last.lang, result.answer)
+                out = self._source_reply(last.question, result, last.hits, last.lang)
+                out["rephrased"] = True
+                out["searched"] = False
+                return out
         safe_pull(self.sync)
         sourced = self._from_sources(st)
         if sourced is not None:
@@ -384,6 +396,11 @@ class OthmanService:
         lang = reply_lang(question)
         result = grounded_answer(self.model, question, used, threshold=self.cfg.idk_threshold,
                                  cap=self.cfg.risky_cap, lang=lang)
+        if not result.idk:
+            self._last_answer.put("owner", question, result.hits or used, lang, result.answer)
+        return self._source_reply(question, result, used, lang)
+
+    def _source_reply(self, question: str, result, used, lang: str) -> dict:
         titles = {b.id: b.title for b in (self.library.list() if self.library else [])}
         for h in used:
             if str(h.book_id).startswith("note:"):

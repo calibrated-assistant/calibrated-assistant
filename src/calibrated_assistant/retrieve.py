@@ -9,8 +9,10 @@ from __future__ import annotations
 import json
 import logging
 import re
+import weakref
 
 from .books import Hit, Library, tokens
+from .ranking import MIN_TITLE_OVERLAP, is_lesson, title_boost, title_overlap
 
 
 from .friend import detect_lang, reply_lang  # noqa: E402,F401  (Arabic unless a full English sentence)
@@ -31,8 +33,8 @@ _GLOSSARY = {
 }
 
 EXPAND_PROMPT = (
-    "Turn the user's question into English search keywords for a local library of research papers "
-    "about AI agents. Keep every proper noun, acronym and arXiv id exactly as written "
+    "Turn the user's question into English search keywords for a local library of lessons, notes, books and "
+    "research papers (most of it in English). Keep every proper noun, acronym, code name and arXiv id exactly as written "
     "(e.g. MemGPT, ReAct, 2310.08560). Translate the rest into a few English search terms. "
     "Reply with ONLY a JSON object: "
     '{"english":"<short English query>","keywords":["MemGPT","memory"]}.'
@@ -77,6 +79,58 @@ def _glossary_english(question: str) -> str:
     return " ".join(w for w in words if w)
 
 
+# Hybrid search: an Arabic question is ALSO searched with its English translation, and the two result lists are
+# fused. Translations are cached per question, so the same question (or a re-ask) costs one model call at most.
+_TRANSLATION_CACHE: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()   # model -> {question: (en, kws)}
+_TRANSLATION_CACHE_MAX = 256
+FUSION_BONUS = 1.0          # a passage found by BOTH the Arabic and the English query gets up to this much extra
+ENGLISH_SHARE = 3           # at least k // ENGLISH_SHARE slots go to the best English-only hits
+
+
+def _llm_english(question: str, model) -> tuple[str, str]:
+    """(english, keywords) from the model, or ("", "") on any problem. Cached."""
+    fn = getattr(model, "complete_json", None) if model is not None else None
+    if fn is None:
+        return "", ""
+    key = " ".join((question or "").split()).casefold()
+    try:
+        cache = _TRANSLATION_CACHE.setdefault(model, {})
+    except TypeError:                     # a model object that cannot be weakly referenced: no cache
+        cache = {}
+    if key in cache:
+        return cache[key]
+    try:
+        raw = fn(EXPAND_PROMPT, question, max_tokens=200, temperature=0)
+        m = re.search(r"\{.*\}", raw or "", re.S)
+        obj = json.loads(m.group(0)) if m else {}
+        english = " ".join(str(obj.get("english") or "").split())
+        kws = obj.get("keywords") or []
+        keywords = " ".join(str(x) for x in kws if str(x).strip()) if isinstance(kws, list) else ""
+    except Exception as e:
+        log.info("query expansion fell back (%s)", type(e).__name__)
+        return "", ""
+    if len(cache) >= _TRANSLATION_CACHE_MAX:
+        cache.pop(next(iter(cache)))
+    cache[key] = (english, keywords)
+    return english, keywords
+
+
+def english_queries(question: str, model=None) -> list[str]:
+    """The English side of the hybrid search: entity/glossary English plus the model's translation (Arabic only)."""
+    q = (question or "").strip()
+    if not q or detect_lang(q) != "ar":
+        return []
+    out: list[str] = []
+    ents = extract_entities(q)
+    gloss = _glossary_english(q)
+    english, keywords = _llm_english(q, model)
+    for s in (english, keywords, (" ".join(ents) + " " + gloss).strip() if gloss else ""):
+        s = " ".join((s or "").split())
+        if s and s.casefold() not in {x.casefold() for x in out}:
+            out.append(s)
+    return out
+
+
 def expand_queries(question: str, model=None) -> list[str]:
     """[original, latin/ids, glossary English, optional LLM English] — unique, original first."""
     q = (question or "").strip()
@@ -95,19 +149,11 @@ def expand_queries(question: str, model=None) -> list[str]:
     gloss = _glossary_english(q)
     if gloss:
         add((" ".join(ents) + " " + gloss).strip())
-    fn = getattr(model, "complete_json", None) if model is not None else None
     # English questions already match the (English) library; only spend an LLM call for Arabic wording
-    if fn is not None and q and detect_lang(q) == "ar":
-        try:
-            raw = fn(EXPAND_PROMPT, q, max_tokens=200, temperature=0)
-            m = re.search(r"\{.*\}", raw or "", re.S)
-            obj = json.loads(m.group(0)) if m else {}
-            add(str(obj.get("english") or ""))
-            kws = obj.get("keywords") or []
-            if isinstance(kws, list):
-                add(" ".join(str(x) for x in kws if str(x).strip()))
-        except Exception as e:
-            log.info("query expansion fell back (%s)", type(e).__name__)
+    if q and detect_lang(q) == "ar":
+        english, keywords = _llm_english(q, model)
+        add(english)
+        add(keywords)
     return out or [q]
 
 
@@ -190,14 +236,26 @@ def search_knowledge(question: str, *, library: Library | None = None, notes=Non
     def keep(h: Hit, extra: float = 0.0) -> None:
         key = (h.book_id, h.locator)
         score = float(h.score) + extra
+        if not str(h.book_id).startswith("note:"):
+            score += title_boost(h.title, queries)     # a lesson named by the question outranks a book
         cur = merged.get(key)
         if cur is None or score > cur.score:
             merged[key] = Hit(h.book_id, h.title, h.locator, h.text, round(score, 4), h.ordinal,
                               getattr(h, "basis", "file"), getattr(h, "url", ""))
 
+    english = english_queries(question, model)
+    en_keys = {q.casefold() for q in english}
+    found_by: dict[tuple[str, str], dict[str, float]] = {}   # key -> {"ar": best normalised, "en": ...}
+
     if library is not None and library.list():
         for q in queries:
-            for h in library.search(q, k=max(k, 8)):
+            side = "en" if q.casefold() in en_keys else "ar"
+            got = library.search(q, k=max(k, 8))
+            top_q = max((h.score for h in got), default=0.0) or 1.0
+            for h in got:
+                slot = found_by.setdefault((h.book_id, h.locator), {})
+                slot[side] = max(slot.get(side, 0.0), float(h.score) / top_q)
+            for h in got:
                 boost = 5.0 if h.book_id in named else 0.0
                 # a chunk that itself mentions a named entity is better than a generic one
                 if entities and any(e.casefold() in (h.text or "").casefold() or e.casefold() in (h.title or "").casefold()
@@ -211,6 +269,14 @@ def search_knowledge(question: str, *, library: Library | None = None, notes=Non
                 for q in queries[1:] or queries:
                     for h in library.search(q, k=k, book_id=sid):
                         keep(h, 5.0)
+
+    # a lesson whose title the question names is searched on its own too, so it is never missed
+    if library is not None:
+        for b in library.list():
+            if is_lesson(b.title) and title_overlap(b.title, queries) >= MIN_TITLE_OVERLAP:
+                for q in queries:
+                    for h in library.search(q, k=k, book_id=b.id):
+                        keep(h)
 
     if notes is not None and notes.count():
         seen_notes: set[str] = set()
@@ -245,7 +311,26 @@ def search_knowledge(question: str, *, library: Library | None = None, notes=Non
             merged[key] = Hit(src.book_id, src.title, src.locator, src.text, round(base + b, 4), src.ordinal,
                               getattr(src, "basis", "file"), getattr(src, "url", ""))
 
+    # fuse: a passage both the Arabic wording and its English translation found is the strongest evidence
+    for key, sides in found_by.items():
+        if "ar" in sides and "en" in sides and key in merged:
+            h = merged[key]
+            bonus = FUSION_BONUS * min(sides["ar"], sides["en"])
+            merged[key] = Hit(h.book_id, h.title, h.locator, h.text, round(h.score + bonus, 4), h.ordinal,
+                              getattr(h, "basis", "file"), getattr(h, "url", ""))
+
     hits = sorted(merged.values(), key=lambda h: -h.score)
+    # keep a few slots for what ONLY the English translation found: an English lesson must not be crowded out
+    # by passages that merely share Arabic words with the question
+    if english and len(named) < 2:
+        top = hits[:k]
+        en_only = [h for h in hits[k:] if set(found_by.get((h.book_id, h.locator), {})) == {"en"}]
+        room = max(1, k // ENGLISH_SHARE)
+        have = sum(1 for h in top if set(found_by.get((h.book_id, h.locator), {})) == {"en"})
+        extra = en_only[:max(0, room - have)]
+        if extra:
+            keep_n = max(0, k - len(extra))
+            return sorted(top[:keep_n] + extra, key=lambda h: -h.score)
     if len(named) >= 2:
         share = max(1, k // (len(named) + 1))
         picked: list[Hit] = []
