@@ -706,6 +706,9 @@ STRUCTURED_BOOK_PROMPT = (
     "quote. Cite every excerpt you used. Match the user's language (Palestinian/Levantine Arabic or English)."
 )
 STRUCTURED_MAX_CHARS = 2600
+# A summary across sources is a paraphrase, not a quote: its confidence never goes above this (19 Dec 2026:
+# a three-paper summary with a wrong claim in it came back at 92%).
+SUMMARY_CAP = 0.75
 
 
 @dataclass
@@ -790,6 +793,8 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
         return BookAnswer(idk, 0.5, False, citations=cites, hits=hits, idk=True)
     basis_of = {h.book_id: getattr(h, "basis", "file") for h in hits}
     cap = basis_cap([basis_of.get(c["book_id"], "file") for c in cites], cap)
+    if structured or len({c["book_id"] for c in cites}) >= 2:
+        cap = min(cap, SUMMARY_CAP)
     ans = preprint_note([h for h in hits if any(c["book_id"] == h.book_id for c in cites)],
                         ans[:STRUCTURED_MAX_CHARS if structured else 900], lang)
     return BookAnswer(ans, min(conf, cap), True, citations=cites, hits=hits, idk=False, structured=structured)
