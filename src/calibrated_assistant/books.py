@@ -43,6 +43,7 @@ MAX_EXTRACTED_CHARS = 2_000_000
 MAX_BOOKS, MAX_LIBRARY_CHARS = 60, 12_000_000
 CHUNK_CHARS, CHUNK_OVERLAP = 1200, 200
 TOP_K, MAX_CONTEXT_CHARS = 6, 5500
+NARRATIVE_CAP = 0.75     # list / recount / summary answers: an omitted item is invisible to the model
 SUPPORTED = (".pdf", ".txt", ".md", ".markdown", ".epub")
 def _default_root() -> Path:
     try:
@@ -349,8 +350,13 @@ class Chunk:
 
 
 def chunk_pages(pages: list[tuple[str, str]], *, size: int = CHUNK_CHARS, overlap: int = CHUNK_OVERLAP) -> list[tuple[str, str]]:
+    from .chunking import is_structured, structural_chunks
     out: list[tuple[str, str]] = []
     for loc, text in pages:
+        if is_structured(text):           # headings / lists: cut at headings and between list items
+            parts = structural_chunks(text, size=size, overlap=overlap)
+            out += [(f"{loc} #{n}" if len(parts) > 1 else loc, p) for n, p in enumerate(parts, 1)]
+            continue
         t = _WS.sub(" ", text).strip()
         if not t:
             continue
@@ -581,6 +587,35 @@ class Library:
         self._reload()
         return meta
 
+    def rechunk(self, book_id: str | None = None) -> dict[str, int]:
+        """Re-cut stored sources with the current chunker, from the original file kept as <id>.bin.
+        Local only (no sync push, no network). Returns {book_id: new chunk count}; sources whose original
+        file is missing (e.g. received from another device) are skipped."""
+        done: dict[str, int] = {}
+        for meta in self.list():
+            if book_id and meta.id != book_id:
+                continue
+            src = self.root / f"{meta.id}.bin"
+            if not src.exists():
+                continue
+            try:
+                pages, _ = extract(src, meta.filename or f"x.{meta.kind}")
+            except BookError:
+                continue
+            chunks = chunk_pages(pages)
+            if not chunks:
+                continue
+            with self._lock:
+                self._db.execute("DELETE FROM chunks WHERE book_id=?", (meta.id,))
+                self._db.executemany(
+                    "INSERT INTO chunks(book_id,ordinal,locator,text) VALUES(?,?,?,?)",
+                    [(meta.id, i, loc, text) for i, (loc, text) in enumerate(chunks, 1)])
+                self._db.execute("UPDATE books SET chunks=? WHERE id=?", (len(chunks), meta.id))
+                self._db.commit()
+            done[meta.id] = len(chunks)
+        self._reload()
+        return done
+
     def add_text(self, title: str, text: str, *, origin: str = "claude", filename: str = "note.md",
                  source_kind: str = "user_text", source_url: str = "") -> BookMeta:
         """Ingest a titled blob of text as if it were a Markdown file."""
@@ -724,6 +759,8 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
                     lang: str = "ar") -> BookAnswer:
     """Answer `question` using only `hits`. Empty hits or a shy model -> IDK. Never invents."""
     idk = "ما بعرف" if lang == "ar" else "I don't know"
+    from .relevance import relevant_hits
+    hits = relevant_hits(question, hits)     # weak or off-topic passages never reach the answer
     if not hits:
         return BookAnswer(idk, 0.5, False, idk=True)
     from .textclean import dedupe_lines
@@ -772,6 +809,9 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
         return BookAnswer(idk, 0.5, False, citations=cites, hits=hits, idk=True)
     basis_of = {h.book_id: getattr(h, "basis", "file") for h in hits}
     cap = basis_cap([basis_of.get(c["book_id"], "file") for c in cites], cap)
+    from .request_kind import LIST, request_kind
+    if request_kind(question) == LIST:      # a list or summary can silently miss items: never above 0.75
+        cap = min(cap, NARRATIVE_CAP)
     ans = preprint_note([h for h in hits if any(c["book_id"] == h.book_id for c in cites)],
                         dedupe_lines(ans)[:900], lang)
     return BookAnswer(ans, min(conf, cap), True, citations=cites, hits=hits, idk=False)
