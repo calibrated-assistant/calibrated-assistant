@@ -31,8 +31,8 @@ _GLOSSARY = {
 }
 
 EXPAND_PROMPT = (
-    "Turn the user's question into English search keywords for a local library of research papers "
-    "about AI agents. Keep every proper noun, acronym and arXiv id exactly as written "
+    "Turn the user's question into English search keywords for a local library of research papers, "
+    "lessons and project notes (AI agents, the Mizan benchmark, QANTS, trading). Keep every proper noun, acronym and arXiv id exactly as written "
     "(e.g. MemGPT, ReAct, 2310.08560). Translate the rest into a few English search terms. "
     "Reply with ONLY a JSON object: "
     '{"english":"<short English query>","keywords":["MemGPT","memory"]}.'
@@ -123,6 +123,35 @@ def _named_sources(library: Library | None, entities: list[str]) -> set[str]:
     return named
 
 
+# words too common to tell one title from another
+_TITLE_STOP = {"lesson", "درس", "من", "في", "على", "عن", "مع", "the", "and", "for", "of", "to", "in", "on", "dec",
+               "2025", "2026", "شو", "هو", "هي", "كيف", "بدي", "اعمل", "اعملي", "انت"}
+
+
+def _significant(text: str) -> set[str]:
+    from .books import tokens as _tok
+    return {t for t in _tok(text) if len(t) >= 3 and t not in _TITLE_STOP}
+
+
+def _titled_sources(library: Library | None, question: str, *, min_shared: int = 2) -> set[str]:
+    """Sources whose TITLE shares at least two distinctive words with the question.
+
+    Lessons are often titled in Arabic («كود موقع ميزان (2): ... قاعدة الإلغاء») while their body is mixed, and
+    only the first chunk carries the title, so an Arabic question that names the lesson must still reach it
+    (19 Dec 2026: «كود موقع ميزان (2) قاعدة الإلغاء» returned five unrelated chunks and not the lesson)."""
+    if library is None:
+        return set()
+    q = _significant(question)
+    if len(q) < min_shared:
+        return set()
+    out = set()
+    for b in library.list():
+        shared = q & _significant(b.title or "")
+        if len(shared) >= min_shared:
+            out.add(b.id)
+    return out
+
+
 def _note_has_entity(note, entities: list[str]) -> bool:
     if not entities:
         return False
@@ -184,6 +213,7 @@ def search_knowledge(question: str, *, library: Library | None = None, notes=Non
     queries = expand_queries(question, model)
     entities = extract_entities(question)
     named = _named_sources(library, entities)
+    titled = _titled_sources(library, question) - named
 
     merged: dict[tuple[str, str], Hit] = {}
 
@@ -198,7 +228,7 @@ def search_knowledge(question: str, *, library: Library | None = None, notes=Non
     if library is not None and library.list():
         for q in queries:
             for h in library.search(q, k=max(k, 8)):
-                boost = 5.0 if h.book_id in named else 0.0
+                boost = 5.0 if h.book_id in named else (4.0 if h.book_id in titled else 0.0)
                 # a chunk that itself mentions a named entity is better than a generic one
                 if entities and any(e.casefold() in (h.text or "").casefold() or e.casefold() in (h.title or "").casefold()
                                     for e in entities):
@@ -211,6 +241,12 @@ def search_knowledge(question: str, *, library: Library | None = None, notes=Non
                 for q in queries[1:] or queries:
                     for h in library.search(q, k=k, book_id=sid):
                         keep(h, 5.0)
+        # a lesson named by its (Arabic) title: search inside it with every wording, the original first
+        if 1 <= len(titled) <= 3:
+            for sid in titled:
+                for q in queries:
+                    for h in library.search(q, k=k, book_id=sid):
+                        keep(h, 4.0)
 
     if notes is not None and notes.count():
         seen_notes: set[str] = set()
