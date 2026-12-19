@@ -54,6 +54,7 @@ from .context import context_for
 from .brain import build_cognition
 from .mcp_client import ToolNotAllowed
 from .retry import RetryableError
+from .textclean import dedupe_lines
 from .pool import answer_pool, redact as redact_mizan
 from .explore import analyze as run_analysis, format_analysis, format_inspiration, inspire as run_inspiration, parse_inspire_args
 from .webtool import PublicFetcher
@@ -1133,7 +1134,7 @@ class TelegramBot(tg_extras.ExtrasMixin):
         prefix = TEXT[lang]["too_long"].format(n=MAX_INPUT_CHARS) if cut else ""
         hist = self.history.setdefault(cid, deque(maxlen=HISTORY_MESSAGES))
         hist.append({"role": "user", "content": text})
-        reply = self._arabic(self._talk(text, hist, lang, lang_hint), lang)
+        reply = dedupe_lines(self._arabic(self._talk(text, hist, lang, lang_hint), lang))
         hist.append({"role": "assistant", "content": _clip(reply, 800)})
         self._send_answer(cid, prefix + reply, lang, text)
         if self.voice_on.get(cid):
@@ -2116,6 +2117,7 @@ class TelegramBot(tg_extras.ExtrasMixin):
 
     def _send_answer(self, cid: int, text: str, lang: str, question: str) -> None:
         """A normal answer, with «فكّر أعمق» and «اسمعها بالصوت» under it."""
+        text = dedupe_lines(text)                     # never send the same line twice
         key = self._remember(question, text, lang)
         self._out_lang = friend.text_lang(text, self._allowed_names())
         self.api.send_message(cid, text, reply_markup=ui.answer_markup(key=key))
