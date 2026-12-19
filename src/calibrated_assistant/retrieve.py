@@ -11,6 +11,7 @@ import logging
 import re
 
 from .books import Hit, Library, tokens
+from .ranking import MIN_TITLE_OVERLAP, is_lesson, title_boost, title_overlap
 
 
 from .friend import detect_lang, reply_lang  # noqa: E402,F401  (Arabic unless a full English sentence)
@@ -190,6 +191,8 @@ def search_knowledge(question: str, *, library: Library | None = None, notes=Non
     def keep(h: Hit, extra: float = 0.0) -> None:
         key = (h.book_id, h.locator)
         score = float(h.score) + extra
+        if not str(h.book_id).startswith("note:"):
+            score += title_boost(h.title, queries)     # a lesson named by the question outranks a book
         cur = merged.get(key)
         if cur is None or score > cur.score:
             merged[key] = Hit(h.book_id, h.title, h.locator, h.text, round(score, 4), h.ordinal,
@@ -211,6 +214,14 @@ def search_knowledge(question: str, *, library: Library | None = None, notes=Non
                 for q in queries[1:] or queries:
                     for h in library.search(q, k=k, book_id=sid):
                         keep(h, 5.0)
+
+    # a lesson whose title the question names is searched on its own too, so it is never missed
+    if library is not None:
+        for b in library.list():
+            if is_lesson(b.title) and title_overlap(b.title, queries) >= MIN_TITLE_OVERLAP:
+                for q in queries:
+                    for h in library.search(q, k=k, book_id=b.id):
+                        keep(h)
 
     if notes is not None and notes.count():
         seen_notes: set[str] = set()
