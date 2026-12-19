@@ -724,6 +724,8 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
                     lang: str = "ar") -> BookAnswer:
     """Answer `question` using only `hits`. Empty hits or a shy model -> IDK. Never invents."""
     idk = "ما بعرف" if lang == "ar" else "I don't know"
+    from .relevance import relevant_hits
+    hits = relevant_hits(question, hits)     # weak or off-topic passages never reach the answer
     if not hits:
         return BookAnswer(idk, 0.5, False, idk=True)
     budget = MAX_CONTEXT_CHARS
