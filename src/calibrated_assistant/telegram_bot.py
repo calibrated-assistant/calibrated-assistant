@@ -1428,13 +1428,22 @@ class TelegramBot(tg_extras.ExtrasMixin):
     def _try_book_answer(self, question: str, lang: str) -> str | None:
         """A short friendly answer from the library, or None (then he answers from general knowledge and says so)."""
         self._library_missed = False
-        self._sync_pull()
-        hits = self._knowledge_hits(question, min_note_overlap=2)
-        if not hits:
-            return None
-        # a named paper or a linked fact is enough; a weak lexical match on unrelated text is not
-        if not (hits and hits[0].score >= 2.0):
-            return None
+        from .rephrase import LastAnswer, is_rephrase
+        last = getattr(self, "_last_answer", None)
+        if last is None:
+            last = self._last_answer = LastAnswer()
+        if is_rephrase(question) and last.available():
+            # reformat the previous answer from the SAME excerpts; a new search drags in unrelated chunks
+            hits, question = last.hits, last.combined(question)
+        else:
+            self._sync_pull()
+            hits = self._knowledge_hits(question, min_note_overlap=2)
+            if not hits:
+                return None
+            # a named paper or a linked fact is enough; a weak lexical match on unrelated text is not
+            if not (hits and hits[0].score >= 2.0):
+                return None
+            last.remember(question, hits)
         titles = {b.id: b.title for b in (self.library.list() if self.library else [])}
         for h in hits:
             if str(h.book_id).startswith("note:"):
