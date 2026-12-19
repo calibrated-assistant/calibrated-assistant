@@ -349,8 +349,13 @@ class Chunk:
 
 
 def chunk_pages(pages: list[tuple[str, str]], *, size: int = CHUNK_CHARS, overlap: int = CHUNK_OVERLAP) -> list[tuple[str, str]]:
+    from .chunking import is_structured, structural_chunks
     out: list[tuple[str, str]] = []
     for loc, text in pages:
+        if is_structured(text):           # headings / lists: cut at headings and between list items
+            parts = structural_chunks(text, size=size, overlap=overlap)
+            out += [(f"{loc} #{n}" if len(parts) > 1 else loc, p) for n, p in enumerate(parts, 1)]
+            continue
         t = _WS.sub(" ", text).strip()
         if not t:
             continue
@@ -580,6 +585,35 @@ class Library:
             raise
         self._reload()
         return meta
+
+    def rechunk(self, book_id: str | None = None) -> dict[str, int]:
+        """Re-cut stored sources with the current chunker, from the original file kept as <id>.bin.
+        Local only (no sync push, no network). Returns {book_id: new chunk count}; sources whose original
+        file is missing (e.g. received from another device) are skipped."""
+        done: dict[str, int] = {}
+        for meta in self.list():
+            if book_id and meta.id != book_id:
+                continue
+            src = self.root / f"{meta.id}.bin"
+            if not src.exists():
+                continue
+            try:
+                pages, _ = extract(src, meta.filename or f"x.{meta.kind}")
+            except BookError:
+                continue
+            chunks = chunk_pages(pages)
+            if not chunks:
+                continue
+            with self._lock:
+                self._db.execute("DELETE FROM chunks WHERE book_id=?", (meta.id,))
+                self._db.executemany(
+                    "INSERT INTO chunks(book_id,ordinal,locator,text) VALUES(?,?,?,?)",
+                    [(meta.id, i, loc, text) for i, (loc, text) in enumerate(chunks, 1)])
+                self._db.execute("UPDATE books SET chunks=? WHERE id=?", (len(chunks), meta.id))
+                self._db.commit()
+            done[meta.id] = len(chunks)
+        self._reload()
+        return done
 
     def add_text(self, title: str, text: str, *, origin: str = "claude", filename: str = "note.md",
                  source_kind: str = "user_text", source_url: str = "") -> BookMeta:

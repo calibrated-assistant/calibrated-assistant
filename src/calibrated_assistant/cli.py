@@ -265,6 +265,15 @@ def cmd_academy(cfg, a) -> int:
     raise ac.AcademyError(f"unknown academy action {act!r}")
 
 
+def cmd_rechunk(cfg, a) -> int:
+    from .books import Library
+    done = Library().rechunk(a.book_id)
+    for bid, n in done.items():
+        print(f"{bid}: {n} chunks")
+    print(f"re-chunked {len(done)} source(s)")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="calibrated-assistant", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -298,6 +307,9 @@ def main(argv: list[str] | None = None) -> int:
     ac_p.add_argument("--seed", type=int)
     ac_p.add_argument("--source", action="append", help="study: a source id (repeatable)")
     ac_p.set_defaults(fn=cmd_academy)
+    rc = sub.add_parser("rechunk", help="re-cut local library sources at headings and list items (local only)")
+    rc.add_argument("book_id", nargs="?")
+    rc.set_defaults(fn=cmd_rechunk)
     sub.add_parser("telegram", help="Othman as a Telegram bot (long polling, read-only, one paired owner)").set_defaults(fn=cmd_telegram)
     a = p.parse_args(argv)
     _setup_logging(a.verbose)
