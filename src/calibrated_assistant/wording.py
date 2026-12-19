@@ -143,3 +143,21 @@ def pool_question_ar(question: str) -> str:
         if m:
             return fmt(m)
     return "سؤال بصيغة جديدة ما بعرف أترجمها لسا."
+
+
+def dedupe_lines(text: str) -> str:
+    """Drop a line that repeats an earlier one (same words, ignoring spaces, punctuation and diacritics).
+
+    19 Dec 2026: «حالات الإلغاء: القبول الكامل…» came out twice in one answer. Blank lines are kept once."""
+    import re as _re
+    seen, out = set(), []
+    for line in (text or "").splitlines():
+        key = _re.sub(r"[\W_]+", "", _re.sub(r"[\u064b-\u065f\u0670\u0640]", "", line)).casefold()
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        elif out and not out[-1].strip():
+            continue
+        out.append(line)
+    return "\n".join(out).strip()

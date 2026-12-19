@@ -74,6 +74,8 @@ def split_confidence(text: str) -> tuple[str, float | None]:
 def with_confidence(text: str, lang: str = "ar") -> tuple[str, float]:
     """The reply with its confidence as a visible number on the last line, and that confidence (0..1)."""
     body, c = split_confidence(text)
+    from .wording import dedupe_lines
+    body = dedupe_lines(body)
     c = pct_text(NO_ESTIMATE if c is None else c) / 100.0
     return (body + "\n\n" + conf_line(c, lang)).strip(), c
 
@@ -188,8 +190,10 @@ def friendly_book_answer(result, titles: dict[str, str], lang: str = "ar", model
     None when the library did not have enough (the caller then answers from general knowledge, saying so)."""
     if result.idk:
         return None
+    from .wording import dedupe_lines
     # a review / list / summary keeps its sections and bullets; only a plain answer is cut to chat size
-    body = result.answer.strip() if getattr(result, "structured", False) else shorten(model, result.answer)
+    raw = result.answer.strip() if getattr(result, "structured", False) else shorten(model, result.answer)
+    body = dedupe_lines(raw)
     phrase = conf_phrase(result.confidence, "yes")
     if lang == "ar":
         tail = f"({phrase})"
