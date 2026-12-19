@@ -188,13 +188,15 @@ def friendly_book_answer(result, titles: dict[str, str], lang: str = "ar", model
     None when the library did not have enough (the caller then answers from general knowledge, saying so)."""
     if result.idk:
         return None
-    body = shorten(model, result.answer)
+    # a review / list / summary keeps its sections and bullets; only a plain answer is cut to chat size
+    body = result.answer.strip() if getattr(result, "structured", False) else shorten(model, result.answer)
     phrase = conf_phrase(result.confidence, "yes")
     if lang == "ar":
         tail = f"({phrase})"
         names = [titles.get(c["book_id"], "") for c in result.citations]
-        src = source_line(names)
-        return "\n".join(x for x in (body, tail + (" · " + src if src else "")) if x)
+        src = source_line(names, limit=4 if getattr(result, "structured", False) else 2)
+        sep = "\n\n" if getattr(result, "structured", False) else "\n"
+        return sep.join(x for x in (body, tail + (" · " + src if src else "")) if x)
     return body
 
 

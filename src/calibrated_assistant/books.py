@@ -689,6 +689,25 @@ BOOK_ANSWER_PROMPT = (
 )
 
 
+STRUCTURED_BOOK_PROMPT = (
+    "You are Othman (عثمان). You are given excerpts from documents the user uploaded. The user asked for a "
+    "STRUCTURED answer (a review, list, summary or comparison). Use ONLY the excerpts. Reply with ONLY a JSON "
+    'object: {"answer": "<Markdown, under 2500 characters>", "confidence": <number between 0.5 and 1.0>, '
+    '"enough": <true if the excerpts actually contain the answer, else false>, '
+    '"citations": [{"book_id": "...", "locator": "..."}]}. '
+    "FORMAT of the answer field: one section per source, in a logical order, each starting with a line "
+    "«## <short source title>», then at most 3 bullet points «- ...», one idea per bullet. End with «## الخلاصة» "
+    "(or «## Summary» in English): at most 2 lines. Keep different topics in different sections; never mix them "
+    "in one sentence; never repeat a line. "
+    "STRICT: answer only what was asked and ignore excerpts about other topics. If the user names an item "
+    "(«the three cases», «each step») and the excerpts do not contain all of it, write what you found and say "
+    "plainly what is missing; NEVER fill the gap yourself. Never say something «does not exist»; say it is "
+    "«not mentioned in <source>». Never use knowledge from outside the excerpts. Never invent a name, number or "
+    "quote. Cite every excerpt you used. Match the user's language (Palestinian/Levantine Arabic or English)."
+)
+STRUCTURED_MAX_CHARS = 2600
+
+
 @dataclass
 class BookAnswer:
     answer: str
@@ -697,6 +716,7 @@ class BookAnswer:
     citations: list[dict] = field(default_factory=list)
     hits: list[Hit] = field(default_factory=list)
     idk: bool = False
+    structured: bool = False
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -741,8 +761,11 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
     fn = getattr(model, "complete_json", None)
     if fn is None:
         return BookAnswer(idk, 0.5, False, hits=hits, idk=True)
+    from .request_kind import is_structured
+    structured = is_structured(question)
     try:
-        raw = fn(BOOK_ANSWER_PROMPT, user, max_tokens=700)
+        raw = fn(STRUCTURED_BOOK_PROMPT if structured else BOOK_ANSWER_PROMPT, user,
+                 max_tokens=1600 if structured else 700)
         ans, conf, enough, cites = parse_book_answer(raw)
     except Exception:
         return BookAnswer(idk, 0.5, False, hits=hits, idk=True)
@@ -753,7 +776,7 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
                        "ids and locators unchanged. Reply with ONLY the JSON object.",
                        json.dumps({"answer": ans, "confidence": conf, "enough": enough, "citations": cites},
                                   ensure_ascii=False),
-                       max_tokens=700)
+                       max_tokens=1600 if structured else 700)
             a2, c2, e2, ci2 = parse_book_answer(fixed)
             if a2 and _mostly_arabic(a2):
                 ans = a2
@@ -767,8 +790,9 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
         return BookAnswer(idk, 0.5, False, citations=cites, hits=hits, idk=True)
     basis_of = {h.book_id: getattr(h, "basis", "file") for h in hits}
     cap = basis_cap([basis_of.get(c["book_id"], "file") for c in cites], cap)
-    ans = preprint_note([h for h in hits if any(c["book_id"] == h.book_id for c in cites)], ans[:900], lang)
-    return BookAnswer(ans, min(conf, cap), True, citations=cites, hits=hits, idk=False)
+    ans = preprint_note([h for h in hits if any(c["book_id"] == h.book_id for c in cites)],
+                        ans[:STRUCTURED_MAX_CHARS if structured else 900], lang)
+    return BookAnswer(ans, min(conf, cap), True, citations=cites, hits=hits, idk=False, structured=structured)
 
 
 def preprint_note(hits, answer: str, lang: str = "ar") -> str:
