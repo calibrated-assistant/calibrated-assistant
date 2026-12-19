@@ -763,10 +763,15 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
     hits = relevant_hits(question, hits)     # weak or off-topic passages never reach the answer
     if not hits:
         return BookAnswer(idk, 0.5, False, idk=True)
+    from .textclean import dedupe_lines
     budget = MAX_CONTEXT_CHARS
     blocks = []
+    seen_lines: set[str] = set()         # overlapping chunks repeat lines: send each line to the model once
     for h in hits:
-        block = f"[{h.title} | {h.locator} | id={h.book_id}]\n{h.text}"
+        body = dedupe_lines(h.text, seen_lines)
+        if not body.strip():
+            continue
+        block = f"[{h.title} | {h.locator} | id={h.book_id}]\n{body}"
         if sum(len(b) for b in blocks) + len(block) > budget:
             break
         blocks.append(block)
@@ -807,7 +812,8 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
     from .request_kind import LIST, request_kind
     if request_kind(question) == LIST:      # a list or summary can silently miss items: never above 0.75
         cap = min(cap, NARRATIVE_CAP)
-    ans = preprint_note([h for h in hits if any(c["book_id"] == h.book_id for c in cites)], ans[:900], lang)
+    ans = preprint_note([h for h in hits if any(c["book_id"] == h.book_id for c in cites)],
+                        dedupe_lines(ans)[:900], lang)
     return BookAnswer(ans, min(conf, cap), True, citations=cites, hits=hits, idk=False)
 
 
@@ -850,4 +856,5 @@ def format_book_answer(lang: str, result: BookAnswer, titles: dict[str, str] | N
             continue
         seen.add(key)
         lines.append(f"• {titles.get(c['book_id'], c['book_id'])} — {c['locator']}")
-    return "\n".join(lines).strip()
+    from .textclean import dedupe_lines
+    return dedupe_lines("\n".join(lines).strip())
