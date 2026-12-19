@@ -42,8 +42,9 @@ class M:
 
 def test_grounded_answer_sends_overlap_once_and_returns_no_repeats():
     shared = "المصدر مش متاح للتحقق"
-    hits = [Hit("b", "Lesson: x", "#1", "السؤال غامض جدا\n" + shared, 9.0, 1, "file", ""),
-            Hit("b", "Lesson: x", "#2", shared + "\nالوقت خلص قبل الإرسال", 8.0, 2, "file", "")]
+    # each passage names the question's subject (أسباب VOID), so a relevance filter keeps both
+    hits = [Hit("b", "Lesson: x", "#1", "أسباب VOID: السؤال غامض جدا\n" + shared, 9.0, 1, "file", ""),
+            Hit("b", "Lesson: x", "#2", shared + "\nمن أسباب VOID كمان: الوقت خلص قبل الإرسال", 8.0, 2, "file", "")]
     m = M()
     res = grounded_answer(m, "شو أسباب VOID؟", hits, lang="ar")
     assert m.user.count(shared) == 1
