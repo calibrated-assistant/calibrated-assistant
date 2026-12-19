@@ -813,7 +813,9 @@ class Assistant:
         fn = getattr(self.model, "converse", None)
         if fn is None:
             return TEXT[lang]["no_model"]
-        raw = fn(friend.SIMPLE_SYSTEM + friend.CONF_RULE + extra, history).strip()
+        from .request_kind import format_rule, last_user_text
+        shape = format_rule(last_user_text(history))     # sections / steps / verdict when the request asks for them
+        raw = fn(friend.SIMPLE_SYSTEM + shape + friend.CONF_RULE + extra, history).strip()
         text, conf = friend.with_confidence(cutoff.chat_postcheck(calibration.cap_text(raw), lang), lang)
         self.last_confidence = conf               # the number shown on this reply (front-ends may also show a badge)
         return text
