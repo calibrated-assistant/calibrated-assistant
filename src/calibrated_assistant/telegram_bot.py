@@ -67,7 +67,7 @@ from .voice import (LEVANTINE_VOICES, MAX_AUDIO_SECONDS, VoiceError, parse_voice
                     resolve_voice_name, speakable, spoken_command, spoken_version, synthesize, transcribe)
 from . import tasks as taskmod
 from .reasoning import force_mode, route
-from . import friend, tg_extras, ui
+from . import friend, rephrase, tg_extras, ui
 from .ui import MAIN_KEYBOARD
 
 log = logging.getLogger(__name__)
@@ -929,6 +929,8 @@ class TelegramBot(tg_extras.ExtrasMixin):
         self._handler: threading.Thread | None = None
         self._busy_since: float | None = None   # monotonic start of the update being handled
         self._library_missed = False
+        self._last_lib = rephrase.AnswerMemory()     # chat -> last library answer, for «أعد بالقالب» (no new search)
+        self._cur_cid: int | None = None
         self._out_lang = "-"                      # language of the last reply (logged per update, never the content)
         self._late_wall = 0.0                    # wall-clock time of the last «sorry I was asleep»
 
@@ -1089,6 +1091,7 @@ class TelegramBot(tg_extras.ExtrasMixin):
         self.api.send_message(cid, TEXT["ar"]["refuse"])
 
     def _owner_message(self, cid: int, text: str, cmd: str | None, msg: dict, *, lang_hint: str | None = None) -> None:
+        self._cur_cid = cid
         lang = self.lang_pref.get(cid, "ar")
         if msg.get("voice") or msg.get("audio"):
             self._handle_voice(cid, msg, lang)
@@ -1155,6 +1158,10 @@ class TelegramBot(tg_extras.ExtrasMixin):
 
     def _talk(self, text: str, hist, lang: str, lang_hint: str | None) -> str:
         """One mode: a short friendly reply. Calibration (caps, threshold) still runs underneath; the wording is human."""
+        if rephrase.is_redo(text):                 # «أعد بالقالب»: re-write the last library answer, no new search
+            last = self._last_lib.get(self._cur_cid)
+            if last is not None:
+                return self._rephrase(last, text)
         if friend.is_meta(text):
             self._sync_pull()
             if friend.asks_abilities(text):              # «شو بتقدر تعمل؟»: only from the switched-on features
@@ -1445,6 +1452,8 @@ class TelegramBot(tg_extras.ExtrasMixin):
                                  threshold=self.assistant.threshold, cap=self.assistant.cfg.risky_cap, lang=lang)
         out = friend.friendly_book_answer(result, titles, lang, getattr(self.assistant, "model", None))
         self._library_missed = out is None
+        if not result.idk:
+            self._last_lib.put(self._cur_cid, question, result.hits or hits, lang, result.answer)
         return out
 
     def _ask_book(self, question: str, lang: str) -> str:
@@ -1476,7 +1485,21 @@ class TelegramBot(tg_extras.ExtrasMixin):
         lang = reply_lang(question, hint=lang)
         result = grounded_answer(self.assistant.model, question, hits,
                                  threshold=self.assistant.threshold, cap=self.assistant.cfg.risky_cap, lang=lang)
+        if not result.idk:
+            self._last_lib.put(self._cur_cid, question, result.hits or hits, lang, result.answer)
         return format_book_answer(lang, result, titles)
+
+    def _rephrase(self, last, request: str) -> str:
+        """Re-write the last library answer from the same excerpts (no search), with its confidence and sources."""
+        titles = {b.id: b.title for b in (self.library.list() if self.library else [])}
+        for h in last.hits:
+            if str(h.book_id).startswith("note:"):
+                titles[h.book_id] = h.title
+        result = rephrase.rephrase(self.assistant.model, last, request,
+                                   threshold=self.assistant.threshold, cap=self.assistant.cfg.risky_cap)
+        if not result.idk:
+            self._last_lib.put(self._cur_cid, last.question, last.hits, last.lang, result.answer)
+        return format_book_answer(last.lang, result, titles)
 
     def _handle_voice(self, cid: int, msg: dict, lang: str) -> None:
         t = TEXT[lang]
