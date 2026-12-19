@@ -183,12 +183,13 @@ def shorten(model, text: str, max_chars: int = 330) -> str:
     return (cut[: stop + 1] if stop > 120 else shorten(text, max_chars)).strip()
 
 
-def friendly_book_answer(result, titles: dict[str, str], lang: str = "ar", model=None) -> str | None:
+def friendly_book_answer(result, titles: dict[str, str], lang: str = "ar", model=None, kind: str = "fact") -> str | None:
     """A library answer in one short message: the answer, one phrase when it matters, one source line.
-    None when the library did not have enough (the caller then answers from general knowledge, saying so)."""
+    None when the library did not have enough (the caller then answers from general knowledge, saying so).
+    A list, steps or analysis answer keeps its template: shortening it to 4 lines would drop items."""
     if result.idk:
         return None
-    body = shorten(model, result.answer)
+    body = result.answer.strip() if kind in ("list", "steps", "analysis") else shorten(model, result.answer)
     phrase = conf_phrase(result.confidence, "yes")
     if lang == "ar":
         tail = f"({phrase})"

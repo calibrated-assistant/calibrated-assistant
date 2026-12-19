@@ -68,6 +68,7 @@ from .voice import (LEVANTINE_VOICES, MAX_AUDIO_SECONDS, VoiceError, parse_voice
 from . import tasks as taskmod
 from .reasoning import force_mode, route
 from . import friend, rephrase, tg_extras, ui
+from .templates import template_for
 from .ui import MAIN_KEYBOARD
 
 log = logging.getLogger(__name__)
@@ -1190,7 +1191,8 @@ class TelegramBot(tg_extras.ExtrasMixin):
         book = self._try_book_answer(text, lang)
         if book is not None:
             return book
-        return self.assistant.chat(context_for(hist, text), lang, extra=caps)    # clean context unless a follow-up
+        extra = caps + "\n\n" + template_for(text)[1]      # the answer's shape follows the kind of request
+        return self.assistant.chat(context_for(hist, text), lang, extra=extra)    # clean context unless a follow-up
 
     def _command(self, cid: int, cmd: str, args: list[str], lang: str) -> None:
         t = TEXT[lang]
@@ -1450,7 +1452,8 @@ class TelegramBot(tg_extras.ExtrasMixin):
         lang = reply_lang(question, hint=lang)
         result = grounded_answer(self.assistant.model, question, hits,
                                  threshold=self.assistant.threshold, cap=self.assistant.cfg.risky_cap, lang=lang)
-        out = friend.friendly_book_answer(result, titles, lang, getattr(self.assistant, "model", None))
+        out = friend.friendly_book_answer(result, titles, lang, getattr(self.assistant, "model", None),
+                                          kind=template_for(question)[0])
         self._library_missed = out is None
         if not result.idk:
             self._last_lib.put(self._cur_cid, question, result.hits or hits, lang, result.answer)

@@ -783,8 +783,13 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
     fn = getattr(model, "complete_json", None)
     if fn is None:
         return BookAnswer(idk, 0.5, False, hits=hits, idk=True)
+    from .templates import ANSWER_CHARS, system_with_template, template_for
+    kind, _ = template_for(question)
+    limit = ANSWER_CHARS[kind]
+    system = system_with_template(BOOK_ANSWER_PROMPT.replace("under 700 characters", f"under {limit} characters"),
+                                  question)                 # the answer's shape follows the kind of request
     try:
-        raw = fn(BOOK_ANSWER_PROMPT, user, max_tokens=700)
+        raw = fn(system, user, max_tokens=max(700, limit))
         ans, conf, enough, cites = parse_book_answer(raw)
     except Exception:
         return BookAnswer(idk, 0.5, False, hits=hits, idk=True)
@@ -813,7 +818,7 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
     if request_kind(question) == LIST:      # a list or summary can silently miss items: never above 0.75
         cap = min(cap, NARRATIVE_CAP)
     ans = preprint_note([h for h in hits if any(c["book_id"] == h.book_id for c in cites)],
-                        dedupe_lines(ans)[:900], lang)
+                        dedupe_lines(ans)[:limit + 200], lang)
     return BookAnswer(ans, min(conf, cap), True, citations=cites, hits=hits, idk=False)
 
 
