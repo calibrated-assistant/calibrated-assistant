@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
-from .books import REAL_SOURCE_KINDS, BookError, Hit, basis_cap, _html_text, _html_title
+from .books import NARRATIVE_CAP, REAL_SOURCE_KINDS, BookError, Hit, basis_cap, _html_text, _html_title
 from .retrieve import extract_entities, search_knowledge
 from .retry import RetryableError
 from .tasks import (
@@ -250,7 +250,7 @@ def run_summarize(model, task: Task, ctx: Ctx, *, library, cap: float) -> tuple[
         cov = max(0.5, min(1.0, float(obj.get("coverage"))))
     except (TypeError, ValueError):
         cov = 0.6
-    conf = round(min(cov, basis_cap([b.source_kind or "file"], cap)), 2)
+    conf = round(min(cov, basis_cap([b.source_kind or "file"], cap), NARRATIVE_CAP), 2)   # a summary: max 0.75
     lines = [str(obj.get("summary") or "").strip(), ""]
     lines += [f"• {k}" for k in (obj.get("key_points") or [])[:7] if str(k).strip()]
     lines.append("")

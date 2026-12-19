@@ -43,6 +43,7 @@ MAX_EXTRACTED_CHARS = 2_000_000
 MAX_BOOKS, MAX_LIBRARY_CHARS = 60, 12_000_000
 CHUNK_CHARS, CHUNK_OVERLAP = 1200, 200
 TOP_K, MAX_CONTEXT_CHARS = 6, 5500
+NARRATIVE_CAP = 0.75     # list / recount / summary answers: an omitted item is invisible to the model
 SUPPORTED = (".pdf", ".txt", ".md", ".markdown", ".epub")
 def _default_root() -> Path:
     try:
@@ -803,6 +804,9 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
         return BookAnswer(idk, 0.5, False, citations=cites, hits=hits, idk=True)
     basis_of = {h.book_id: getattr(h, "basis", "file") for h in hits}
     cap = basis_cap([basis_of.get(c["book_id"], "file") for c in cites], cap)
+    from .request_kind import LIST, request_kind
+    if request_kind(question) == LIST:      # a list or summary can silently miss items: never above 0.75
+        cap = min(cap, NARRATIVE_CAP)
     ans = preprint_note([h for h in hits if any(c["book_id"] == h.book_id for c in cites)], ans[:900], lang)
     return BookAnswer(ans, min(conf, cap), True, citations=cites, hits=hits, idk=False)
 
