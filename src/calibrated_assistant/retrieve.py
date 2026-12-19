@@ -169,6 +169,21 @@ def semantic_skills():
         return None
 
 
+# A hit scoring under this share of the best hit is noise for this question (19 Dec 2026: a fraction-simplification
+# lesson and a subset-sum exercise leaked into an answer about Mizan's VOID rule).
+RELEVANCE_RATIO = 0.35
+
+
+def relevance_floor(hits: list[Hit], ratio: float = RELEVANCE_RATIO) -> list[Hit]:
+    """Drop hits far weaker than the best one; the best hit always stays."""
+    if not hits:
+        return hits
+    top = max(h.score for h in hits)
+    if top <= 0:
+        return hits
+    return [h for h in hits if h.score >= ratio * top]
+
+
 def search_knowledge(question: str, *, library: Library | None = None, notes=None,
                      model=None, k: int = 8, min_note_overlap: int = 2, semantic=None) -> list[Hit]:
     """Search sources and remembered facts with the original question and its English expansion.
@@ -252,5 +267,5 @@ def search_knowledge(question: str, *, library: Library | None = None, notes=Non
         for sid in named:
             picked += [h for h in hits if h.book_id == sid][:share]
         rest = [h for h in hits if h not in picked]
-        return sorted(picked + rest[:max(0, k - len(picked))], key=lambda h: -h.score)
-    return hits[:k]
+        return sorted(picked + relevance_floor(rest)[:max(0, k - len(picked))], key=lambda h: -h.score)
+    return relevance_floor(hits[:k])
