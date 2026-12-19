@@ -127,6 +127,14 @@ def cmd_eval(cfg, a) -> int:
     return 0
 
 
+def cmd_rechunk(cfg, a) -> int:
+    """Re-split stored lessons and notes at their Markdown headings (run once after upgrading)."""
+    from .books import Library
+    done = Library().rechunk_all()
+    print(f"re-chunked {len(done)} sources, {sum(done.values())} chunks")
+    return 0
+
+
 def cmd_memory(cfg, a) -> int:
     m = Memory(cfg.memory_path)
     stats = m.all_category_stats()
@@ -281,6 +289,7 @@ def main(argv: list[str] | None = None) -> int:
     e.add_argument("--learn", action="store_true", help="write outcomes into the main long-term memory")
     e.set_defaults(fn=cmd_eval)
     sub.add_parser("memory").set_defaults(fn=cmd_memory)
+    sub.add_parser("rechunk", help="re-split stored lessons at their Markdown headings").set_defaults(fn=cmd_rechunk)
     ig = sub.add_parser("ingest", help="learn from a saved run whose truth is known")
     ig.add_argument("run_dir")
     ig.set_defaults(fn=cmd_ingest)

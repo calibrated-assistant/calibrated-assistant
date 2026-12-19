@@ -163,7 +163,36 @@ def extract(path: Path, filename: str = "") -> tuple[list[tuple[str, str]], str]
     text = text.replace("\x00", "")
     if not text.strip():
         raise BookError("empty")
-    return [("§1", text)], "md" if ext in {".md", ".markdown"} else "txt"
+    kind = "md" if ext in {".md", ".markdown"} else "txt"
+    return markdown_sections(text), kind
+
+
+_HEADING = re.compile(r"^(#{1,3})[ \t]+(.+?)\s*#*\s*$", re.M)
+
+
+def markdown_sections(text: str) -> list[tuple[str, str]]:
+    """Split Markdown at its headings, one (locator, text) per section, each starting with its heading.
+
+    A list under one heading (e.g. the three VOID reasons) then stays inside one chunk instead of being cut in
+    half by a fixed-size window (19 Dec 2026). Each section also carries the document's top title, so a
+    question that names the lesson matches every section. Text with no headings stays one section «§1»."""
+    heads = list(_HEADING.finditer(text or ""))
+    if not heads:
+        return [("§1", text)]
+    top = next((m.group(2).strip() for m in heads if len(m.group(1)) == 1), "")
+    out: list[tuple[str, str]] = []
+    pre = text[: heads[0].start()].strip()
+    if pre:
+        out.append(("§1", pre))
+    for i, m in enumerate(heads):
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
+        body = text[m.start(): end].strip()
+        if len(_HEADING.sub("", body).strip()) == 0 and len(m.group(1)) == 1:
+            continue                                   # a bare title line: it is carried by every section below
+        if top and len(m.group(1)) > 1:
+            body = f"[{top}] {body}"
+        out.append((f"§{len(out) + 1}", body))
+    return out or [("§1", text)]
 
 
 def _pdf(path: Path) -> list[tuple[str, str]]:
@@ -594,6 +623,32 @@ class Library:
             path.write_text(body, encoding="utf-8")
             return self.add(path, path.name, title=title, origin=origin, source_kind=source_kind,
                             source_url=source_url)
+
+    def rechunk(self, book_id: str) -> int:
+        """Re-split a stored Markdown/text source with the current chunker; returns its new chunk count."""
+        meta = self.get(book_id)
+        if meta is None:
+            raise BookError("unknown_book")
+        src = self.root / f"{book_id}.bin"
+        if meta.kind not in ("md", "txt") or not src.exists():
+            return meta.chunks
+        pages, _ = extract(src, meta.filename or "note.md")
+        chunks = chunk_pages(pages)
+        if not chunks:
+            return meta.chunks
+        with self._lock:
+            self._db.execute("DELETE FROM chunks WHERE book_id=?", (book_id,))
+            self._db.executemany("INSERT INTO chunks(book_id,ordinal,locator,text) VALUES(?,?,?,?)",
+                                 [(book_id, i, loc, text) for i, (loc, text) in enumerate(chunks, 1)])
+            self._db.execute("UPDATE books SET chunks=?, pages=? WHERE id=?", (len(chunks), len(pages), book_id))
+            self._db.commit()
+        self._fp.pop(book_id, None)
+        self._reload()
+        return len(chunks)
+
+    def rechunk_all(self) -> dict[str, int]:
+        """Re-split every stored Markdown/text source (lessons added before heading-aware chunking)."""
+        return {b.id: self.rechunk(b.id) for b in self.list() if b.kind in ("md", "txt")}
 
     def delete(self, book_id: str) -> BookMeta:
         meta = self.get(book_id)
