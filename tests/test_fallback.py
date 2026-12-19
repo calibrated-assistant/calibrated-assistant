@@ -172,7 +172,7 @@ def test_arabic_is_enforced_whichever_model_answers(tmp_path, monkeypatch, answe
     model, calls = mk(monkeypatch, behaviour)
     bot, api, _ = make_bot(tmp_path, model=model)
     bot.handle_update(upd(1, OWNER, "Ai"))
-    assert api.texts()[-1] == "أهلين! احكيلي شو بدك وبساعدك 👍" and model.last_model == answering
+    assert api.texts()[-1] == "أهلين! احكيلي شو بدك وبساعدك 👍\n\n⚖️ ثقة 50٪" and model.last_model == answering
 
 
 def test_calibration_caps_do_not_depend_on_the_model():
