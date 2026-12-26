@@ -245,44 +245,81 @@ def claim_head(ans: str, conf, lean: str | None = None, lang: str = "ar") -> str
 
 # ---------------------------------------------------------------- «what do you know?»
 
+def _split_library(titles: list[str]) -> tuple[int, int, int]:
+    """(papers and guides, lessons about QANTS/Mizan/calibration, catalog files). Counted from the titles, never guessed."""
+    lessons = sum(1 for t in titles if re.match(r"\s*(lesson|درس)\b", t, re.I))
+    catalog = sum(1 for t in titles if "فهرس" in t and not re.match(r"\s*(lesson|درس)\b", t, re.I))
+    return len(titles) - lessons - catalog, lessons, catalog
+
+
 def about_me(library, notes, model=None, lang: str = "ar") -> str:
+    """«عرّفني عن حالك» / «مين انت؟» / «شو بتعرف؟»: who Othman is first, then an honest count of the library.
+    The library description is computed from the titles (no model call), so it never claims every source is a paper."""
     books = list(library.list()) if library is not None else []
     facts = len(notes.list(limit=5000)) if notes is not None else 0
     titles = [clean_title(b.title) for b in books]
     n = len(titles)
+    papers, lessons, catalog = _split_library(titles)
     if lang != "ar":
-        return (f"I'm Othman, your personal assistant. Right now my library has {n} papers and {facts} saved facts. "
-                "Try asking me: 1) compare two of the papers, 2) what is the main idea of one of them, "
-                "3) anything you're curious about. /abilities lists what I can do right now.")
+        lines = ["I'm Othman, the calibrated assistant for the QANTS project and Mizan. "
+                 "I help Allan with analysis, research and confidence calibration: I check the sources before I answer, "
+                 "and I say \"I don't know\" plainly when I have no source."]
+        if n:
+            lib = f"My library has {n} sources"
+            parts = []
+            if papers:
+                parts.append(f"{papers} papers and guides, mostly about language models, AI agents, tool use, "
+                             "retrieval, forecasting and calibration")
+            if lessons:
+                parts.append(f"{lessons} lessons about QANTS, Mizan and calibration")
+            if catalog:
+                parts.append(f"{catalog} library catalog")
+            lib += (": " + ", ".join(parts) + ".") if len(parts) > 1 or lessons or catalog else "."
+            lines.append(lib + f" I also have {facts} saved notes.")
+            if n >= 2:
+                pick = lambda i: titles[i % n]
+                by = {t.lower().split()[0]: t for t in titles}
+                a = by.get("react", pick(0))
+                b = by.get("toolformer", pick(1) if pick(1) != a else pick(2))
+                lines.append(f"Try asking me to compare {a} and {b}, or about any source by name.")
+        else:
+            lines.append(f"My library is empty right now. I have {facts} saved notes.")
+        lines.append("/abilities lists what I can do right now.")
+        return "\n".join(lines)
+
+    lines = ["أنا عثمان، المساعد المعايَر لمشروع QANTS وميزان 🙂",
+             "بساعد علان بالتحليل والبحث ومعايرة الثقة: بتحقق من المصادر قبل ما أجاوب، "
+             "وبقول «ما بعرف» بصراحة لما ما يكون عندي مصدر."]
     if not titles:
-        return ("أنا عثمان، مساعدك الشخصي 🙂 مكتبتي فاضية هلأ، بس بقدر أحكي معك بأي موضوع. "
-                "ارفع لي ورقة PDF وبصير أعرف منها. وشو بقدر أعمل هلأ بالضبط؟ اكتب /قدراتي.")
-    topics = ""
-    fn = getattr(model, "converse", None)
-    if fn is not None:
-        try:
-            topics = fn(SIMPLE_SYSTEM, [{"role": "user", "content":
-                        "Papers in my library: " + "; ".join(titles[:20]) + "\n\nComplete the Arabic sentence «كلها عن» with a "
-                        "short noun phrase (max 12 words, no diacritics) naming the main topics. Output only the completion."}]).strip().strip(".")
-            topics = ("كلها عن " + topics) if topics and not topics.startswith("كلها") else topics
-        except Exception:
-            topics = ""
-    if not topics or len(topics) > 140 or "\n" in topics:
-        topics = "أبحاث مثل " + "، ".join(titles[:3])
+        lines.append(f"مكتبتي فاضية هلأ، وعندي {facts} معلومة محفوظة. ارفع لي ملف وبصير أعرف منه.")
+        lines.append("وشو بقدر أعمل هلأ بالضبط؟ اكتب /قدراتي.")
+        return "\n".join(lines)
+    parts = []
+    if papers:
+        parts.append(f"{papers} ورقة ودليل، أغلبها عن نماذج اللغة ووكلاء الذكاء الاصطناعي والتفكير الأداتي "
+                     "والاسترجاع والتنبؤ والمعايرة")
+    if lessons:
+        parts.append(f"{lessons} دروس عن مشروع QANTS وميزان ومعايرة الثقة")
+    if catalog:
+        parts.append(f"{catalog} فهرس للمكتبة")
+    lib = f"مكتبتي هلأ فيها {n} مصدر"
+    if len(parts) > 1:
+        lib += ":\n" + "\n".join("• " + x for x in parts)
+    elif parts:
+        lib += ": " + parts[0]
+    lines.append(lib + f"\nوعندي {facts} معلومة محفوظة.")
     pick = lambda i: titles[i % n]
     by = {t.lower().split()[0]: t for t in titles}
     a = by.get("react", pick(0))
     b = by.get("toolformer", pick(1) if pick(1) != a else pick(2))
     c = by.get("memgpt", pick(3))
     d = pick(5)
-    return (f"أنا عثمان، مساعدك الشخصي 🙂 هاي مكتبتي هلأ:\n"
-            f"• {n} ورقة بحث و{facts} معلومة محفوظة منها\n"
-            f"• {topics}\n\n"
-            f"جرّب اسألني:\n"
-            f"1) قارن بين {a} و{b}\n"
-            f"2) شو فكرة {c} بكلمتين؟\n"
-            f"3) شو بتعرف عن {d}؟\n\n"
-            f"وشو بقدر أعمل هلأ بالضبط؟ اكتب /قدراتي.")
+    lines.append("جرّب اسألني:\n"
+                 f"1) قارن بين {a} و{b}\n"
+                 f"2) شو فكرة {c} بكلمتين؟\n"
+                 f"3) شو بتعرف عن {d}؟")
+    lines.append("وشو بقدر أعمل هلأ بالضبط؟ اكتب /قدراتي.")
+    return "\n\n".join(lines)
 
 
 # ---------------------------------------------------------------- language: Arabic unless he wrote a full English sentence
