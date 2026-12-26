@@ -779,8 +779,13 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
                  "(Palestinian/Levantine if it fits). Do not answer in English."
                  if lang == "ar" else
                  "LANGUAGE: the question is in English. Write the answer field in English.")
+    conflicts: list[str] = []
+    if memory_context:
+        from . import persistent_memory as _pm
+        conflicts = _pm.detect_memory_conflicts(memory_context, hits)
+    conflict_part = f"\n\n{_pm.format_conflict_prompt(conflicts)}" if conflicts else ""
     mem_part = f"\n\n{memory_context}" if memory_context else ""
-    user = f"{lang_line}\n\nQuestion: {question}{mem_part}\n\nExcerpts:\n\n" + "\n\n".join(blocks)
+    user = f"{lang_line}\n\nQuestion: {question}{mem_part}{conflict_part}\n\nExcerpts:\n\n" + "\n\n".join(blocks)
     fn = getattr(model, "complete_json", None)
     if fn is None:
         return BookAnswer(idk, 0.5, False, hits=hits, idk=True)
@@ -827,6 +832,9 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
         cap = min(cap, NARRATIVE_CAP)
     ans = preprint_note([h for h in hits if any(c["book_id"] == h.book_id for c in cites)],
                         dedupe_lines(ans)[:limit + 200], lang)
+    if conflicts:
+        from . import persistent_memory as _pm
+        ans = _pm.ensure_conflict_mentioned(ans, conflicts, lang=lang)
     return BookAnswer(ans, min(conf, cap), True, citations=cites, hits=hits, idk=False)
 
 

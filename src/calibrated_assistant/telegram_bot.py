@@ -1171,7 +1171,8 @@ class TelegramBot(tg_extras.ExtrasMixin):
                 return capabilities.describe(capabilities.detect(self), lang)
             return friend.about_me(self.library, self.notes, getattr(self.assistant, "model", None), lang)
         caps = capabilities.prompt_block(capabilities.detect(self))
-        mem_block = self._memory_context(text).prompt
+        mem_ctx = self._memory_context(text)
+        mem_block = mem_ctx.prompt
         items = claimsmod.claim_list(text)
         if items:                              # a LIST of claims: split it and judge every item on its own
             lang = reply_lang(text, hint=lang_hint)
@@ -1192,9 +1193,10 @@ class TelegramBot(tg_extras.ExtrasMixin):
             if self.learner is not None and (final.get("answer") or "idk").lower() == "idk":
                 self.learner.note_idk(intent.statement, "confidence below the threshold")   # a gap to learn from
             return friend.friendly_claim(getattr(self.assistant, "model", None), intent.statement, thought, lang)
-        book = self._try_book_answer(text, lang, memory_context=mem_block)
-        if book is not None:
-            return book
+        if not mem_ctx.is_pure_pending_query:
+            book = self._try_book_answer(text, lang, memory_context=mem_block)
+            if book is not None:
+                return book
         extra = caps + (f"\n\n{mem_block}" if mem_block else "") + "\n\n" + template_for(text)[1]      # the answer's shape follows the kind of request
         return self.assistant.chat(context_for(hist, text), lang, extra=extra)    # clean context unless a follow-up
 
@@ -1445,6 +1447,8 @@ class TelegramBot(tg_extras.ExtrasMixin):
     def _try_book_answer(self, question: str, lang: str, *, memory_context: str | None = None) -> str | None:
         """A short friendly answer from the library, or None (then he answers from general knowledge and says so)."""
         self._library_missed = False
+        if persistent_memory.is_pure_pending_approval_query(question) and persistent_memory.memory_root(memory_dir=self.memory_dir).is_dir():
+            return None
         self._sync_pull()
         hits = self._knowledge_hits(question, min_note_overlap=2)
         if not hits:

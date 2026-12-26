@@ -31,6 +31,7 @@ _TOKEN_PATTERNS = [
     ("api_key", r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
     ("private_key", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     ("jwt", r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+    ("bearer_token", r"\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*"),
 ]
 TOKEN_RE = re.compile("|".join(f"(?:{p})" for _, p in _TOKEN_PATTERNS))
 
@@ -39,8 +40,16 @@ _PASSWORD_RE = re.compile(
     r"(?i)(?:\b(?:password|passwd|pwd|passcode|pin(?:\s*code)?)\b\s*(?:[:=]|\bis\b)\s*\S+"
     r"|(?:كلمة\s*(?:ال)?(?:سر|مرور)|(?:ال)?باسورد|(?:ال)?رقم\s*(?:ال)?سري)\s*(?:[:=]|هي|هو)?\s*\S{3,})")
 
-# 15 or 16 digits, optional single spaces or dashes between groups; then a Luhn check
-_CARD_CANDIDATE = re.compile(r"(?<![\d-])(?:\d[ -]?){14,15}\d(?![\d-])")
+# Generic secret/token/api-key assignments: "token: <val>", "api_key=<val>", «توكن: <val>»
+_GENERIC_SECRET_RE = re.compile(
+    r"(?i)(?:\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|"
+    r"secret[_-]?key|client[_-]?secret|bearer[_-]?token|token|secret)\b"
+    r"|(?:ال)?توكن|مفتاح\s*سري)"
+    r"\s*[:=]\s*['\"]?(?!\[redacted|none\b|null\b|false\b|true\b|empty\b|unset\b)[^\s'\"`]{8,}['\"]?"
+)
+
+# 13 to 19 digits, optional single spaces or dashes between groups; card prefix (2-6) + Luhn check
+_CARD_CANDIDATE = re.compile(r"(?<![\d-])(?:\d[ -]?){12,18}\d(?![\d-])")
 
 
 def _luhn(digits: str) -> bool:
@@ -56,7 +65,7 @@ def _luhn(digits: str) -> bool:
 def _cards(text: str):
     for m in _CARD_CANDIDATE.finditer(text):
         digits = re.sub(r"\D", "", m.group(0))
-        if len(digits) in (15, 16) and _luhn(digits) and len(set(digits)) > 1:
+        if 13 <= len(digits) <= 19 and digits[0] in "23456" and _luhn(digits) and len(set(digits)) > 1:
             yield m
 
 
@@ -78,9 +87,27 @@ def secret_kind(text: object) -> str | None:
             return kind
     if _PASSWORD_RE.search(s):
         return "password"
+    if _GENERIC_SECRET_RE.search(s):
+        return "secret_value"
     if any(True for _ in _cards(s)):
         return "card_number"
     return None
+
+
+def secret_kinds(text: object) -> list[str]:
+    """Return all distinct secret kinds found in `text`, in deterministic order."""
+    s = str(text or "")
+    found: list[str] = []
+    for kind, pattern in _TOKEN_PATTERNS:
+        if re.search(pattern, s) and kind not in found:
+            found.append(kind)
+    if _PASSWORD_RE.search(s) and "password" not in found:
+        found.append("password")
+    if _GENERIC_SECRET_RE.search(s) and "secret_value" not in found:
+        found.append("secret_value")
+    if any(True for _ in _cards(s)) and "card_number" not in found:
+        found.append("card_number")
+    return found
 
 
 def reason(kind: str, lang: str = "ar") -> str:
@@ -106,6 +133,7 @@ def redact(text: object) -> str:
     """Mask every secret before it is logged or shown."""
     s = TOKEN_RE.sub("[redacted]", str(text))
     s = _PASSWORD_RE.sub("[redacted password]", s)
+    s = _GENERIC_SECRET_RE.sub("[redacted secret]", s)
     for m in reversed(list(_cards(s))):
         s = s[:m.start()] + "[redacted card]" + s[m.end():]
     return s

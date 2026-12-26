@@ -47,6 +47,28 @@ _PENDING_QUERY_RE = re.compile(
     re.I,
 )
 
+_NON_APPROVAL_INTENT_RE = re.compile(
+    r"(?:ارقام|أرقام|احصائيات|إحصائيات|تغطيه|تغطية|دقه|دقة|سعر|اسعار|أسعار|وضع|حاله|حالة|اخبار|أخبار|تقرير)"
+    r"|\b(?:brier|ece|stats|numbers|metrics|price|prices|status|report|coverage|accuracy)\b",
+    re.I,
+)
+
+_DATE_TOKEN_RE = re.compile(r"\b(?:20\d{2}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}/20\d{2}|\d{1,2}/\d{1,2})\b")
+_NUMBER_RE = re.compile(r"(?<![\w.])\d+(?:\.\d+)?%?(?![\w.])")
+_MEM_BLOCK_RE = re.compile(
+    r"\[ملف ذاكرة:\s*([^\]|]+?)\s*\|\s*آخر تحديث:\s*([^\]]+?)\]\n(.*?)(?=\n\[ملف ذاكرة:|\n===\s|\Z)",
+    re.S,
+)
+_STRONG_DOMAIN_TOKENS = frozenset({
+    "ميزان", "mizan", "qants", "كانتس", "brier", "ece",
+    "عثمان", "othman", "wyloza", "ويلوزا", "رادار", "الرادار",
+})
+_CONFLICT_ACK_RE = re.compile(
+    r"(?:تعارض|اختلاف|خلاف|متعارض|مقابل|مقارنه|مقارنة|اقدم|أقدم|بينما|بدل|حسب درس|درس المكتبه|درس المكتبة)"
+    r"|\b(?:conflict|differ|differs|different|older|whereas|compared|versus|vs\.?|discrepancy)\b",
+    re.I,
+)
+
 _LAST_UPDATED_RE = re.compile(
     r"(?:آخر\s+تحديث|اخر\s+تحديث|Last\s+updated)\s*[:：]\s*([^\n]+)",
     re.I,
@@ -119,6 +141,11 @@ class MemoryContext:
     pending_files: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     is_pending_query: bool = False
+    is_pure_pending_query: bool = False
+    blocked_files: list[str] = field(default_factory=list)
+    truncated_files: list[str] = field(default_factory=list)
+    total_truncated: bool = False
+    total_chars: int = 0
 
 
 def normalize_text(text: str) -> str:
@@ -175,9 +202,8 @@ def safe_memory_file(mem_dir: Path, rel_path: str | Path, *, require_exists: boo
 
 
 def find_secret_patterns(text: str) -> list[str]:
-    """Return labels of any secret/credential patterns found via policy.py."""
-    kind = policy.secret_kind(text)
-    return [kind] if kind else []
+    """Return labels of all secret/credential patterns found via policy.py."""
+    return policy.secret_kinds(text)
 
 
 def extract_last_updated(text: str) -> str | None:
@@ -214,6 +240,18 @@ def extract_pending_section(text: str) -> tuple[bool, str]:
 def is_pending_approval_query(question: str) -> bool:
     """Return True when the user asks what is waiting for Allan's approval/decision."""
     return bool(_PENDING_QUERY_RE.search(normalize_text(question)))
+
+
+def is_pure_pending_approval_query(question: str) -> bool:
+    """True when the question asks ONLY about pending approvals (no other metrics/status requested).
+
+    Pure approval queries must be answered strictly from '## ينتظر قرار Allan' sections
+    without pulling external research papers, library lessons, or full project files.
+    """
+    norm = normalize_text(question)
+    if not _PENDING_QUERY_RE.search(norm):
+        return False
+    return not bool(_NON_APPROVAL_INTENT_RE.search(norm))
 
 
 def load_memory_file(
@@ -296,6 +334,13 @@ def list_project_files(
     projects_dir = mem_dir / "projects"
     if not projects_dir.is_dir():
         return [], []
+    root = mem_dir.expanduser().resolve()
+    try:
+        projects_dir.resolve().relative_to(root)
+    except ValueError:
+        w = "⚠️ تم رفض مجلد memory/projects/ لأنه يشير خارج نطاق memory/."
+        log.warning("rejected projects/ directory escaping memory/: %s", projects_dir)
+        return [], [w]
     loaded: list[MemoryFile] = []
     warnings: list[str] = []
     for entry in sorted(projects_dir.iterdir(), key=lambda p: p.name.lower()):
@@ -402,6 +447,11 @@ def _format_pending_digest(projects: list[MemoryFile]) -> str:
             "ملاحظة: قسم «ينتظر قرار Allan» فارغ في جميع ملفات المشاريع حسب تواريخ آخر تحديث المذكورة أعلاه — "
             "اذكر ذلك مع التاريخ ولا تقل «ما في إشي» بثقة عالية."
         )
+    lines.append(
+        "قواعد الإجابة على سؤال الموافقات: أجب حصراً من قسم «ينتظر قرار Allan» أعلاه، "
+        "واذكر جميع البنود المعلّقة مع تاريخ آخر تحديث لكل ملف، "
+        "ولا تسحب أو تستشهد بأي أوراق بحثية أو دروس مكتبة أو ملفات خارجية."
+    )
     return "\n".join(lines)
 
 
@@ -425,6 +475,8 @@ def build_memory_context(
     warnings: list[str] = []
     loaded_files: list[str] = []
     pending_files: list[str] = []
+    blocked_files: list[str] = []
+    truncated_files: list[str] = []
     blocks: list[str] = []
 
     # 1. Always read memory/owner.md if present
@@ -435,8 +487,12 @@ def build_memory_context(
             warnings.extend(ws)
             if owner_mf is not None:
                 blocks.append(_format_file_block(owner_mf))
-                if not owner_mf.blocked_secret:
+                if owner_mf.blocked_secret:
+                    blocked_files.append(owner_mf.rel_path)
+                else:
                     loaded_files.append(owner_mf.rel_path)
+                if owner_mf.truncated:
+                    truncated_files.append(owner_mf.rel_path)
         except MemoryPathError as e:
             w = f"⚠️ تم رفض memory/owner.md لأنه خارج نطاق memory/: {e}"
             warnings.append(w)
@@ -447,21 +503,31 @@ def build_memory_context(
     warnings.extend(proj_warnings)
 
     pending_q = is_pending_approval_query(question)
-    relevant_projects, sel_warnings = select_project_files(question, projects, max_files=max_project_files)
-    warnings.extend(sel_warnings)
+    pure_pending_q = is_pure_pending_approval_query(question)
 
     seen_warn_paths: set[str] = set()
-    for proj in relevant_projects:
-        blocks.append(_format_file_block(proj))
-        warnings.extend(proj.file_warnings)
-        seen_warn_paths.add(proj.rel_path)
-        if not proj.blocked_secret:
-            loaded_files.append(proj.rel_path)
+    if not pure_pending_q:
+        relevant_projects, sel_warnings = select_project_files(question, projects, max_files=max_project_files)
+        warnings.extend(sel_warnings)
+        for proj in relevant_projects:
+            blocks.append(_format_file_block(proj))
+            warnings.extend(proj.file_warnings)
+            seen_warn_paths.add(proj.rel_path)
+            if proj.blocked_secret:
+                blocked_files.append(proj.rel_path)
+            else:
+                loaded_files.append(proj.rel_path)
+            if proj.truncated:
+                truncated_files.append(proj.rel_path)
 
     if pending_q:
         for p in projects:
             if p.rel_path not in seen_warn_paths:
                 warnings.extend(p.file_warnings)
+                if p.blocked_secret and p.rel_path not in blocked_files:
+                    blocked_files.append(p.rel_path)
+                if p.truncated and p.rel_path not in truncated_files:
+                    truncated_files.append(p.rel_path)
         blocks.append(_format_pending_digest(projects))
         pending_files = [p.rel_path for p in projects if not p.blocked_secret]
 
@@ -469,10 +535,12 @@ def build_memory_context(
         return MemoryContext()
 
     # 3. Enforce explicit total character cap with visible warning (never silent truncation)
+    actual_total_chars = sum(len(b) for b in blocks) + max(0, 2 * (len(blocks) - 1))
     assembled_blocks: list[str] = []
     used = 0
     total_truncated = False
-    for blk in blocks:
+    omitted_blocks = 0
+    for idx, blk in enumerate(blocks):
         sep_len = 2 if assembled_blocks else 0
         if used + sep_len + len(blk) <= max_total_chars:
             assembled_blocks.append(blk)
@@ -480,18 +548,28 @@ def build_memory_context(
         else:
             remaining = max_total_chars - used - sep_len
             if remaining >= 200:
-                assembled_blocks.append(blk[:remaining].rstrip())
+                assembled_blocks.append(blk[:remaining].rstrip() + "\n⚠️ [تم القص عند الحد الإجمالي]")
                 used += sep_len + remaining
+                omitted_blocks = len(blocks) - idx - 1
+            else:
+                omitted_blocks = len(blocks) - idx
+                assembled_blocks.append(f"⚠️ [تم القص عند الحد الإجمالي: تم استبعاد {omitted_blocks} قسم/ملف]")
             total_truncated = True
             break
 
     if total_truncated:
+        extra_note = f" (واستبعاد {omitted_blocks} قسم/ملف)" if omitted_blocks > 0 else ""
         w = (
-            f"⚠️ تنبيه حجم إجمالي: تجاوزت ملفات الذاكرة الحد الإجمالي المسموح ({max_total_chars} حرف) "
-            "فتم قصّ/استبعاد جزء من المحتوى — لا تعتمد على الأجزاء المقصوصة بصمت."
+            f"⚠️ تنبيه حجم إجمالي: تجاوزت ملفات الذاكرة الحد الإجمالي المسموح "
+            f"({actual_total_chars} > {max_total_chars} حرف) "
+            f"فتم قصّ جزء من المحتوى{extra_note} — لا تعتمد على الأجزاء المقصوصة بصمت."
         )
         warnings.append(w)
-        log.warning("persistent memory exceeded max_total_chars (%d)", max_total_chars)
+        log.warning(
+            "persistent memory exceeded max_total_chars (%d > %d)",
+            actual_total_chars,
+            max_total_chars,
+        )
 
     parts = [MEMORY_RULES_PROMPT, "=== محتوى الذاكرة الدائمة ===", "\n\n".join(assembled_blocks)]
     if warnings:
@@ -503,4 +581,144 @@ def build_memory_context(
         pending_files=pending_files,
         warnings=warnings,
         is_pending_query=pending_q,
+        is_pure_pending_query=pure_pending_q,
+        blocked_files=blocked_files,
+        truncated_files=truncated_files,
+        total_truncated=total_truncated,
+        total_chars=actual_total_chars,
     )
+
+
+# ------------------------------------------------------------------ Conflict detection & reporting
+
+def _extract_significant_numbers(text: str) -> set[str]:
+    """Extract comparable numeric metrics while ignoring dates and calendar years."""
+    cleaned = _DATE_TOKEN_RE.sub(" ", text or "")
+    out: set[str] = set()
+    for m in _NUMBER_RE.findall(cleaned):
+        raw = m.rstrip("%")
+        try:
+            val = float(raw)
+        except ValueError:
+            continue
+        if raw.isdigit() and 2020 <= int(raw) <= 2035:
+            continue
+        if raw.isdigit() and len(raw) == 1 and "%" not in m:
+            continue
+        out.add(m)
+    return out
+
+
+def _status_polarity(text: str) -> set[str]:
+    norm = normalize_text(text)
+    pol: set[str] = set()
+    if re.search(r"(?:مدموج|مغلق|مقبول|منشور|\bmerged\b|\bdeployed\b)", norm):
+        pol.add("done")
+    if re.search(r"(?:غير مدموج|مفتوح|معلق|معلّق|\bopen\b|\bunmerged\b|\bpending\b)", norm):
+        pol.add("open")
+    if re.search(r"(?:شغال|شغّال|مفعل|مفعّل|نشط|\benabled\b|\bactive\b)", norm):
+        pol.add("on")
+    if re.search(r"(?:مطفي|موقوف|متوقف|معطل|معطّل|\bdisabled\b|\bstandby\b|\boff\b)", norm):
+        pol.add("off")
+    return pol
+
+
+def detect_memory_conflicts(memory_context: str, hits: list) -> list[str]:
+    """Detect concrete conflicts between persistent project memory blocks and library hits.
+
+    Returns human-readable Arabic conflict descriptions naming both sources and dates.
+    """
+    if not memory_context or not hits:
+        return []
+    mem_blocks = _MEM_BLOCK_RE.findall(memory_context)
+    if not mem_blocks:
+        return []
+
+    conflicts: list[str] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    for rel_path, mem_date, mem_body in mem_blocks:
+        rel_path = rel_path.strip()
+        if rel_path.endswith("owner.md"):
+            continue
+        mem_date = mem_date.strip()
+        mem_tokens = _tokens(rel_path + " " + mem_body)
+        mem_nums = _extract_significant_numbers(mem_body)
+        mem_dates = set(_DATE_TOKEN_RE.findall(mem_date + " " + mem_body))
+        mem_pol = _status_polarity(mem_body)
+
+        for h in hits:
+            hit_title = str(getattr(h, "title", "") or getattr(h, "book_id", "")).strip()
+            hit_text = str(getattr(h, "text", "") or "").strip()
+            hit_loc = str(getattr(h, "locator", "") or "").strip()
+            pair = (rel_path, hit_title)
+            if pair in seen_pairs:
+                continue
+
+            hit_tokens = _tokens(hit_title + " " + hit_text)
+            overlap = mem_tokens & hit_tokens
+            has_topic_overlap = len(overlap) >= 2 or bool(overlap & _STRONG_DOMAIN_TOKENS)
+            if not has_topic_overlap:
+                continue
+
+            hit_nums = _extract_significant_numbers(hit_text)
+            hit_dates = set(_DATE_TOKEN_RE.findall(hit_title + " " + hit_text))
+            hit_pol = _status_polarity(hit_text)
+
+            reasons: list[str] = []
+            if mem_nums and hit_nums and (mem_nums - hit_nums) and (hit_nums - mem_nums):
+                m_sample = "، ".join(sorted(mem_nums - hit_nums)[:4])
+                h_sample = "، ".join(sorted(hit_nums - mem_nums)[:4])
+                reasons.append(f"اختلاف أرقام (في الذاكرة: {m_sample} مقابل المكتبة: {h_sample})")
+            if (("done" in mem_pol and "open" in hit_pol) or ("open" in mem_pol and "done" in hit_pol)
+                    or ("on" in mem_pol and "off" in hit_pol) or ("off" in mem_pol and "on" in hit_pol)):
+                reasons.append("اختلاف في الحالة (مدموج/مفتوح أو شغّال/مطفي)")
+            if not reasons and mem_dates and hit_dates and not (mem_dates & hit_dates) and (mem_nums or hit_nums):
+                reasons.append(f"تواريخ مختلفة ({mem_date} مقابل {'، '.join(sorted(hit_dates)[:2])})")
+
+            if reasons:
+                seen_pairs.add(pair)
+                src_label = f"«{hit_title}»" + (f" ({hit_loc})" if hit_loc else "")
+                conflicts.append(
+                    f"تعارض بين ملف الذاكرة {rel_path} (آخر تحديث: {mem_date}) ومصدر المكتبة {src_label}: "
+                    + "؛ ".join(reasons)
+                )
+    return conflicts
+
+
+def format_conflict_prompt(conflicts: list[str]) -> str:
+    """Build a mandatory prompt block requiring explicit conflict disclosure."""
+    if not conflicts:
+        return ""
+    lines = [
+        "=== ⚠️ تنبيه تعارض بين الذاكرة الدائمة والمكتبة (إلزامي ذكره) ===",
+        "تم رصد تعارض محتمل بين ملف الذاكرة الدائمة ومصادر المكتبة:",
+    ]
+    for c in conflicts:
+        lines.append(f"- {c}")
+    lines.append(
+        "قاعدة إلزامية: الأولوية للمصدر الحي أولاً > ملف الذاكرة الأحدث تاريخاً > درس المكتبة آخراً. "
+        "يجب ذكر هذا التعارض صراحةً في نص الجواب (ماذا يقول ملف الذاكرة بتاريخه وماذا يقول درس المكتبة، ولماذا تم ترجيح الأحدث) — "
+        "يُمنع اختيار نسخة واحدة بصمت."
+    )
+    return "\n".join(lines)
+
+
+def ensure_conflict_mentioned(answer: str, conflicts: list[str], lang: str = "ar") -> str:
+    """Guarantee that detected conflicts are stated explicitly in the final answer."""
+    if not conflicts or not answer:
+        return answer
+    if _CONFLICT_ACK_RE.search(answer):
+        return answer
+    summary = conflicts[0]
+    if lang == "ar":
+        note = (
+            f"ملاحظة تعارض: {summary}. "
+            "حسب أولوية المصادر (المصدر الحي > ملف الذاكرة الأحدث > درس المكتبة)، تم ترجيح ملف الذاكرة الأحدث."
+        )
+    else:
+        note = (
+            f"Conflict note: {summary}. "
+            "Per precedence (live source > newest memory file > library lesson), the newer memory file takes precedence."
+        )
+    return f"{answer.rstrip()}\n{note}"
