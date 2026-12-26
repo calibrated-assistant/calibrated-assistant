@@ -290,3 +290,183 @@ def test_grounded_answer_receives_persistent_memory_and_precedence(tmp_path):
     assert "live source > newest memory file > library lesson" in sys_p
     assert "memory/projects/qants-mizan.md" in user_p
     assert "انبعت: 55" in user_p
+
+
+# ------------------------------------------------------------------ Phase 1 Hardening Tests
+
+def test_pure_pending_approval_query_skips_full_project_bodies_even_when_project_named(tmp_path):
+    mem = _seed_memory(tmp_path)
+    assert pm.is_pure_pending_approval_query("شو مستني موافقتي؟")
+    assert pm.is_pure_pending_approval_query("شو مستني موافقتي على عثمان؟")
+    assert pm.is_pure_pending_approval_query("pending approvals")
+    assert not pm.is_pure_pending_approval_query("شو أرقام ميزان اليوم، وشو مستني موافقتي؟")
+
+    ctx = build_memory_context("شو مستني موافقتي على عثمان؟", memory_dir=mem)
+    assert ctx.is_pending_query
+    assert ctx.is_pure_pending_query
+    assert ctx.loaded_files == ["memory/owner.md"]
+    assert "PR #40" in ctx.prompt
+    assert "9f60c34d418d" in ctx.prompt
+    # Full project status body must NOT be dumped for a pure approval query
+    assert "مستضاف على othman.wyloza.com" not in ctx.prompt
+    assert "أجب حصراً من قسم «ينتظر قرار Allan»" in ctx.prompt
+
+
+def test_pure_pending_approval_query_never_pulls_library_papers_in_telegram_bot(tmp_path):
+    mem = _seed_memory(tmp_path)
+
+    class CapturingLlm(FakeLlm):
+        def __init__(self):
+            super().__init__()
+            self.seen_systems: list[str] = []
+
+        def converse(self, system, history):
+            self.seen_systems.append(system)
+            return "المعلّق حالياً حسب آخر تحديث 26/12/2026: PR #40 ودرس 9f60c34d418d وPR #22. [[ثقة: 75]]"
+
+    llm = CapturingLlm()
+    bot, api, *_ = make_bot(tmp_path, model=llm)
+    bot.memory_dir = mem
+
+    # Simulate library search returning an unrelated high-scoring research paper
+    paper_hit = books.Hit("paper1", "Generative Agents (Park et al., 2023)", "p.1", "agents memory", 9.5, 0)
+    bot._knowledge_hits = lambda q, min_note_overlap=2: [paper_hit]
+
+    # Direct _try_book_answer call must also return None for pure approval queries
+    assert bot._try_book_answer("شو مستني موافقتي؟", "ar") is None
+
+    bot.handle_update(upd(1, OWNER, "شو مستني موافقتي؟"))
+    reply = api.texts()[-1]
+    assert "Generative Agents" not in reply
+    assert "PR #40" in reply
+    assert llm.seen_systems
+    assert "قسم «ينتظر قرار Allan»" in llm.seen_systems[-1]
+    assert "مستضاف على othman.wyloza.com" not in llm.seen_systems[-1]
+
+
+def test_detect_memory_conflicts_flags_numeric_and_status_differences(tmp_path):
+    mem = _seed_memory(tmp_path)
+    ctx = build_memory_context("شو أرقام ميزان اليوم؟", memory_dir=mem)
+
+    older_lesson = books.Hit(
+        "lesson1",
+        "تعديل من Allan (25/12/2026)",
+        "p.1",
+        "أرقام ميزان: انبعت 50 وانحسم 39 والتغطية 42%.",
+        5.0,
+        0,
+    )
+    unrelated_paper = books.Hit(
+        "paper2",
+        "Chain-of-Thought Prompting (Wei et al., 2022)",
+        "p.4",
+        "Arithmetic reasoning improves with step by step prompts.",
+        5.0,
+        0,
+    )
+
+    conflicts = pm.detect_memory_conflicts(ctx.prompt, [older_lesson, unrelated_paper])
+    assert len(conflicts) == 1
+    assert "memory/projects/qants-mizan.md" in conflicts[0]
+    assert "تعديل من Allan (25/12/2026)" in conflicts[0]
+    assert "اختلاف أرقام" in conflicts[0]
+
+    # Status conflict: memory says PR #41 merged, lesson says PR #41 open
+    (mem / "projects" / "othman.md").write_text(
+        "# مشروع عثمان\n\nآخر تحديث: 26/12/2026.\n\n## الوضع\n- PR #41 مدموج ومنشور.\n",
+        encoding="utf-8",
+    )
+    ctx2 = build_memory_context("شو وضع عثمان وPR #41؟", memory_dir=mem)
+    stale_hit = books.Hit("lesson2", "سجل عثمان القديم (25/12/2026)", "p.1", "مشروع عثمان: PR #41 مفتوح وغير مدموج.", 5.0, 0)
+    status_conflicts = pm.detect_memory_conflicts(ctx2.prompt, [stale_hit])
+    assert status_conflicts
+    assert "اختلاف في الحالة" in status_conflicts[0]
+
+
+def test_grounded_answer_injects_conflict_prompt_and_enforces_explicit_disclosure(tmp_path):
+    mem = _seed_memory(tmp_path)
+    ctx = build_memory_context("شو أرقام ميزان اليوم؟", memory_dir=mem)
+    captured: list[tuple[str, str]] = []
+
+    class SilentLlm:
+        def complete_json(self, system, user, max_tokens=700):
+            captured.append((system, user))
+            # Model forgets to mention the conflict
+            return json.dumps({
+                "answer": "انبعت 55 وانحسم 40 حسب تحديث 26/12/2026.",
+                "confidence": 0.72,
+                "enough": True,
+                "citations": [{"book_id": "b1", "locator": "p.1"}],
+            }, ensure_ascii=False)
+
+    hit = books.Hit("b1", "درس ميزان (25/12/2026)", "p.1", "أرقام ميزان: انبعت 50 وانحسم 39.", 5.0, 0)
+    res = books.grounded_answer(SilentLlm(), "شو أرقام ميزان اليوم؟", [hit], memory_context=ctx.prompt)
+    assert not res.idk
+    assert "تنبيه تعارض بين الذاكرة الدائمة والمكتبة" in captured[0][1]
+    # Even though SilentLlm didn't mention the conflict, ensure_conflict_mentioned enforces disclosure
+    assert "ملاحظة تعارض" in res.answer
+    assert "memory/projects/qants-mizan.md" in res.answer
+    assert "المصدر الحي > ملف الذاكرة الأحدث > درس المكتبة" in res.answer
+
+    # If the model ALREADY acknowledged the conflict, do not duplicate it
+    already = pm.ensure_conflict_mentioned(
+        "حسب ملف الذاكرة 55، خلافاً لدرس المكتبة الذي ذكر 50.",
+        ["تعارض بين ملف الذاكرة memory/projects/qants-mizan.md ومصدر المكتبة"],
+    )
+    assert "ملاحظة تعارض" not in already
+
+
+def test_secret_guard_blocks_bearer_generic_token_password_private_key_and_card(tmp_path):
+    # Assembled dynamically so secret scanners don't flag test fixtures
+    cases = [
+        ("bearer", "Authorization: Bearer " + "AbCdEf0123456789XyZ_secret"),
+        ("generic_token", "api_key=" + "super_secret_value_998877"),
+        ("password", "password: " + "MySecretPass99!"),
+        ("private_key", "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIE..."),
+        ("card_16", "4111 " + "1111 1111 1111"),
+        ("card_13", "4222" + "222222222"),
+    ]
+    for label, secret_line in cases:
+        sub = tmp_path / label
+        mem = _seed_memory(sub)
+        (mem / "projects" / "wyloza.md").write_text(
+            f"# مشروع Wyloza\nآخر تحديث: 26/12/2026.\n\n- note: {secret_line}\n",
+            encoding="utf-8",
+        )
+        ctx = build_memory_context("شو وضع Wyloza؟", memory_dir=mem)
+        assert "memory/projects/wyloza.md" in ctx.blocked_files, f"failed to block {label}"
+        assert "memory/projects/wyloza.md" not in ctx.loaded_files, f"loaded blocked {label}"
+        assert secret_line not in ctx.prompt, f"leaked {label} in prompt"
+        assert all(secret_line not in w for w in ctx.warnings), f"leaked {label} in warnings"
+        assert any("تم حجب ملف الذاكرة" in w for w in ctx.warnings)
+
+
+def test_symlinked_projects_dir_escaping_memory_is_blocked(tmp_path):
+    outside = tmp_path / "outside_projects"
+    outside.mkdir()
+    (outside / "leak.md").write_text("# Leak\nآخر تحديث: 26/12/2026.\nTOP SECRET", encoding="utf-8")
+
+    mem = tmp_path / "memory"
+    mem.mkdir()
+    (mem / "owner.md").write_text("# المالك\nآخر تحديث: 26/12/2026.\n", encoding="utf-8")
+    (mem / "projects").symlink_to(outside)
+
+    ctx = build_memory_context("شو مستني موافقتي؟", memory_dir=mem)
+    assert "TOP SECRET" not in ctx.prompt
+    assert any("خارج نطاق memory/" in w for w in ctx.warnings)
+
+
+def test_size_limits_populate_metadata_and_emit_explicit_counts(tmp_path):
+    mem = _seed_memory(tmp_path)
+    big_text = "# مشروع Wyloza\n\nآخر تحديث: 26/12/2026.\n\n" + ("تفاصيل إضافية عن المتجر. " * 150)
+    (mem / "projects" / "wyloza.md").write_text(big_text, encoding="utf-8")
+
+    ctx_file = build_memory_context("شو وضع Wyloza؟", memory_dir=mem, max_file_chars=250)
+    assert "memory/projects/wyloza.md" in ctx_file.truncated_files
+    assert any("250" in w and "تجاوز حد الحجم" in w for w in ctx_file.warnings)
+
+    ctx_total = build_memory_context("شو أرقام ميزان اليوم وشو مستني موافقتي؟", memory_dir=mem, max_total_chars=450)
+    assert ctx_total.total_truncated is True
+    assert ctx_total.total_chars > 450
+    assert any(f"{ctx_total.total_chars} > 450" in w for w in ctx_total.warnings)
+    assert "تم القص عند الحد الإجمالي" in ctx_total.prompt

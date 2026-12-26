@@ -14,7 +14,9 @@ SRC = Path(policy.__file__).parent
 SECRETS = {
     "password": ["password: hunter22", "my password is Tr0ub4dor", "pwd=abc123", "كلمة السر: سمسم123",
                  "كلمة المرور هي qwerty99", "الباسورد تبعي 12345678"],
-    "card_number": ["4111 1111 1111 1111", "5500-0000-0000-0004", "card 378282246310005"],
+    "card_number": ["4111 1111 1111 1111", "5500-0000-0000-0004", "card 378282246310005", "4222222222222"],
+    "bearer_token": ["Bearer AbCdEf0123456789XyZ_secret"],
+    "secret_value": ["api_key=super_secret_value_998877", "token: my_live_token_123456"],
     "api_key": ["sk-proj-abcdefghijklmnopqrstuvwx", "AKIAIOSFODNN7EXAMPLE"],
     "groq_key": ["gsk_abcdefghijklmnopqrstuvwxyz12"],
     "github_token": ["ghp_abcdefghijklmnopqrstuvwxyz123456"],
