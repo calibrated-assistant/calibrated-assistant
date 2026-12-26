@@ -71,10 +71,26 @@ def split_confidence(text: str) -> tuple[str, float | None]:
     return body, (v / 100.0 if v > 1.0 or "." not in raw else v)     # [[ثقة: 72]] is a percent; 0.72 a fraction
 
 
-def with_confidence(text: str, lang: str = "ar") -> tuple[str, float]:
+def with_confidence(
+    text: str,
+    lang: str = "ar",
+    *,
+    alpha: float | None = None,
+    cap: float | None = None,
+) -> tuple[str, float]:
     """The reply with its confidence as a visible number on the last line, and that confidence (0..1)."""
     body, c = split_confidence(text)
-    c = pct_text(NO_ESTIMATE if c is None else c) / 100.0
+    raw = NO_ESTIMATE if c is None else c
+    if alpha is not None:
+        from . import calibration
+        raw = calibration.calibrate_confidence(
+            raw,
+            alpha=alpha,
+            cap=calibration.HARD_CAP if cap is None else cap,
+        )
+    elif cap is not None:
+        raw = min(raw, cap)
+    c = pct_text(raw) / 100.0
     return (body + "\n\n" + conf_line(c, lang)).strip(), c
 
 

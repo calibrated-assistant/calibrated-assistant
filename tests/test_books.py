@@ -310,7 +310,8 @@ def test_owner_can_upload_list_ask_and_delete_a_book(tmp_path):
     assert book_id in api.texts()[-1] and "Oak Lore" in api.texts()[-1]
     bot.handle_update(upd(3, OWNER, "/book What is the secret token of the oak?"))
     ans = api.texts()[-1]
-    assert "acorn-42" in ans and "Oak Lore" in ans and "88%" in ans
+    # Mizan calibrator α = 0.672: 0.5 + 0.672 * (0.88 - 0.5) = 0.7554 -> 76%
+    assert "acorn-42" in ans and "Oak Lore" in ans and "76%" in ans
     # automatic mode (not a claim, distinctive terms)
     bot.handle_update(upd(4, OWNER, "What is the secret token of the oak?"))
     assert "acorn-42" in api.texts()[-1]

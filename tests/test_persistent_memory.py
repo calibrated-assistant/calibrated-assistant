@@ -339,9 +339,12 @@ def test_pure_pending_approval_query_never_pulls_library_papers_in_telegram_bot(
     reply = api.texts()[-1]
     assert "Generative Agents" not in reply
     assert "PR #40" in reply
-    assert llm.seen_systems
-    assert "قسم «ينتظر قرار Allan»" in llm.seen_systems[-1]
-    assert "مستضاف على othman.wyloza.com" not in llm.seen_systems[-1]
+    assert "9f60c34d418d" in reply
+    assert "PR #22" in reply
+    assert "مستضاف على othman.wyloza.com" not in reply
+    # Deterministic rendering: LLM is never called to summarize or drop pending items
+    assert not llm.seen_systems
+    assert "⚖️ ثقة " in reply
 
 
 def test_detect_memory_conflicts_flags_numeric_and_status_differences(tmp_path):
@@ -470,3 +473,161 @@ def test_size_limits_populate_metadata_and_emit_explicit_counts(tmp_path):
     assert ctx_total.total_chars > 450
     assert any(f"{ctx_total.total_chars} > 450" in w for w in ctx_total.warnings)
     assert "تم القص عند الحد الإجمالي" in ctx_total.prompt
+
+
+# ------------------------------------------------------------------ Phase 1 Completion Tests (t566u)
+
+def test_pending_approvals_counts_and_matches_every_item_one_to_one(tmp_path):
+    mem = tmp_path / "memory"
+    (mem / "projects").mkdir(parents=True)
+    (mem / "owner.md").write_text("# المالك\nآخر تحديث: 26/12/2026.\n- علان عبيد\n", encoding="utf-8")
+
+    othman_items = [
+        "دمج PR #40 في مشروع عثمان (fix/othman-self-intro) — مفتوح 26/12/2026",
+        "الموافقة على درس المرحلة 6 (9f60c34d418d) في مكتبة عثمان",
+        "قرار تفعيل أو إبقاء التعلم الذاتي (Self-Learning) والرادار (Radar) مطفئين",
+        "حذف بقايا /opt/othman-stage-v12 من السيرفر بعد التأكد",
+    ]
+    mizan_items = [
+        "دمج PR #22 في مشروع QANTS وميزان",
+        "الوصول لـ50 إجابة محلولة على ميزان لفتح التقييم العلني",
+    ]
+    # Include a large status section exceeding MAX_FILE_CHARS to ensure pending items are NEVER truncated
+    filler = ("ملاحظة حالة تشغيلية طويلة عن السيرفر. " * 200)
+    (mem / "projects" / "othman.md").write_text(
+        "# مشروع عثمان\n\nآخر تحديث: 26/12/2026 21:00.\n\n## الحالة\n"
+        + filler
+        + "\n\n## ينتظر قرار Allan\n"
+        + "\n".join(f"- {it}" for it in othman_items)
+        + "\n",
+        encoding="utf-8",
+    )
+    (mem / "projects" / "qants-mizan.md").write_text(
+        "# مشروع QANTS وميزان\n\nآخر تحديث: 26/12/2026 17:20.\n\n## ينتظر قرار Allan\n"
+        + "\n".join(f"- {it}" for it in mizan_items)
+        + "\n",
+        encoding="utf-8",
+    )
+    (mem / "projects" / "wyloza.md").write_text(
+        "# مشروع Wyloza\n\nآخر تحديث: 26/12/2026.\n\n## ينتظر قرار Allan\n\n",
+        encoding="utf-8",
+    )
+
+    all_expected = othman_items + mizan_items
+    ctx = build_memory_context("شو مستني موافقتي؟", memory_dir=mem)
+    assert ctx.is_pure_pending_query
+    collected = [item for grp in ctx.pending_groups for item in grp.items]
+    assert len(collected) == len(all_expected) == 6
+    assert collected == all_expected
+
+    bot, api, *_ = make_bot(tmp_path, model=FakeLlm())
+    bot.memory_dir = mem
+    bot.handle_update(upd(1, OWNER, "شو مستني موافقتي؟"))
+    reply = api.texts()[-1]
+
+    # Count rendered bullets and verify 1-to-1 match with every single item
+    rendered_bullets = [ln[2:].strip() for ln in reply.splitlines() if ln.startswith("- ")]
+    assert len(rendered_bullets) == len(all_expected) == 6
+    assert rendered_bullets == all_expected
+    assert "الوصول لـ50 إجابة محلولة" in reply
+    assert "/opt/othman-stage-v12" in reply
+    # Calibrated confidence (0.85 -> 0.5 + 0.672 * 0.35 = 0.7352 -> 74%)
+    assert "⚖️ ثقة 74٪" in reply
+
+
+def test_matched_metric_conflict_compares_only_same_metrics_never_unrelated_numbers(tmp_path):
+    mem = tmp_path / "memory"
+    (mem / "projects").mkdir(parents=True)
+    (mem / "owner.md").write_text("# المالك\nآخر تحديث: 26/12/2026.\n", encoding="utf-8")
+    (mem / "projects" / "qants-mizan.md").write_text(
+        "# مشروع QANTS وميزان\n\nآخر تحديث: 26/12/2026 17:20.\n\n"
+        "## أرقام ميزان\n"
+        "- انبعت: 55\n- انحسم: 40\n- التغطية: 45%\n- الدقة: 55.6% (10 من 18)\n"
+        "- متوسط الثقة: 68.1%\n- Brier: 0.2221\n- ECE: 0.1782\n",
+        encoding="utf-8",
+    )
+    ctx = build_memory_context("شو آخر أرقامي على ميزان اليوم؟", memory_dir=mem)
+
+    hit = books.Hit(
+        "lesson_mizan",
+        "Lesson: تعديل من Allan: معايرة الثقة والتحقق من المصادر (25/12/2026)",
+        "p.1",
+        "أرقام ميزان السابقة (25/12/2026): انبعت 50، انحسم 39، التغطية 46.2%، الدقة 56%، متوسط الثقة 68%، "
+        "Brier 0.2221، ECE 0.1782، وفي 12 ملاحظة إضافية.",
+        6.0,
+        0,
+    )
+    conflicts = pm.detect_memory_conflicts(ctx.prompt, [hit])
+    assert len(conflicts) == 1
+    c = conflicts[0]
+    # Matched metrics compared cleanly side-by-side
+    assert "الذاكرة (memory/projects/qants-mizan.md، بتاريخ 26/12/2026 17:20):" in c
+    assert "انبعت 55، انحسم 40، التغطية 45%" in c
+    assert "مقابل المكتبة (" in c
+    assert "انبعت 50، انحسم 39، التغطية 46.2%" in c
+    # Equal metrics (0.1782, 0.2221) and unrelated raw numbers (12, 10, 17, 20) must NEVER appear
+    assert "0.1782" not in c
+    assert "0.2221" not in c
+    assert " 12" not in c and "12،" not in c
+    assert "17،" not in c and " 20،" not in c and " 10،" not in c
+
+    # Unrelated unlabeled raw numbers with NO shared differing named metric must not fabricate a conflict
+    unrelated_hit = books.Hit("lesson_other", "ملاحظة ميزان (26/12/2026)", "p.1", "ميزان يحتاج 12 خطوة تقنية.", 5.0, 0)
+    assert pm.detect_memory_conflicts(ctx.prompt, [unrelated_hit]) == []
+
+
+def test_mizan_calibrator_alpha_0672_and_unresolved_conflict_cap(tmp_path):
+    from calibrated_assistant import calibration
+    from calibrated_assistant.config import load_config
+    from calibrated_assistant.telegram_bot import Assistant
+
+    assert calibration.MIZAN_ALPHA == 0.672
+    assert calibration.UNRESOLVED_CONFLICT_CAP == 0.70
+    assert calibration.calibrate_confidence(0.90) == pytest.approx(0.7688, abs=1e-4)
+    assert calibration.calibrate_confidence(0.95) == pytest.approx(0.8024, abs=1e-4)
+    assert calibration.calibrate_confidence(0.50) == 0.5
+    assert calibration.calibrate_confidence(0.95, cap=calibration.UNRESOLVED_CONFLICT_CAP) == 0.70
+
+    # Chat path applies α = 0.672 (90% -> 77%, 95% -> 80%)
+    class ChatModel:
+        is_stub = False
+        def __init__(self, reply):
+            self.reply = reply
+        def converse(self, system, history):
+            return self.reply
+
+    a90 = Assistant(load_config(env={}), ChatModel("جواب تجريبي.\n[[ثقة: 90]]"), None, mcp_factory=lambda: None)
+    out90 = a90.chat([{"role": "user", "content": "سؤال"}], "ar")
+    assert out90.endswith("⚖️ ثقة 77٪") and a90.last_confidence == 0.77
+
+    a95 = Assistant(load_config(env={}), ChatModel("جواب تجريبي.\n[[ثقة: 95]]"), None, mcp_factory=lambda: None)
+    out95 = a95.chat([{"role": "user", "content": "سؤال"}], "ar")
+    assert out95.endswith("⚖️ ثقة 80٪") and a95.last_confidence == 0.80
+
+    # Grounded answer with memory_context and NO conflict applies α = 0.672 (0.90 -> 0.7688)
+    mem = _seed_memory(tmp_path)
+    ctx = build_memory_context("شو أرقام ميزان اليوم؟", memory_dir=mem)
+
+    class HighConfLlm:
+        def __init__(self, conf):
+            self.conf = conf
+        def complete_json(self, system, user, max_tokens=700):
+            return json.dumps({
+                "answer": "انبعت 55 وانحسم 40 والتغطية 45% حسب آخر تحديث 26/12/2026.",
+                "confidence": self.conf,
+                "enough": True,
+                "citations": [{"book_id": "b1", "locator": "p.1"}],
+            }, ensure_ascii=False)
+
+    same_hit = books.Hit("b1", "تقرير ميزان (26/12/2026)", "p.1", "انبعت 55 وانحسم 40 والتغطية 45%.", 5.0, 0)
+    res_no_conflict = books.grounded_answer(HighConfLlm(0.90), "شو أرقام ميزان اليوم؟", [same_hit], memory_context=ctx.prompt)
+    assert not res_no_conflict.idk
+    assert res_no_conflict.confidence == pytest.approx(0.7688, abs=1e-4)
+
+    # Grounded answer with an UNRESOLVED conflict caps confidence at <= 0.70 even when model says 0.95
+    conflict_hit = books.Hit("b1", "درس ميزان (25/12/2026)", "p.1", "أرقام ميزان: انبعت 50 وانحسم 39 والتغطية 46.2%.", 5.0, 0)
+    res_conflict = books.grounded_answer(HighConfLlm(0.95), "شو أرقام ميزان اليوم؟", [conflict_hit], memory_context=ctx.prompt)
+    assert not res_conflict.idk
+    assert res_conflict.confidence <= 0.70
+    assert res_conflict.confidence == 0.70
+    assert "انبعت 55" in res_conflict.answer and "انبعت 50" in res_conflict.answer

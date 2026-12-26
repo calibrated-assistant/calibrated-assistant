@@ -812,12 +812,25 @@ class Assistant:
             log.warning("router failed (%s); using the heuristic", type(e).__name__)
         return heuristic_intent(text)
 
-    def chat(self, history: list[dict], lang: str, *, extra: str = "") -> str:
+    def chat(
+        self,
+        history: list[dict],
+        lang: str,
+        *,
+        extra: str = "",
+        calibrate_alpha: float | None = calibration.MIZAN_ALPHA,
+        max_confidence: float | None = None,
+    ) -> str:
         fn = getattr(self.model, "converse", None)
         if fn is None:
             return TEXT[lang]["no_model"]
         raw = fn(friend.SIMPLE_SYSTEM + friend.CONF_RULE + extra, history).strip()
-        text, conf = friend.with_confidence(cutoff.chat_postcheck(calibration.cap_text(raw), lang), lang)
+        text, conf = friend.with_confidence(
+            cutoff.chat_postcheck(calibration.cap_text(raw), lang),
+            lang,
+            alpha=calibrate_alpha,
+            cap=max_confidence,
+        )
         self.last_confidence = conf               # the number shown on this reply (front-ends may also show a badge)
         return text
 
@@ -1193,10 +1206,13 @@ class TelegramBot(tg_extras.ExtrasMixin):
             if self.learner is not None and (final.get("answer") or "idk").lower() == "idk":
                 self.learner.note_idk(intent.statement, "confidence below the threshold")   # a gap to learn from
             return friend.friendly_claim(getattr(self.assistant, "model", None), intent.statement, thought, lang)
-        if not mem_ctx.is_pure_pending_query:
-            book = self._try_book_answer(text, lang, memory_context=mem_block)
-            if book is not None:
-                return book
+        if mem_ctx.is_pure_pending_query:
+            reply, conf = persistent_memory.format_pending_answer(mem_ctx, lang=lang)
+            self.assistant.last_confidence = conf
+            return reply
+        book = self._try_book_answer(text, lang, memory_context=mem_block)
+        if book is not None:
+            return book
         extra = caps + (f"\n\n{mem_block}" if mem_block else "") + "\n\n" + template_for(text)[1]      # the answer's shape follows the kind of request
         return self.assistant.chat(context_for(hist, text), lang, extra=extra)    # clean context unless a follow-up
 
@@ -1464,7 +1480,7 @@ class TelegramBot(tg_extras.ExtrasMixin):
         mem_ctx = self._memory_context(question).prompt if memory_context is None else memory_context
         result = grounded_answer(self.assistant.model, question, hits,
                                  threshold=self.assistant.threshold, cap=self.assistant.cfg.risky_cap, lang=lang,
-                                 memory_context=mem_ctx)
+                                 memory_context=mem_ctx, calibrate_alpha=calibration.MIZAN_ALPHA)
         out = friend.friendly_book_answer(result, titles, lang, getattr(self.assistant, "model", None),
                                           kind=template_for(question)[0])
         self._library_missed = out is None
@@ -1502,7 +1518,7 @@ class TelegramBot(tg_extras.ExtrasMixin):
         mem_ctx = self._memory_context(question).prompt
         result = grounded_answer(self.assistant.model, question, hits,
                                  threshold=self.assistant.threshold, cap=self.assistant.cfg.risky_cap, lang=lang,
-                                 memory_context=mem_ctx)
+                                 memory_context=mem_ctx, calibrate_alpha=calibration.MIZAN_ALPHA)
         if not result.idk:
             self._last_lib.put(self._cur_cid, question, result.hits or hits, lang, result.answer)
         return format_book_answer(lang, result, titles)

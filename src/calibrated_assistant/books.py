@@ -756,7 +756,8 @@ def parse_book_answer(text: str) -> tuple[str, float, bool, list[dict]]:
 
 
 def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float = 0.55, cap: float = 0.95,
-                    lang: str = "ar", memory_context: str = "") -> BookAnswer:
+                    lang: str = "ar", memory_context: str = "",
+                    calibrate_alpha: float | None = None) -> BookAnswer:
     """Answer `question` using only `hits`. Empty hits or a shy model -> IDK. Never invents."""
     idk = "ما بعرف" if lang == "ar" else "I don't know"
     from .relevance import relevant_hits
@@ -832,10 +833,19 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
         cap = min(cap, NARRATIVE_CAP)
     ans = preprint_note([h for h in hits if any(c["book_id"] == h.book_id for c in cites)],
                         dedupe_lines(ans)[:limit + 200], lang)
+    from . import calibration as _cal
     if conflicts:
         from . import persistent_memory as _pm
         ans = _pm.ensure_conflict_mentioned(ans, conflicts, lang=lang)
-    return BookAnswer(ans, min(conf, cap), True, citations=cites, hits=hits, idk=False)
+        cap = min(cap, _cal.UNRESOLVED_CONFLICT_CAP)
+    eff_alpha = calibrate_alpha if calibrate_alpha is not None else (_cal.MIZAN_ALPHA if memory_context else None)
+    if eff_alpha is not None:
+        final_conf = _cal.calibrate_confidence(conf, alpha=eff_alpha, cap=cap)
+        if cap >= threshold:
+            final_conf = max(threshold, final_conf)
+    else:
+        final_conf = min(conf, cap)
+    return BookAnswer(ans, final_conf, True, citations=cites, hits=hits, idk=False)
 
 
 def preprint_note(hits, answer: str, lang: str = "ar") -> str:
