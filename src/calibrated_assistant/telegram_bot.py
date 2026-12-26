@@ -49,6 +49,7 @@ import httpx
 from . import AGENT_NAME, DISPLAY_NAME
 from . import calibration
 from . import cutoff
+from . import persistent_memory
 from . import claims as claimsmod
 from .context import context_for
 from .brain import build_cognition
@@ -887,11 +888,12 @@ def format_memory(lang: str, overall, cats: list) -> str:
 class TelegramBot(tg_extras.ExtrasMixin):
     def __init__(self, api, owners: OwnerStore, assistant: Assistant, offsets: OffsetStore, *,
                  library: Library | None = None, notes=None, sync=None, tasks=None, audit=None, threaded: bool = False,
-                 lease=None, announce: bool = False,
+                 lease=None, announce: bool = False, memory_dir: Path | str | None = None,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep):
         self.api, self.owners, self.assistant, self.offsets = api, owners, assistant, offsets
         self.library = library
         self.notes = notes   # facts taught from Claude (othman_remember), shared through sync
+        self.memory_dir = Path(memory_dir).expanduser() if memory_dir is not None else None
         self.sync = sync     # optional shared store (OTHMAN_SYNC); None = local only
         self.clock, self.sleep = clock, sleep
         self.rate = RateLimiter(clock=clock)
@@ -1169,6 +1171,7 @@ class TelegramBot(tg_extras.ExtrasMixin):
                 return capabilities.describe(capabilities.detect(self), lang)
             return friend.about_me(self.library, self.notes, getattr(self.assistant, "model", None), lang)
         caps = capabilities.prompt_block(capabilities.detect(self))
+        mem_block = self._memory_context(text).prompt
         items = claimsmod.claim_list(text)
         if items:                              # a LIST of claims: split it and judge every item on its own
             lang = reply_lang(text, hint=lang_hint)
@@ -1179,7 +1182,8 @@ class TelegramBot(tg_extras.ExtrasMixin):
                         self.learner.note_idk(st, "confidence below the threshold")
             return claimsmod.format_results(results, lang, total=len(claimsmod.split_items(text)[1]))
         if friend.is_chitchat(text):          # small talk: a greeting is not a claim, so no confidence line
-            return friend.strip_conf_line(self.assistant.chat(context_for(hist, text), lang, extra=caps))
+            chat_extra = caps + (f"\n\n{mem_block}" if mem_block else "")
+            return friend.strip_conf_line(self.assistant.chat(context_for(hist, text), lang, extra=chat_extra))
         intent = self.assistant.classify(text)
         lang = reply_lang(text, hint=lang_hint or intent.lang)
         if intent.kind == "claim":
@@ -1188,10 +1192,10 @@ class TelegramBot(tg_extras.ExtrasMixin):
             if self.learner is not None and (final.get("answer") or "idk").lower() == "idk":
                 self.learner.note_idk(intent.statement, "confidence below the threshold")   # a gap to learn from
             return friend.friendly_claim(getattr(self.assistant, "model", None), intent.statement, thought, lang)
-        book = self._try_book_answer(text, lang)
+        book = self._try_book_answer(text, lang, memory_context=mem_block)
         if book is not None:
             return book
-        extra = caps + "\n\n" + template_for(text)[1]      # the answer's shape follows the kind of request
+        extra = caps + (f"\n\n{mem_block}" if mem_block else "") + "\n\n" + template_for(text)[1]      # the answer's shape follows the kind of request
         return self.assistant.chat(context_for(hist, text), lang, extra=extra)    # clean context unless a follow-up
 
     def _command(self, cid: int, cmd: str, args: list[str], lang: str) -> None:
@@ -1435,7 +1439,10 @@ class TelegramBot(tg_extras.ExtrasMixin):
         return [h for h in self._knowledge_hits(question, min_note_overlap=min_overlap)
                 if str(h.book_id).startswith("note:")]
 
-    def _try_book_answer(self, question: str, lang: str) -> str | None:
+    def _memory_context(self, question: str) -> persistent_memory.MemoryContext:
+        return persistent_memory.build_memory_context(question, memory_dir=self.memory_dir)
+
+    def _try_book_answer(self, question: str, lang: str, *, memory_context: str | None = None) -> str | None:
         """A short friendly answer from the library, or None (then he answers from general knowledge and says so)."""
         self._library_missed = False
         self._sync_pull()
@@ -1450,8 +1457,10 @@ class TelegramBot(tg_extras.ExtrasMixin):
             if str(h.book_id).startswith("note:"):
                 titles[h.book_id] = h.title
         lang = reply_lang(question, hint=lang)
+        mem_ctx = self._memory_context(question).prompt if memory_context is None else memory_context
         result = grounded_answer(self.assistant.model, question, hits,
-                                 threshold=self.assistant.threshold, cap=self.assistant.cfg.risky_cap, lang=lang)
+                                 threshold=self.assistant.threshold, cap=self.assistant.cfg.risky_cap, lang=lang,
+                                 memory_context=mem_ctx)
         out = friend.friendly_book_answer(result, titles, lang, getattr(self.assistant, "model", None),
                                           kind=template_for(question)[0])
         self._library_missed = out is None
@@ -1486,8 +1495,10 @@ class TelegramBot(tg_extras.ExtrasMixin):
             if str(h.book_id).startswith("note:"):
                 titles[h.book_id] = h.title
         lang = reply_lang(question, hint=lang)
+        mem_ctx = self._memory_context(question).prompt
         result = grounded_answer(self.assistant.model, question, hits,
-                                 threshold=self.assistant.threshold, cap=self.assistant.cfg.risky_cap, lang=lang)
+                                 threshold=self.assistant.threshold, cap=self.assistant.cfg.risky_cap, lang=lang,
+                                 memory_context=mem_ctx)
         if not result.idk:
             self._last_lib.put(self._cur_cid, question, result.hits or hits, lang, result.answer)
         return format_book_answer(lang, result, titles)
