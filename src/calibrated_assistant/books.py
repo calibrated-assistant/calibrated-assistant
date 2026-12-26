@@ -756,7 +756,7 @@ def parse_book_answer(text: str) -> tuple[str, float, bool, list[dict]]:
 
 
 def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float = 0.55, cap: float = 0.95,
-                    lang: str = "ar") -> BookAnswer:
+                    lang: str = "ar", memory_context: str = "") -> BookAnswer:
     """Answer `question` using only `hits`. Empty hits or a shy model -> IDK. Never invents."""
     idk = "ما بعرف" if lang == "ar" else "I don't know"
     from .relevance import relevant_hits
@@ -779,7 +779,8 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
                  "(Palestinian/Levantine if it fits). Do not answer in English."
                  if lang == "ar" else
                  "LANGUAGE: the question is in English. Write the answer field in English.")
-    user = f"{lang_line}\n\nQuestion: {question}\n\nExcerpts:\n\n" + "\n\n".join(blocks)
+    mem_part = f"\n\n{memory_context}" if memory_context else ""
+    user = f"{lang_line}\n\nQuestion: {question}{mem_part}\n\nExcerpts:\n\n" + "\n\n".join(blocks)
     fn = getattr(model, "complete_json", None)
     if fn is None:
         return BookAnswer(idk, 0.5, False, hits=hits, idk=True)
@@ -788,6 +789,13 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
     limit = ANSWER_CHARS[kind]
     system = system_with_template(BOOK_ANSWER_PROMPT.replace("under 700 characters", f"under {limit} characters"),
                                   question)                 # the answer's shape follows the kind of request
+    if memory_context:
+        system += (
+            "\nPERSISTENT MEMORY PROVIDED: You may use BOTH the Persistent Memory section and the Excerpts. "
+            "Conflict precedence: live source > newest memory file > library lesson/excerpt. "
+            "If Persistent Memory conflicts with an excerpt, state the conflict explicitly with dates. "
+            "For pending-approval questions («شو مستني موافقتي»), answer from the «ينتظر قرار Allan» sections."
+        )
     try:
         raw = fn(system, user, max_tokens=max(700, limit))
         ans, conf, enough, cites = parse_book_answer(raw)
