@@ -43,9 +43,10 @@ def test_meta_question_gets_a_warm_summary_of_the_library(tmp_path):
         if hasattr(bot.notes, "add") else None
     bot.handle_update(upd(1, OWNER, "ماذا تعرف"))
     out = api.texts()[-1]
-    assert "1 ورقة بحث" in out and "معلومة" in out and "جرّب اسألني" in out
+    assert "1 مصدر" in out and "معلومة" in out and "جرّب اسألني" in out
+    assert "QANTS" in out and "ميزان" in out and "كلها عن" not in out   # a real self-introduction, not a library blurb
     assert out.count("\n1)") == 1 and "2)" in out and "3)" in out          # three example questions
-    assert "ما بعرف" not in out and not any(b in out for b in BAD)
+    assert not any(b in out for b in BAD)                                   # «ما بعرف» is part of the identity line now
     assert model.routed == []                                              # no router, no task
 
 
@@ -176,3 +177,35 @@ def test_update_read_right_after_a_pause_is_not_lost_when_the_lease_lapsed_a_mom
     time.sleep(0.8)
     assert bot.offsets.load() == 6 and len(api.texts()) == 1
     bot._inbox.put(None)
+
+
+def test_self_introduction_describes_the_library_honestly():
+    """«عرّفني عن حالك»: identity (QANTS, Mizan, calibration, «ما بعرف»), and lessons are not counted as papers."""
+    class B:
+        def __init__(self, t):
+            self.title = t
+
+    class L:
+        def list(self):
+            return [B(t) for t in ("ReAct: Synergizing Reasoning and Acting", "Toolformer: Language Models", "MemGPT",
+                                   "Voyager", "Lesson: قواعد ميزان", "Lesson: QANTS Engineering Map",
+                                   "00 — فهرس مكتبة عثمان")]
+
+    class N:
+        def list(self, limit=0):
+            return [1, 2]
+
+    class M:                                   # the old code asked the model to finish «كلها عن»; it must not be used
+        def converse(self, *a, **k):
+            raise AssertionError("about_me must not call the model")
+
+    assert friend.is_meta("عرفني عن حالك") and friend.is_meta("عرّفني عن حالك")
+    out = friend.about_me(L(), N(), M(), "ar")
+    assert "المساعد المعايَر لمشروع QANTS وميزان" in out and "«ما بعرف»" in out
+    assert "7 مصدر" in out and "4 ورقة ودليل" in out and "2 دروس" in out and "1 فهرس" in out
+    assert "2 معلومة محفوظة" in out and "كلها عن" not in out and "7 ورقة بحث" not in out
+    assert not out.rstrip().endswith("أنا عثمان")
+    en = friend.about_me(L(), N(), M(), "en")
+    assert "QANTS" in en and "Mizan" in en and "2 lessons" in en
+    empty = friend.about_me(None, None, None, "ar")
+    assert "QANTS" in empty and "ميزان" in empty
