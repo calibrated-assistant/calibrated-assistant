@@ -390,6 +390,24 @@ class Strategist:
         return self.store.update(pid, plan, feedback)
 
 
+UNSOURCED_COST_AR = "غير محددة (تقدير نوعي بلا رقم موثّق)"
+UNSOURCED_ASSUMPTION_AR = "تقدير نوعي بلا رقم موثّق"
+_MONEY_RE = re.compile(
+    r"[$€£₪]\s*\d|\d[\d,.]*\s*(?:[$€£₪]|دولار|دولارات|شيكل|يورو|USD|EUR|ILS|\busd\b)", re.I)
+_SOURCE_MARK_RE = re.compile(r"مصدر|المصدر|\bsource\b|حسب\s+(?:ملف|تقرير|درس)", re.I)
+
+
+def honest_cost(cost: str) -> str:
+    """A money amount in a strategy's cost with no written source is a made-up figure (live test 28/12: «$200»,
+    «$100», «$150»): show it as unspecified instead. Qualitative costs («منخفضة»، «وقت بس») stay as they are."""
+    c = (cost or "").strip()
+    if not c:
+        return "مش محددة"
+    if _MONEY_RE.search(c) and not _SOURCE_MARK_RE.search(c):
+        return UNSOURCED_COST_AR
+    return c
+
+
 def format_plan(rec: dict) -> str:
     p = rec["plan"]
     lines = [f"🧭 {p['title_ar']} (نسخة {rec['version']}، {rec['id']})"]
@@ -406,13 +424,14 @@ def format_plan(rec: dict) -> str:
                   for d in p["decomposition"]]
     if p["assumptions"]:
         lines.append("الافتراضات:")
-        lines += [f"• {a['text_ar']} ({round(100 * a['confidence'])}%)" for a in p["assumptions"]]
+        # the model's own confidence in an assumption has no source: no percentage (live test 28/12: 85%, 75%, 70%)
+        lines += [f"• {a['text_ar']} ({UNSOURCED_ASSUMPTION_AR})" for a in p["assumptions"]]
     strategies = p.get("strategies") or []
     if strategies or "strategies" in p:
         lines.append(f"الاستراتيجيات ({len(strategies)} من {N_STRATEGIES}):")
         for i, st in enumerate(strategies, 1):
             lines.append(f"{i}) {st['name_ar']}" + (f": {st['approach_ar']}" if st["approach_ar"] else ""))
-            lines.append(f"   الكلفة: {st['cost_ar'] or 'مش محددة'} · المخاطرة: {_AR_LEVEL[st['risk']]}"
+            lines.append(f"   الكلفة: {honest_cost(st['cost_ar'])} · المخاطرة: {_AR_LEVEL[st['risk']]}"
                          + (f" ({st['risk_ar']})" if st["risk_ar"] else ""))
             crit = st["criterion_ar"] if st["criterion_numeric"] else "⚠️ ناقص معيار رقمي"
             lines.append(f"   معيار الحكم: {crit} · موعد الحكم: {st['decide_by'] or '⚠️ ناقص موعد'}")

@@ -80,7 +80,7 @@ def test_pending_answer_has_every_item_with_source_reason_and_buttons(tmp_path):
     assert "PR #22" in reply and "التعلم الذاتي والرادار" in reply
     assert reply.count("المصدر: memory/projects/qants-mizan.md (آخر تحديث: 27/12/2026") == 2
     assert "السبب: الدمج بوابة بإيدك" in reply
-    assert "◉ وافق على البند 1" in reply and "◉ وافق على البند 2" in reply and "◉ أجّل الكل هلّق" in reply
+    assert "◉ بدي أقرر بالبند 1 | السبب:" in reply and "◉ بدي أقرر بالبند 2 | السبب:" in reply and "◉ أجّل الكل هلّق | السبب:" in reply
     assert ar.require_sourced_options(reply) == reply          # the buttons pass the source-and-reason rule
     assert conf <= 0.95
 

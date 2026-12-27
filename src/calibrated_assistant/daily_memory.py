@@ -47,7 +47,12 @@ _TODAY_NUMBERS_RE = re.compile(
     r"\btoday'?s\s+(?:numbers|figures|stats)\b|\bcurrent\s+(?:numbers|figures)\b",
     re.I,
 )
-_NUMBERS_TODAY_RE = re.compile(r"(?:اليوم|هلّ?ق|حالياً|حاليا)\s*[:：]?\s*(?=[^\n]{0,30}\d)")
+# Whole word only: «اليومي» (daily) and «اليومية» are not «اليوم» (today). Live test 28/12: «تقرير عثمان اليومي
+# 27/12/2026» became «تقرير عثمان حسب 27/12/2026: ي 27/12/2026».
+_AR_WORD = "ء-يً-ْ"
+_NUMBERS_TODAY_RE = re.compile(
+    r"(?<![" + _AR_WORD + r"])(?:اليوم|هلّ?ق|حالياً|حاليا)(?![" + _AR_WORD + r"])\s*[:：]?\s*(?=[^\n]{0,30}\d)"
+)
 
 
 class DailyMemoryError(ValueError):
@@ -231,7 +236,16 @@ def enforce_source_date(answer: str, memory_context: str, *, lang: str = "ar", n
     if src < today:
         repl = f"أرقام {label}" if lang == "ar" else f"the {label} figures"
         out = _TODAY_NUMBERS_RE.sub(repl, out)
-        out = _NUMBERS_TODAY_RE.sub(f"حسب {label}: " if lang == "ar" else f"as of {label}: ", out)
+        repl_today = f"حسب {label}: " if lang == "ar" else f"as of {label}: "
+
+        def _today_word(m: re.Match) -> str:
+            # «اليوم (28/12/2026)» names today's date, not the figures: leave it (live test 28/12 turned
+            # «لم يُفحص مصدر حي اليوم (28/12/2026)» into «… حسب 27/12/2026: (28/12/2026)»).
+            rest = out[m.end():].lstrip()
+            if rest.startswith("(") and _DATE_RE.match(rest[1:].lstrip()):
+                return m.group(0)
+            return repl_today
+        out = _NUMBERS_TODAY_RE.sub(_today_word, out)
     stated = [d for d in (parse_date(m.group(0)) for m in _DATE_RE.finditer(out)) if d]
     if stated and max(stated) < src:          # the reply quotes an older date than the newest memory file
         from .answer_rules import insert_before_conf
