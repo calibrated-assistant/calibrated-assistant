@@ -828,3 +828,86 @@ def test_shorten_without_model_keeps_conflict_line_verbatim():
     out = friend.shorten(None, long + "\n" + line)
     assert line in out
     assert friend.shorten(None, "قصير بلا تعارض") == "قصير بلا تعارض"
+
+
+# ------------------------------------------------------------------ live Test 2 after PR #45: exact form, but التغطية omitted
+
+PR45_LIVE_TEST2_OUTPUT = (
+    "آخر أرقامك على ميزان (حسب ملف الذاكرة memory/projects/qants-mizan.md، آخر تحديث 26/12/2026 حوالي 17:20 "
+    "بتوقيت القدس): انبعت 55، انحسم 40، دقة 55.6%، متوسط الثقة 68.1%، تغطية 45%، Brier 0.2221، "
+    "خطأ المعايرة 0.1782، ولا أخطاء بثقة عالية.\n"
+    "الذاكرة (memory/projects/qants-mizan.md، بتاريخ 26/12/2026): انبعت 55، انحسم 40 مقابل المكتبة "
+    "(«Lesson: تعديل من Allan: معايرة الثقة والتحقق من المصادر (25/12/2026)»): انبعت 50، انحسم 39. "
+    "لم يُفحص مصدر حي في هذا الرد، فتُرجّح الذاكرة الأحدث على درس المكتبة."
+)
+
+
+def test_exact_form_conflict_line_missing_coverage_is_replaced_by_complete_line(tmp_path):
+    """The model wrote the exact dated form but only انبعت/انحسم. The incomplete line must be replaced
+    in place by the single complete deterministic line, which includes التغطية 45% vs 46.2%, and that
+    line must survive friend.shorten() / friendly_book_answer() verbatim."""
+    import re
+    from calibrated_assistant import calibration, friend
+    from calibrated_assistant.templates import template_for
+
+    ctx, hit = _mizan_conflict_fixture(tmp_path)
+    conflicts = pm.detect_memory_conflicts(ctx.prompt, [hit])
+    assert conflicts
+    deterministic = pm.conflict_comparison_line(conflicts)
+
+    class LiveTest2Llm:
+        def complete_json(self, system, user, max_tokens=700):
+            return json.dumps({
+                "answer": PR45_LIVE_TEST2_OUTPUT,
+                "confidence": 0.95,
+                "enough": True,
+                "citations": [{"book_id": "lesson_mizan", "locator": "p.1"}],
+            }, ensure_ascii=False)
+
+    question = "شو آخر أرقامي على ميزان اليوم؟"
+    res = books.grounded_answer(LiveTest2Llm(), question, [hit], memory_context=ctx.prompt,
+                                calibrate_alpha=calibration.MIZAN_ALPHA)
+    assert not res.idk
+    assert deterministic in res.answer, res.answer
+    # the incomplete model line is gone, and there is exactly one comparison
+    assert "بتاريخ 26/12/2026): انبعت 55، انحسم 40 مقابل المكتبة" not in res.answer
+    assert res.answer.count("مقابل المكتبة") == 1, res.answer
+
+    class CollapsingShortenLlm:
+        calls = 0
+
+        def converse(self, system, history):
+            CollapsingShortenLlm.calls += 1
+            return ("آخر أرقامك: انبعت 55، انحسم 40.\n"
+                    "الذاكرة 55/40، المكتبة 50/39.\n"
+                    "الذاكرة أحدث فاخدناها.")
+
+    kind = template_for(question)[0]
+    out = friend.friendly_book_answer(res, {"lesson_mizan": hit.title}, "ar", CollapsingShortenLlm(), kind=kind)
+    assert out is not None
+    assert kind not in ("list", "steps", "analysis")
+    assert deterministic in out, out
+    assert out.count("مقابل المكتبة") == 1, out
+    m = re.search(
+        r"الذاكرة \(memory/projects/qants-mizan\.md، بتاريخ [^)]*\): ([^\n]*?)مقابل المكتبة \((.*)\): ([^\n]*)",
+        out,
+    )
+    assert m, out
+    for metric in ("انبعت 55", "انحسم 40", "التغطية 45%"):
+        assert metric in m.group(1), out
+    for metric in ("انبعت 50", "انحسم 39", "التغطية 46.2%"):
+        assert metric in m.group(3), out
+    assert "المصدر الحي" not in out and "الأرقام الحية" not in out
+    assert not pm.has_false_live_source_claim(out), out
+    assert res.confidence <= 0.70
+    assert res.confidence == calibration.calibrate_confidence(0.95, cap=calibration.UNRESOLVED_CONFLICT_CAP)
+
+
+def test_complete_exact_form_conflict_line_is_left_unchanged():
+    conflicts = ["اختلاف أرقام — الذاكرة (memory/projects/qants-mizan.md، بتاريخ 26/12/2026): انبعت 55 "
+                 "مقابل المكتبة («درس»): انبعت 50"]
+    already = (
+        "تعارض: الذاكرة (memory/projects/qants-mizan.md، بتاريخ 26/12/2026): انبعت 55 "
+        "مقابل المكتبة («درس»): انبعت 50. لم يُفحص مصدر حي في هذا الرد، فتُرجّح الذاكرة الأحدث على درس المكتبة."
+    )
+    assert pm.ensure_conflict_mentioned(already, conflicts) == already

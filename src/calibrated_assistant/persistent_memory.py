@@ -1011,6 +1011,85 @@ def format_conflict_prompt(conflicts: list[str]) -> str:
     return "\n".join(lines)
 
 
+
+def _has_deterministic_conflict_line(text: str) -> bool:
+    return any(
+        ln.strip().startswith(("تعارض غير محسوم من مصدر حي", "Conflict not resolved by a live source"))
+        for ln in (text or "").splitlines()
+    )
+
+
+def _comparison_sides(line: str) -> tuple[str, str] | None:
+    """Split an exact-form comparison into (memory-side metrics, library-side metrics)."""
+    m = re.search(r"الذاكرة\s*\([^()]*،\s*بتاريخ[^()]*\)\s*:(.*?)مقابل\s+المكتبة\s*\(", line)
+    if not m:
+        return None
+    mem_side = m.group(1)
+    rest = line[m.end():]
+    depth = 1
+    idx = 0
+    while idx < len(rest) and depth:
+        if rest[idx] == "(":
+            depth += 1
+        elif rest[idx] == ")":
+            depth -= 1
+        idx += 1
+    lib_side = rest[idx:]
+    if ":" in lib_side:
+        lib_side = lib_side.split(":", 1)[1]
+    return mem_side, lib_side
+
+
+def _required_metric_keys(conflicts: list[str]) -> tuple[set[str], set[str]]:
+    mem_keys: set[str] = set()
+    lib_keys: set[str] = set()
+    for c in conflicts:
+        sides = _comparison_sides(c)
+        if not sides:
+            continue
+        mem_keys |= set(extract_named_metrics(sides[0]))
+        lib_keys |= set(extract_named_metrics(sides[1]))
+    return mem_keys, lib_keys
+
+
+def _line_omits_matched_metric(line: str, mem_keys: set[str], lib_keys: set[str]) -> bool:
+    sides = _comparison_sides(line)
+    if sides is None:
+        return False
+    have_mem = set(extract_named_metrics(sides[0]))
+    have_lib = set(extract_named_metrics(sides[1]))
+    return bool((mem_keys - have_mem) or (lib_keys - have_lib))
+
+
+def _replace_incomplete_comparison_lines(answer: str, conflicts: list[str], lang: str) -> str:
+    """Replace an exact-form comparison line that omits a matched metric with the complete deterministic line.
+
+    Live Test 2 after PR #45: the model wrote «الذاكرة (...، بتاريخ ...): انبعت 55، انحسم 40 مقابل المكتبة (...):
+    انبعت 50، انحسم 39», which matches the exact form but drops التغطية 45% vs 46.2%. Because the form matched,
+    the complete deterministic line was never added. Replace such a line in place; never leave two comparison lines.
+    """
+    mem_keys, lib_keys = _required_metric_keys(conflicts)
+    if not mem_keys and not lib_keys:
+        return answer
+    deterministic = conflict_comparison_line(conflicts, lang)
+    lines = answer.splitlines()
+    complete_present = deterministic in answer or any(
+        _EXACT_COMPARISON_RE.search(ln) and not _line_omits_matched_metric(ln, mem_keys, lib_keys)
+        for ln in lines
+    )
+    out: list[str] = []
+    inserted = False
+    for ln in lines:
+        if _EXACT_COMPARISON_RE.search(ln) and _line_omits_matched_metric(ln, mem_keys, lib_keys):
+            if complete_present or inserted:
+                continue  # a complete comparison is already kept: drop the incomplete duplicate
+            out.append(deterministic)
+            inserted = True
+            continue
+        out.append(ln)
+    return "\n".join(out)
+
+
 def ensure_conflict_mentioned(answer: str, conflicts: list[str], lang: str = "ar",
                              live_source_checked: bool = False) -> str:
     """Guarantee explicit, honest conflict disclosure in the final answer.
@@ -1040,7 +1119,9 @@ def ensure_conflict_mentioned(answer: str, conflicts: list[str], lang: str = "ar
 
     out = sanitize_false_live_source_claims(answer)
     if _EXACT_COMPARISON_RE.search(out):
-        if lang == "ar" and "لم يُفحص مصدر حي" not in out and "لم يفحص مصدر حي" not in out:
-            out = f"{out.rstrip()}\n{NO_LIVE_SOURCE_NOTE_AR}."
-        return out
+        out = _replace_incomplete_comparison_lines(out, conflicts, lang)
+        if _EXACT_COMPARISON_RE.search(out) or _has_deterministic_conflict_line(out):
+            if lang == "ar" and "لم يُفحص مصدر حي" not in out and "لم يفحص مصدر حي" not in out:
+                out = f"{out.rstrip()}\n{NO_LIVE_SOURCE_NOTE_AR}."
+            return out
     return f"{out.rstrip()}\n{conflict_comparison_line(conflicts, lang)}"
