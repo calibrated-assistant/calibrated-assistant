@@ -143,7 +143,18 @@ def redact(text: object) -> str:
 
 READ_ONLY_ACTIONS = frozenset({"read", "search", "list", "draft", "summarize", "remember", "forget_own_fact",
                                "notify_owner"})
-OWNER_CLICK_ACTIONS = frozenset({"send", "publish", "delete", "spend"})
+OWNER_CLICK_ACTIONS = frozenset({"send", "publish", "delete", "spend", "merge", "deploy", "prices", "partnerships"})
+# Allan's fixed gates (27 Dec 2026): each needs his explicit word, every time. Never loosened from a chat or a lesson.
+ALLAN_GATES = {
+    "send": "الإرسال باسمه خارج القوالب",
+    "merge": "الدمج",
+    "publish": "النشر",
+    "deploy": "النشر على السيرفر",
+    "delete": "الحذف",
+    "spend": "الصرف",
+    "prices": "الأسعار",
+    "partnerships": "الشراكات",
+}
 
 
 class ApprovalRequired(PermissionError):

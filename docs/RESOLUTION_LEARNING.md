@@ -27,3 +27,19 @@ Allan's spec, in short. Nothing here runs by itself, sends anything, or changes 
 - Every strategic plan first breaks the problem into its basic parts, each marked fact (only with a source),
   assumption or unknown, and the plan shows them under «التفكيك من الصفر». A «fact» without a source is shown
   as an assumption. (The rest of Allan's section 3 was cut off in his message and is not implemented yet.)
+
+## 4. Final spec additions (27 Dec 2026, later the same night)
+- Strategy: decompose from zero, list assumptions, EXACTLY 3 strategies (cost, risk, numeric criterion, decision
+  date) and one recommendation with a reason. Missing pieces trigger one repair call, and what is still missing is
+  shown with ⚠️, never hidden. A chat message about a strategy («استراتيجية») is routed to this planner.
+- Solution paths (`explore.solution_paths`): 3 really different paths, exactly one unconventional, each with what
+  breaks it and when to drop it. Examples are kept only with a source id that was actually given; sentences with a
+  number and no source are removed.
+- Live rules (`answer_rules`): decision buttons («◉» lines) stay only with a written source and reason above them;
+  «ما في معلومات» about a figure that is in memory is rebuilt from the memory file with its date, «no live source
+  checked» and confidence ≤ 70%; a conflict reply is capped at 70% and says whether a live source was checked.
+- «شو مستني موافقتي؟» lists every item with its source file, date and reason, and ends with numbered decision
+  buttons.
+- Allan's gates (`policy.ALLAN_GATES`): send outside templates, merge, publish/deploy, delete, spend, prices,
+  partnerships. Fixed constants pinned by tests: α 0.672, conflict cap 0.70, hard cap 0.95.
+- «درس من آخر حسم» in chat returns the newest logged resolution's proposed lesson (never applied).

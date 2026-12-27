@@ -238,5 +238,6 @@ def enforce_source_date(answer: str, memory_context: str, *, lang: str = "ar", n
             tail += " (مش اليوم، والفحص الحي ممكن يكون تغيّر)." if src < today else " (اليوم)."
         else:
             tail = f"📅 Source of these figures: {rel}, dated {label}" + (" (not today)." if src < today else " (today).")
-        out = out.rstrip() + "\n" + tail
+        from .answer_rules import insert_before_conf
+        out = insert_before_conf(out, tail)
     return out

@@ -1210,15 +1210,43 @@ class TelegramBot(tg_extras.ExtrasMixin):
             reply, conf = persistent_memory.format_pending_answer(mem_ctx, lang=lang)
             self.assistant.last_confidence = conf
             return reply
+        from . import answer_rules
+        routed = self._route_method(text, lang)      # strategy / solution paths / lesson from the last resolution
+        if routed is not None:
+            return routed
         book = self._try_book_answer(text, lang, memory_context=mem_block)
         if book is not None:
+            book, conf = answer_rules.apply_all(text, book, mem_block, lang=lang)
+            if conf is not None:
+                self.assistant.last_confidence = conf
             return book
         extra = caps + (f"\n\n{mem_block}" if mem_block else "") + "\n\n" + template_for(text)[1]      # the answer's shape follows the kind of request
         reply = self.assistant.chat(context_for(hist, text), lang, extra=extra)    # clean context unless a follow-up
-        if mem_block:                          # Allan's rule 27/12: memory figures always carry their source date
-            from . import daily_memory
-            reply = daily_memory.enforce_source_date(reply, mem_block, lang=lang)
+        reply, conf = answer_rules.apply_all(text, reply, mem_block, lang=lang)   # Allan's live rules 27/12
+        if conf is not None:
+            self.assistant.last_confidence = conf
         return reply
+
+    def _route_method(self, text: str, lang: str) -> str | None:
+        """Allan's methods (27/12/2026): a strategy request gets 3 strategies + one pick, a request for solution
+        paths gets 3 different paths, and «درس من آخر حسم» gets the newest proposed lesson (never applied)."""
+        from . import answer_rules, resolution_learning as rl
+        parts: list[str] = []
+        if answer_rules.wants_strategy(text) and self.strategist is not None:
+            from .strategy import StrategyError, format_plan
+            try:
+                parts.append(format_plan(self.strategist.build(text)))
+            except StrategyError as e:
+                parts.append(f"ما قدرت أبني الخطة هلّق: {e}")
+        elif answer_rules.wants_paths(text):
+            from .explore import format_solutions, solution_paths
+            res = solution_paths(getattr(self.assistant, "model", None), text, library=self.library,
+                                 notes=self.notes, lang=lang)
+            parts.append(format_solutions(res))
+        if answer_rules.wants_lesson(text):
+            folder = rl.default_folder(memory_dir=self.memory_dir)
+            parts.append(rl.format_latest_lesson(rl.latest_lesson(folder)))
+        return "\n\n".join(parts) if parts else None
 
     def _command(self, cid: int, cmd: str, args: list[str], lang: str) -> None:
         t = TEXT[lang]

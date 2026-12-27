@@ -66,7 +66,7 @@ class Resolution:
     question: str
     answer: str                    # "yes" | "no" | "idk"
     confidence: float              # the confidence Othman declared on Mizan (0.5-1.0)
-    outcome: bool                  # the resolved truth of the question
+    outcome: bool | None           # the resolved truth (None: resolved, but the public record does not show it)
     resolved_at: str               # ISO date or datetime
     category: str = "future_event"
     has_source: bool = False       # did the answer rest on a checked source?
@@ -78,7 +78,9 @@ class Resolution:
 
     @property
     def correct(self) -> bool | None:
-        return None if not self.answered else ((self.answer == "yes") == bool(self.outcome))
+        if not self.answered or self.outcome is None:
+            return None
+        return (self.answer == "yes") == bool(self.outcome)
 
     @property
     def resolved_date(self) -> date:
@@ -93,7 +95,8 @@ class Resolution:
         if not 0.0 <= conf <= 1.0:
             raise ValueError("confidence must be in [0, 1]")
         return cls(qid=str(d["qid"]), question=str(d.get("question", ""))[:500], answer=ans, confidence=conf,
-                   outcome=bool(d["outcome"]), resolved_at=str(d["resolved_at"]),
+                   outcome=None if d.get("outcome") is None else bool(d["outcome"]),
+                   resolved_at=str(d["resolved_at"]),
                    category=str(d.get("category", "future_event")), has_source=bool(d.get("has_source", False)),
                    raw_confidence=None if d.get("raw_confidence") is None else float(d["raw_confidence"]))
 
@@ -156,10 +159,16 @@ def extract_lesson(rec: Resolution, *, now: datetime | None = None) -> Lesson:
     cat = rec.category
     if not rec.answered:
         kind = "idk_resolved"
-        text = (f"بفئة {cat} قلت «ما بعرف» والجواب طلع {'نعم' if rec.outcome else 'لا'}. "
+        told = ("" if rec.outcome is None else f" والجواب طلع {'نعم' if rec.outcome else 'لا'}")
+        text = (f"بفئة {cat} قلت «ما بعرف»{told}. "
                 "ابحث عن مصدر بيقدر يحسم هالنوع قبل ما تقول «ما بعرف» المرة الجاية.")
         metric = f"التغطية بفئة {cat} على آخر 10 أسئلة محسومة"
         target = "≥ 40% بدون ما تنزل الدقة تحت 55%"
+    elif rec.correct is None:
+        kind = "outcome_unknown"
+        text = f"جاوبت بثقة {pct}% بفئة {cat}، والنتيجة مش ظاهرة بالسجل العام لسا. ما في درس قبل ما تبين."
+        metric = f"النتيجة الرسمية لهالسؤال بفئة {cat}"
+        target = "تنقرا من سجل الحسم قبل أي درس"
     elif rec.correct is False and c > HIGH_CONF and not rec.has_source:
         kind = "high_conf_wrong_unsourced"
         text = f"غلطت بثقة {pct}% بفئة {cat} بدون مصدر. فوق 90% ممنوع بدون مصدر مفحوص."
@@ -380,13 +389,33 @@ class ResolutionLearner:
         wk = [r for r in self.log.all() if start <= r.resolved_date <= end]
         lessons = [x for x in self.proposals.all() if x["qid"] in {r.qid for r in wk}]
         priority = ("high_conf_wrong_unsourced", "overconfident_wrong", "wrong", "idk_resolved",
-                    "underconfident_right", "right")
+                    "underconfident_right", "right", "outcome_unknown")
         lessons.sort(key=lambda x: priority.index(x["kind"]) if x["kind"] in priority else 99)
         top = lessons[0]["text_ar"] if lessons else ""
         return prop, weekly_report(week, wk, st, top)
 
 
-def default_folder(env=None) -> Path:
-    env = env if env is not None else os.environ
-    base = env.get("OTHMAN_WORK_DIR") or str(Path.home() / ".local" / "share" / "calibrated-assistant" / "work")
-    return Path(base) / "learning" / "resolutions"
+def latest_lesson(folder: Path | str) -> tuple[Resolution, dict] | None:
+    """The newest logged resolution and its proposed lesson (read-only), or None when nothing is logged."""
+    L = ResolutionLearner(folder)
+    recs = L.log.all()
+    if not recs:
+        return None
+    last = max(recs, key=lambda r: (r.resolved_at, r.qid))
+    les = next((x for x in L.proposals.all() if x["qid"] == last.qid), None)
+    return last, (les or asdict(extract_lesson(last)))
+
+
+def format_latest_lesson(item: tuple[Resolution, dict] | None) -> str:
+    if item is None:
+        return "ما في حسم مسجّل عندي لسا، فما عندي درس من آخر حسم."
+    r, les = item
+    return (f"درس من آخر حسم ({r.qid}، انحسم {r.resolved_at[:10]}):\n"
+            f"- الدرس: {les['text_ar']}\n- القياس: {les['metric']} → {les['target']}\n"
+            f"- الحالة: مقترح بس، ما بيتطبق على قواعدي إلا بموافقة علان.")
+
+
+def default_folder(env=None, memory_dir=None) -> Path:
+    """<work folder>/learning/resolutions, next to memory/ (same work folder as the persistent memory)."""
+    from . import persistent_memory as pm
+    return pm.memory_root(env=env, memory_dir=memory_dir).parent / "learning" / "resolutions"
