@@ -567,6 +567,8 @@ def format_pending_answer(
 
     if lang == "ar" and total_items > 0:          # one-tap decisions, each tied to a numbered item with its source
         lines.append("")
+        if total_items > 3:
+            lines.append(f"للبنود من 4 لـ{total_items} اكتبلي رقم البند وقرارك.")
         lines += [f"◉ وافق على البند {i}" for i in range(1, min(total_items, 3) + 1)]
         lines.append("◉ أجّل الكل هلّق")
     body = "\n".join(lines).strip()

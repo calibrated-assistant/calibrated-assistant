@@ -117,3 +117,8 @@ def test_library_answer_path_applies_the_date_rule(tmp_path):
                         memory_context=_ctx("26/12/2026"))
     assert not r.idk
     assert "أرقام اليوم" not in r.answer and "26/12/2026" in r.answer
+
+
+def test_older_date_in_reply_gets_a_newer_figures_note():
+    out = dm.enforce_source_date("حسب الذاكرة بتاريخ 26/12/2026: التغطية 45%.\n(ثقة 69٪)", _ctx("27/12/2026"), now=NOW)
+    assert "⚠️ ملف الذاكرة فيه أرقام أحدث بتاريخ 27/12/2026" in out and out.endswith("(ثقة 69٪)")

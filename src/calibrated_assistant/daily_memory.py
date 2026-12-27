@@ -232,7 +232,13 @@ def enforce_source_date(answer: str, memory_context: str, *, lang: str = "ar", n
         repl = f"أرقام {label}" if lang == "ar" else f"the {label} figures"
         out = _TODAY_NUMBERS_RE.sub(repl, out)
         out = _NUMBERS_TODAY_RE.sub(f"حسب {label}: " if lang == "ar" else f"as of {label}: ", out)
-    if label not in out and src.isoformat() not in out:
+    stated = [d for d in (parse_date(m.group(0)) for m in _DATE_RE.finditer(out)) if d]
+    if stated and max(stated) < src:          # the reply quotes an older date than the newest memory file
+        from .answer_rules import insert_before_conf
+        note = (f"⚠️ ملف الذاكرة فيه أرقام أحدث بتاريخ {label} ({rel})." if lang == "ar"
+                else f"⚠️ The memory file has newer figures dated {label} ({rel}).")
+        return insert_before_conf(out, note)
+    if not stated:
         if lang == "ar":
             tail = f"📅 مصدر الأرقام: {rel} بتاريخ {label}"
             tail += " (مش اليوم، والفحص الحي ممكن يكون تغيّر)." if src < today else " (اليوم)."
