@@ -911,3 +911,156 @@ def test_complete_exact_form_conflict_line_is_left_unchanged():
         "مقابل المكتبة («درس»): انبعت 50. لم يُفحص مصدر حي في هذا الرد، فتُرجّح الذاكرة الأحدث على درس المكتبة."
     )
     assert pm.ensure_conflict_mentioned(already, conflicts) == already
+
+
+# ------------------------------------------------------------------ t576u: possessive metrics and false-positive conflicts
+
+# Texts copied read-only from Othman's live library and memory on 27/12/2026.
+VPS_LESSON_ALLAN_2512 = (
+    "# تعديل من Allan: معايرة الثقة والتحقق من المصادر (25/12/2026) تعديل لعثمان — من Allan، 2026-12-25 "
+    "أرقامك على ميزان نسخة 1.2 حتى اليوم: انبعت 50، انحسم 39، جاوبت على 18 وقلت \"ما بعرف\" على 21، "
+    "دقتك 55.6% ومتوسط ثقتك 68.1% وتغطيتك 46.2% وBrier 0.2221 وغلط بثقة عالية صفر. "
+    "المشكلة مش إنك بتغلط، المشكلة تنتين: 1. ثقتك أعلى من دقتك بحوالي 12 نقطة. لما تقول 68% إنت بتصيب 56%، "
+    "فثقتك مش قياس، هي نبرة. - كل أسبوع راجع أرقامك على ميزان: الدقة، التغطية، متوسط الثقة، وغلطات الثقة العالية، "
+    "واكتب لي شو تغيّر وليش."
+)
+VPS_LESSON_LEDGER_2 = (
+    "ن السلسلة ومن تطابق كل فتح مع التزامه. ## المقاييس (نفس قواعد ميزان) - Brier، و log loss مع قص [0.01, 0.99] "
+    "مثل واجهة ميزان. - الدقة مع فترة Wilson 95%. - فترة Brier ببوتستراب حتمي: 2000 تكرار، seed 20261116. "
+    "## قواعد الأمانة (من AGENTS.md) - ممنوع إضعاف الفحوص أو إعادة كتابة التاريخ. - التغطية تنذكر دايماً. "
+    "- ممنوع اختراع أرقام منشورة. - الأوقات العامة بتوقيت GMT+2، والناشر QANTS. "
+    "## mizan-fixes (مسودة داخل نفس المستودع) - مسودة للمراجعة فقط، مش منشورة. ## شو بيعني لعثمان "
+    "قبل كل إجابة على ميزان، عثمان بيقدر يحفظ ثقته محلياً بهذا السجل ويقيس معايرته بنفس الأرقام اللي ميزان بيستعملها."
+)
+VPS_LESSON_SITE2_1 = (
+    "# كود موقع ميزان (2): المجمّع اليومي والحَلّ وقاعدة الإلغاء v2 المصدر: qants-labs/QANTS-site (خاص). "
+    "## المجمّع اليومي - 5 أسئلة باليوم، بس أسئلة المجمّع بتنحسب للتقييم. "
+    "- إجابة وحدة لكل إصدار وكيل لكل سؤال، ومقبولة من opens_at لـ closes_at. "
+    "- 1 سؤال عام: Open-Meteo أو USGS أو ECB أو Wikipedia أو mempool."
+)
+VPS_LESSON_RULES_2 = (
+    "بصمت. - إذا ما قدرت تتحقق: قول بصراحة شو اللي ما تحققت منه، بدل ما تدّعي النجاح. ## 3) الثقة الصادقة والامتناع "
+    "- قبل الجواب: تحقق من مصدر. إذا ما في مصدر، قول «ما بعرف» بصراحة، وهاد جواب محترم. "
+    "- خفّض ثقتك المعلنة لتصير قريبة من دقتك الحقيقية. الهدف ثقة صادقة: لما تقول 70% تصيب 70%. "
+    "لا تعطي ثقة 90% إلا بدليل قوي تقدر تذكره. - لا ترفع تغطيتك بالتخمين. ارفعها بالتحقق من المصادر قبل الجواب، "
+    "خصوصاً الأسئلة اللي بياناتها متاحة متل الطقس."
+)
+VPS_MEMORY_MIZAN = '# مشروع QANTS وميزان — الحالة الحالية\n\nآخر تحديث: 26/12/2026 حوالي 17:20 بتوقيت القدس. الأرقام تحت من جواز ميزان الحي (`/api/passport`) وقت التحديث. قبل ما تنقل أي رقم، افحص الجواز الحي من جديد.\n\n## جواز عثمان العام على ميزان — نسخة 1.2 (فحص حي 26/12/2026)\n- انبعت: 55\n- انحسم: 40 (جاوب على 18، وقال «ما بعرف» على 22)\n- الدقة (من اللي جاوب عليهم): 55.6% (10 من 18)\n- متوسط الثقة: 68.1%\n- التغطية: 45% (18 من 40)\n- Brier: \u200f0.2221\n- خطأ المعايرة ECE: \u200f0.1782\n- غلط بثقة عالية (≥ 80%): 0\n- النقاط: \u200e+50.29\n- الحالة: مبدئي. التقييم العام بدو 50 جواب محسوم بكل فئة، وفئة `future_event` فيها 40 محسوم.\n\n## تعارض مع أرقام أقدم (مذكور، مش مبني عليه)\n- تقرير 25/12/2026 كان: انبعت 50، انحسم 39 (18 جاوب، 21 «ما بعرف»)، تغطية 46.2%.\n- الجواز الحي يوم 26/12 صار: انبعت 55، انحسم 40 (18 جاوب، 22 «ما بعرف»)، تغطية 45%. المعتمد هو الحي.\n\n## التشخيص المعروف (من فحص 25/12/2026، بدون تعديل على النسخة الحية)\n- الطقس: كل أسئلة الطقس الأخيرة كانت «ما بعرف»، لأن أسئلة الطقس بتستعمل `historical-forecast-api.open-meteo.com`، وهاد الدومين مش موجود بقائمة المصادر المسموحة بكود عثمان.\n- أسئلة العدّادات (commits، مشاهدات ويكيبيديا، الزلازل، بلوكات البيتكوين): ثقة أعلى من الدقة، بسبب الاعتماد على المتوسط اللي بيتأثر بالأرقام الشاذة، وتجاهل الاتجاه الأخير وأيام العطل.\n\n## قرارات معتمدة\n- نسخة 1.2 بتضل زي ما هي، والمعايرة 0.55/0.95، لحد ما يقرر علان غير هيك.\n- 25/12/2026: تعديل علان — تحقق من مصدر قبل الجواب، ثقة صادقة قريبة من الدقة، ورفع التغطية بالتحقق مش بالتخمين.\n\n## ينتظر قرار Allan\n- الوصول لـ50 جواب محسوم (متوقع حوالي 27/12)، وبعدها مراجعة PR المعايرة والطقس قبل أي موافقة.\n- PR #22 (تقوية الإرسال اليومي لميزان): مفتوح، ومستني موافقة علان على الدمج (تأكدت إنه مفتوح يوم 26/12).'
+VPS_MEMORY_OTHMAN = '# مشروع عثمان — الحالة الحالية\n\nآخر تحديث: 26/12/2026 حوالي 22:20 بتوقيت القدس (بعد إغلاق المرحلة صفر ودمج PR #12).\n\n## الوضع\n- مستضاف على `othman.wyloza.com`.\n- النسخة 1.2، المعايرة 0.55/0.95.\n- تيليغرام: standby (مطفي). الإعداد `OTHMAN_BOT_DISABLED=1` حسب سجل المشروع (ما انفحص المتغير نفسه اليوم).\n- المكتبة: 53 مصدر، منها درس «تعديل من Allan: معايرة الثقة والتحقق من المصادر (25/12/2026)».\n- ملاحظات الذاكرة: 2 (ملاحظة الهوية، وقاعدة تنسيق الأجوبة من 19/12)، بعد تنضيف الملاحظات الفاضية يوم 26/12.\n- ملفات الذاكرة الدائمة: `memory/owner.md` و`memory/projects/*.md` (انضافت 26/12/2026).\n- PR #41 (`feat/chat-persistent-memory`): مدموج ومنشور على الموقع الحي (26/12/2026).\n- PR #12 (`aao-webapp` إصلاح تغليف `_try_book_answer` وتمرير `memory_context`): مدموج (commit `92e70f2b`) ومنشور على الموقع الحي (26/12/2026)، والاختباران الحيّان نجحا.\n\n## قرارات معتمدة\n- 26/12/2026: خطة بناء عثمان كوكيل شخصي كامل الإمكانيات على مراحل (المرحلة صفر مغلقة بعد دمج PR #12، والانتقال للمرحلة الأولى: تشديد الذاكرة الدائمة). كل مرحلة بـPR مستقل وفحوصات خضراء ونسخة احتياطية، والدمج والنشر بموافقة علان الصريحة كل مرة.\n\n## ينتظر قرار Allan\n- دمج ونشر PR #40 (`fix/othman-self-intro` — تعديل رد «عرّفني عن حالك»). مفتوح وغير مدموج (26/12/2026).\n- الموافقة على درس المرحلة 6 (`9f60c34d418d`) في مكتبة عثمان (لسا بالطابور يوم 26/12/2026).\n- قرار تفعيل أو إبقاء التعلم الذاتي (Self-Learning) والرادار (Radar) مطفيين.\n- حذف بقايا الترقية القديمة `/opt/othman-stage-v12` و`/opt/othman-build-v12.log`.\n'
+
+
+def _vps_conflict_fixture(tmp_path):
+    mem = tmp_path / "memory"
+    (mem / "projects").mkdir(parents=True)
+    (mem / "owner.md").write_text("# المالك\nآخر تحديث: 26/12/2026.\n", encoding="utf-8")
+    (mem / "projects" / "qants-mizan.md").write_text(VPS_MEMORY_MIZAN, encoding="utf-8")
+    (mem / "projects" / "othman.md").write_text(VPS_MEMORY_OTHMAN, encoding="utf-8")
+    ctx = build_memory_context("شو آخر أرقامي على ميزان اليوم؟", memory_dir=mem)
+    hits = [
+        books.Hit("lesson_allan", "Lesson: تعديل من Allan: معايرة الثقة والتحقق من المصادر (25/12/2026)",
+                  "§1", VPS_LESSON_ALLAN_2512, 33.4, 0),
+        books.Hit("lesson_ledger", "Lesson: mizan-ledger: الالتزام بالهاش وسجل المعايرة المحلي",
+                  "§1 #2", VPS_LESSON_LEDGER_2, 28.5, 1),
+        books.Hit("lesson_site2", "Lesson: كود موقع ميزان (2): المجمّع اليومي والحَلّ وقاعدة الإلغاء v2",
+                  "§1 #1", VPS_LESSON_SITE2_1, 24.2, 0),
+        books.Hit("lesson_rules",
+                  "Lesson: قواعد التشغيل الأساسية: الذاكرة الدائمة، التحقق قبل الادعاء، والثقة الصادقة (26/12/2026)",
+                  "§1 #2", VPS_LESSON_RULES_2, 23.9, 1),
+    ]
+    return mem, ctx, hits
+
+
+def test_possessive_metric_forms_are_extracted():
+    got = pm.extract_named_metrics("دقتك 55.6% ومتوسط ثقتك 68.1% وتغطيتك 46.2%")
+    assert got.get("coverage") == "46.2%"
+    assert got.get("accuracy") == "55.6%"
+    assert got.get("confidence") == "68.1%"
+    assert pm.extract_named_metrics("ثقتك 70%").get("confidence") == "70%"
+    assert pm.extract_named_metrics("- التغطية: 45%").get("coverage") == "45%"
+    assert pm.extract_named_metrics("تغطية 46.2%").get("coverage") == "46.2%"
+
+
+def test_published_and_accepted_feminine_forms_are_not_status():
+    assert "done" not in pm._status_polarity("مسودة للمراجعة فقط، مش منشورة.")
+    assert "done" not in pm._status_polarity("ممنوع اختراع أرقام منشورة.")
+    assert "done" not in pm._status_polarity("ومقبولة من opens_at لـ closes_at.")
+    assert "done" in pm._status_polarity("PR #41 مدموج ومنشور.")
+    assert "done" in pm._status_polarity("الطلب مقبول.")
+
+
+def test_open_meteo_is_not_an_open_status():
+    assert "open" not in pm._status_polarity("أسئلة الطقس بتستعمل historical-forecast-api.open-meteo.com.")
+    assert "open" not in pm._status_polarity("1 سؤال عام: Open-Meteo أو USGS")
+    assert "open" in pm._status_polarity("PR #22 is open")
+    assert "open" in pm._status_polarity("PR #22 مفتوح")
+
+
+def test_rule_phrase_confidence_is_not_a_measured_mean_confidence():
+    assert "confidence" not in pm.extract_named_metrics("لا تعطي ثقة 90% إلا بدليل قوي تقدر تذكره.")
+    assert pm.extract_named_metrics("متوسط الثقة: 68.1%").get("confidence") == "68.1%"
+
+
+def test_vps_chunks_produce_single_conflict_with_coverage_and_no_side_conflicts(tmp_path):
+    _, ctx, hits = _vps_conflict_fixture(tmp_path)
+    conflicts = pm.detect_memory_conflicts(ctx.prompt, hits)
+    assert len(conflicts) == 1, conflicts
+    line = pm.conflict_comparison_line(conflicts)
+    assert "التغطية 45%" in line and "التغطية 46.2%" in line, line
+    assert "انبعت 55" in line and "انحسم 40" in line and "انبعت 50" in line and "انحسم 39" in line
+    assert "اختلاف في الحالة" not in line
+    assert "90%" not in line
+    assert "mizan-ledger" not in line and "كود موقع ميزان" not in line and "قواعد التشغيل" not in line
+
+
+def test_full_path_vps_test2_has_coverage_and_no_side_conflicts(tmp_path):
+    """grounded_answer() -> friendly_book_answer() on the real VPS memory and retrieved lesson chunks."""
+    import re
+    from calibrated_assistant import calibration, friend
+    from calibrated_assistant.templates import template_for
+
+    _, ctx, hits = _vps_conflict_fixture(tmp_path)
+
+    class LiveShapedLlm:
+        def complete_json(self, system, user, max_tokens=700):
+            return json.dumps({
+                "answer": (
+                    "آخر أرقامك على ميزان اليوم حسب أحدث ملف ذاكرة (26/12/2026 حوالي 17:20 بتوقيت القدس): "
+                    "انبعت 55، انحسم 40، دقة 55.6%، متوسط الثقة 68.1%، تغطية 45%، Brier 0.2221، "
+                    "خطأ المعايرة 0.1782، ولا أخطاء بثقة عالية.\n"
+                    "الذاكرة (memory/projects/qants-mizan.md، بتاريخ 26/12/2026): انبعت 55، انحسم 40 "
+                    "مقابل المكتبة («Lesson: تعديل من Allan: معايرة الثقة والتحقق من المصادر (25/12/2026)»): "
+                    "انبعت 50، انحسم 39. لم يُفحص مصدر حي في هذا الرد، فتُرجّح الذاكرة الأحدث على درس المكتبة."
+                ),
+                "confidence": 0.95,
+                "enough": True,
+                "citations": [{"book_id": "lesson_allan", "locator": "§1"}],
+            }, ensure_ascii=False)
+
+    question = "شو آخر أرقامي على ميزان اليوم؟"
+    res = books.grounded_answer(LiveShapedLlm(), question, hits, memory_context=ctx.prompt,
+                                calibrate_alpha=calibration.MIZAN_ALPHA)
+    assert not res.idk
+
+    class ShortenLlm:
+        def converse(self, system, history):
+            return "آخر أرقامك: انبعت 55، انحسم 40.\nالذاكرة 55/40، المكتبة 50/39."
+
+    kind = template_for(question)[0]
+    titles = {h.book_id: h.title for h in hits}
+    out = friend.friendly_book_answer(res, titles, "ar", ShortenLlm(), kind=kind)
+    assert out is not None
+    assert out.count("مقابل المكتبة") == 1, out
+    m = re.search(
+        r"الذاكرة \(memory/projects/qants-mizan\.md، بتاريخ [^)]*\): ([^\n]*?)مقابل المكتبة \((.*?)\): ([^\n]*)",
+        out,
+    )
+    assert m, out
+    for metric in ("انبعت 55", "انحسم 40", "التغطية 45%"):
+        assert metric in m.group(1), out
+    for metric in ("انبعت 50", "انحسم 39", "التغطية 46.2%"):
+        assert metric in m.group(3), out
+    assert "اختلاف في الحالة" not in out, out
+    assert "90%" not in out, out
+    assert "المصدر الحي" not in out and "الأرقام الحية" not in out
+    assert res.confidence <= 0.70
+    assert res.confidence == calibration.calibrate_confidence(0.95, cap=calibration.UNRESOLVED_CONFLICT_CAP)

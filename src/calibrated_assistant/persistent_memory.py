@@ -735,7 +735,10 @@ _METRIC_SPECS: tuple[tuple[str, str, bool, tuple[re.Pattern[str], ...]], ...] = 
         "التغطية",
         True,
         (
-            re.compile(r"(?:التغطية|تغطية|التغطيه|تغطيه|\bcoverage\b)\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*%?", re.I),
+            # «تغطيتك 46.2%» (possessive) counts as coverage, same as «التغطية: 45%».
+            # The taa marbuta (ة) becomes taa (ت) before the suffix: تغطية -> تغطيتك.
+            re.compile(r"(?:(?:التغطية|تغطية|التغطيه|تغطيه)|(?:تغطيت|تغطيته|تغطيتك)(?:ك|كم|كما|كن|ه|ها|هم|هن))\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*%?", re.I),
+            re.compile(r"\bcoverage\b\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*%?", re.I),
         ),
     ),
     (
@@ -743,7 +746,8 @@ _METRIC_SPECS: tuple[tuple[str, str, bool, tuple[re.Pattern[str], ...]], ...] = 
         "الدقة",
         True,
         (
-            re.compile(r"(?:الدقة|دقة|الدقه|دقه|\baccuracy\b)\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*%?", re.I),
+            re.compile(r"(?:(?:الدقة|دقة|الدقه|دقه)|(?:دقت|دقته|دقتك)(?:ك|كم|كما|كن|ه|ها|هم|هن))\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*%?", re.I),
+            re.compile(r"\baccuracy\b\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*%?", re.I),
         ),
     ),
     (
@@ -751,8 +755,12 @@ _METRIC_SPECS: tuple[tuple[str, str, bool, tuple[re.Pattern[str], ...]], ...] = 
         "متوسط الثقة",
         True,
         (
-            re.compile(r"(?:متوسط\s+الثقة|متوسط\s+ثقة|الثقة\s+المعلنة|\bmean\s+confidence\b|\bavg\.?\s+confidence\b|\baverage\s+confidence\b)\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*%?", re.I),
-            re.compile(r"(?:^|[\s،,;|])(?:الثقة|ثقة|\bconfidence\b)\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*%", re.I),
+            re.compile(r"(?:متوسط\s+(?:الثقة|ثقة|ثقتك|ثقتكم|ثقته|ثقتها)|الثقة\s+المعلنة|\bmean\s+confidence\b|\bavg\.?\s+confidence\b|\baverage\s+confidence\b)\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*%?", re.I),
+            # Possessive «ثقتك 68%» is a measured figure. A bare «ثقة 90%» is not: a rule such as
+            # «لا تعطي ثقة 90% إلا بدليل قوي» is an instruction, not a measured mean confidence.
+            re.compile(r"(?:^|[\s،,;|])(?:ثقتك|ثقتكم|ثقته|ثقتها)\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*%", re.I),
+            re.compile(r"(?:^|[\s،,;|])(?:الثقة|ثقة)\s*[:：=]\s*(\d+(?:\.\d+)?)\s*%", re.I),
+            re.compile(r"\bconfidence\b\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*%", re.I),
         ),
     ),
     (
@@ -830,16 +838,37 @@ def _metric_float(val: str) -> float:
     return float((val or "0").rstrip("%"))
 
 
+# Whole words only: «منشوره» / «مقبوله» (forms such as «مش منشوره» or «أرقام منشوره») are not a
+# published/accepted status, and «open» inside «open-meteo» is a product name, not the status «open».
+_AR_LETTER = r"\u0621-\u064a"
+_STATUS_DONE_RE = re.compile(
+    rf"(?<![{_AR_LETTER}])(?:مدموج|مغلق|مقبول|منشور)(?![{_AR_LETTER}])"
+    r"|(?<![\w-])(?:merged|deployed)(?![\w-])"
+)
+_STATUS_OPEN_RE = re.compile(
+    rf"(?<![{_AR_LETTER}])(?:غير مدموج|مفتوح|معلق|معلّق)(?![{_AR_LETTER}])"
+    r"|(?<![\w-])(?:open|unmerged|pending)(?![\w-])"
+)
+_STATUS_ON_RE = re.compile(
+    rf"(?<![{_AR_LETTER}])(?:شغال|شغّال|مفعل|مفعّل|نشط)(?![{_AR_LETTER}])"
+    r"|(?<![\w-])(?:enabled|active)(?![\w-])"
+)
+_STATUS_OFF_RE = re.compile(
+    rf"(?<![{_AR_LETTER}])(?:مطفي|موقوف|متوقف|معطل|معطّل)(?![{_AR_LETTER}])"
+    r"|(?<![\w-])(?:disabled|standby|off)(?![\w-])"
+)
+
+
 def _status_polarity(text: str) -> set[str]:
     norm = normalize_text(text)
     pol: set[str] = set()
-    if re.search(r"(?:مدموج|مغلق|مقبول|منشور|\bmerged\b|\bdeployed\b)", norm):
+    if _STATUS_DONE_RE.search(norm):
         pol.add("done")
-    if re.search(r"(?:غير مدموج|مفتوح|معلق|معلّق|\bopen\b|\bunmerged\b|\bpending\b)", norm):
+    if _STATUS_OPEN_RE.search(norm):
         pol.add("open")
-    if re.search(r"(?:شغال|شغّال|مفعل|مفعّل|نشط|\benabled\b|\bactive\b)", norm):
+    if _STATUS_ON_RE.search(norm):
         pol.add("on")
-    if re.search(r"(?:مطفي|موقوف|متوقف|معطل|معطّل|\bdisabled\b|\bstandby\b|\boff\b)", norm):
+    if _STATUS_OFF_RE.search(norm):
         pol.add("off")
     return pol
 
