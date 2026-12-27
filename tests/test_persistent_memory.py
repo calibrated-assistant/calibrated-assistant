@@ -740,3 +740,91 @@ def test_sanitize_keeps_negated_live_source_statements():
         assert pm.sanitize_false_live_source_claims(honest) == honest
     assert pm.sanitize_false_live_source_claims("آخر أرقام المصدر الحي") == "آخر أرقام ملف الذاكرة"
     assert pm.sanitize_false_live_source_claims("بنفضّل الأرقام الحية") == "بنفضّل أرقام ملف الذاكرة"
+
+
+# ------------------------------------------------------------------ t571u: shorten() must not collapse the conflict line
+
+PR44_LIVE_TEST2_OUTPUT = (
+    "آخر أرقامك: انبعت 55، انحسم 40 (جاوبت 18، قلت «ما بعرف» على 22).\n"
+    "في تعارض بين الذاكرة (memory/projects/qants-mizan.md, 26/12/2026 17:20) والمكتبة "
+    "(Lesson: تعديل من Allan 25/12/2026)؛ الذاكرة 55/40، المكتبة 50/39.\n"
+    "متوسط الثقة بالذاكرة 68.1%، بالمكتبة 90%، بس الذاكرة أحدث فاخدناها.\n"
+    "خلاصة: نفضّ الاختلاف ونستعمل ملف الذاكرة الأخير."
+)
+
+
+def test_full_path_shorten_cannot_collapse_exact_conflict_comparison(tmp_path):
+    """grounded_answer() -> friendly_book_answer(): a shorten() rewrite that collapses the comparison
+    to «الذاكرة 55/40، المكتبة 50/39» must not remove the verbatim deterministic line."""
+    from calibrated_assistant import calibration, friend
+    from calibrated_assistant.templates import template_for
+
+    ctx, hit = _mizan_conflict_fixture(tmp_path)
+
+    class GroundedLlm:
+        def complete_json(self, system, user, max_tokens=700):
+            return json.dumps({
+                # Long enough that the body WITHOUT the conflict line still exceeds shorten()'s 330-char limit,
+                # so the rewrite really runs (as it did live, on the 4-line answer).
+                "answer": PR44_LIVE_TEST2_OUTPUT + "\\n" + "وتفاصيل إضافية عن سجل ميزان وطريقة حساب الأرقام. " * 4,
+                "confidence": 0.95,
+                "enough": True,
+                "citations": [{"book_id": "lesson_mizan", "locator": "p.1"}],
+            }, ensure_ascii=False)
+
+    question = "شو آخر أرقامي على ميزان اليوم؟"
+    res = books.grounded_answer(GroundedLlm(), question, [hit], memory_context=ctx.prompt,
+                                calibrate_alpha=calibration.MIZAN_ALPHA)
+    assert not res.idk
+    _, conflict_lines = friend.split_conflict_lines(res.answer)
+    exact = [ln for ln in conflict_lines if pm._EXACT_COMPARISON_RE.search(ln)]
+    assert exact, res.answer
+
+    class CollapsingShortenLlm:
+        calls = 0
+
+        def converse(self, system, history):
+            CollapsingShortenLlm.calls += 1
+            # The live failure: the rewrite drops the exact form and relabels memory figures as live.
+            return ("آخر أرقام المصدر الحي: انبعت 55، انحسم 40.\n"
+                    "في تعارض بين الذاكرة والمكتبة؛ الذاكرة 55/40، المكتبة 50/39.\n"
+                    "الذاكرة أحدث فاخدناها.\n"
+                    "خلاصة: نستعمل ملف الذاكرة الأخير.")
+
+    kind = template_for(question)[0]
+    out = friend.friendly_book_answer(res, {"lesson_mizan": hit.title}, "ar", CollapsingShortenLlm(), kind=kind)
+    assert out is not None
+    # The rewrite really ran on this path (otherwise the test would prove nothing).
+    assert kind not in ("list", "steps", "analysis")
+    assert CollapsingShortenLlm.calls >= 1
+    for ln in exact:
+        assert ln in out, out
+    import re
+    m = re.search(
+        r"الذاكرة \(memory/projects/qants-mizan\.md، بتاريخ 26/12/2026 17:20\): ([^\n]*?)مقابل المكتبة \(([^\n]*?)\): ([^\n]*)",
+        out,
+    )
+    assert m, out
+    for metric in ("انبعت 55", "انحسم 40", "التغطية 45%"):
+        assert metric in m.group(1), out
+    for metric in ("انبعت 50", "انحسم 39", "التغطية 46.2%"):
+        assert metric in m.group(3), out
+    assert not pm.has_false_live_source_claim(out), out
+    assert "المصدر الحي" not in out and "الأرقام الحية" not in out
+    # α = 0.672 and the unresolved-conflict cap: 95% -> 70%
+    assert res.confidence <= 0.70
+    assert "ثقة 70٪" in out, out
+
+
+def test_shorten_without_model_keeps_conflict_line_verbatim():
+    from calibrated_assistant import friend
+
+    line = (
+        "تعارض غير محسوم من مصدر حي: الذاكرة (memory/projects/qants-mizan.md، بتاريخ 26/12/2026 17:20): "
+        "انبعت 55، انحسم 40، التغطية 45% مقابل المكتبة («درس» (25/12/2026)): انبعت 50، انحسم 39، التغطية 46.2%. "
+        "لم يُفحص مصدر حي، فتم ترجيح ملف الذاكرة الأحدث على درس المكتبة."
+    )
+    long = "جملة طويلة عن أرقام ميزان وتفاصيلها. " * 20
+    out = friend.shorten(None, long + "\n" + line)
+    assert line in out
+    assert friend.shorten(None, "قصير بلا تعارض") == "قصير بلا تعارض"
