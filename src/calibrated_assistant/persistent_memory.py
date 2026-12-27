@@ -111,7 +111,13 @@ MEMORY_RULES_PROMPT = (
     "3. أسئلة الموافقات المعلّقة («شو مستني موافقتي» / «ينتظر قراري»): أجب حصراً من قسم "
     "«## ينتظر قرار Allan» في ملفات المشاريع. إذا كان القسم فارغاً، قل إنه فارغ حسب تاريخ آخر تحديث للملف — "
     "لا تقل «ما في إشي» بثقة 95%.\n"
-    "4. الأمان: لا تُحفظ ولا تُذكر أي كلمات سر أو رموز تحقق أو توكنات أو بيانات بطاقات أبداً."
+    "4. الأمان: لا تُحفظ ولا تُذكر أي كلمات سر أو رموز تحقق أو توكنات أو بيانات بطاقات أبداً.\n"
+    "5. تاريخ الأرقام (قاعدة علان 27/12/2026): لما تنسأل عن الأرقام، اذكر تاريخ مصدرها صراحة "
+    "(مثلاً «أرقام تقرير 27/12/2026»). ممنوع تسمّي أرقام أمس أو أي يوم قبل «أرقام اليوم». "
+    "إذا آخر مصدر مش من اليوم، قول هيك واقترح فحص حي.\n"
+    "6. بوابات علان الثابتة: الإرسال باسمه خارج القوالب، الدمج، النشر، الحذف، الصرف، الأسعار والشراكات، "
+    "كلها بكلمته الصريحة بس. ما تقول إنك عملت وحدة منها. وما تحط أزرار قرار بدون مصدر وسبب مكتوبين قبلها، "
+    "وما تقول «ما في معلومات» عن رقم موجود بالذاكرة."
 )
 
 
@@ -526,6 +532,7 @@ def format_pending_answer(
         else:
             count_label = "بند واحد" if total_items == 1 else ("بندان" if total_items == 2 else f"{total_items} بنود")
             lines.append(f"البنود المعلّقة في قسم «{PENDING_HEADING}» ({count_label}):")
+            n = 0
             for g in groups:
                 if g.blocked_secret or not g.items:
                     continue
@@ -533,7 +540,9 @@ def format_pending_answer(
                 lines.append("")
                 lines.append(f"{g.title} (آخر تحديث: {date_label}):")
                 for item in g.items:
-                    lines.append(f"- {item}")
+                    n += 1
+                    lines.append(f"- {item}")                  # bullet n (the options below count them)
+                    lines.append(f"   المصدر: {g.rel_path} (آخر تحديث: {date_label}) · السبب: {pending_reason(item)}")
         for g in groups:
             if g.blocked_secret:
                 lines.append("")
@@ -556,8 +565,32 @@ def format_pending_answer(
                 lines.append("")
                 lines.append(f"⚠️ Blocked {g.rel_path} due to a secret/token pattern.")
 
+    if lang == "ar" and total_items > 0:          # one-tap decisions, each tied to a numbered item with its source
+        lines.append("")
+        if total_items > 3:
+            lines.append(f"للبنود من 4 لـ{total_items} اكتبلي رقم البند وقرارك.")
+        lines += [f"◉ وافق على البند {i}" for i in range(1, min(total_items, 3) + 1)]
+        lines.append("◉ أجّل الكل هلّق")
     body = "\n".join(lines).strip()
     return f"{body}\n\n{friend.conf_line(conf, lang)}", conf
+
+
+_REASON_RULES = (
+    (re.compile(r"دمج|\bmerge"), "الدمج بوابة بإيدك، وما بيصير بدون كلمتك"),
+    (re.compile(r"نشر|بناء|rebuild|deploy|السيرفر"), "النشر وإعادة البناء بوابة بإيدك"),
+    (re.compile(r"حذف|احذف|\bdelete"), "الحذف بوابة بإيدك"),
+    (re.compile(r"صرف|دفع|اشتراك|\bspend|\bpay"), "الصرف بوابة بإيدك"),
+    (re.compile(r"سعر|أسعار|شراك"), "الأسعار والشراكات بوابة بإيدك"),
+    (re.compile(r"موافق|قرار|تفعيل|مطفي"), "مكتوب بالملف إنه مستني موافقتك أو قرارك"),
+)
+
+
+def pending_reason(item: str) -> str:
+    """Why an item waits for Allan, from its own words (never invented)."""
+    for pat, why in _REASON_RULES:
+        if pat.search(item or ""):
+            return why
+    return "مسجّل تحت «ينتظر قرار Allan» بالملف"
 
 
 def build_memory_context(

@@ -566,3 +566,136 @@ def format_inspiration(result: Inspiration) -> str:
             lines.append(f"   {spark}: {idea.sparked_by}")
         lines.append("")
     return "\n".join(lines).strip()
+
+
+# ---------------------------------------------------------------- solutions & inspiration (Allan's rule 27/12/2026)
+# Three paths that are really different, one of them unconventional; for each: what breaks it and when to drop it;
+# real examples only with a source id that was actually given (no invented stories); no number without a source.
+
+N_PATHS = 3
+
+PATHS_PROMPT = (
+    "You are Othman (عثمان). For the PROBLEM give EXACTLY 3 solution paths that are genuinely different from each "
+    "other (different mechanism, not three versions of one idea). Exactly one of them must be unconventional "
+    "(kind \"unconventional\"); the others are \"conventional\". For each path: what would break it (breaks), and the "
+    "measurable signal to abandon it (drop_when). Examples must be REAL and documented in the excerpts: give the "
+    "excerpt id in source_id; if no excerpt documents an example, give no example. Never invent a story, a company, "
+    "a case or a number. Do not write any number that is not in an excerpt. "
+    "Reply with ONLY a JSON object: "
+    '{"paths":[{"title":"...","how":"...","kind":"conventional|unconventional","breaks":"...","drop_when":"...",'
+    '"examples":[{"text":"...","source_id":"<excerpt id>","locator":"<or empty>"}]}]}.'
+)
+
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!؟?\n])\s+")
+
+
+def _drop_unsourced_numbers(text: str) -> tuple[str, bool]:
+    """Remove sentences that state a number (a figure needs a source). Returns (text, removed_any)."""
+    keep, removed = [], False
+    for sent in _SENTENCE_SPLIT.split(text or ""):
+        if re.search(r"[0-9٠-٩]", sent):
+            removed = True
+            continue
+        keep.append(sent)
+    return " ".join(x.strip() for x in keep if x.strip()), removed
+
+
+@dataclass
+class SolutionPath:
+    title: str
+    how: str
+    kind: str                     # conventional | unconventional
+    breaks: str
+    drop_when: str
+    examples: list[dict] = field(default_factory=list)   # [{"text", "source"}] each with a REAL source
+    removed_numbers: bool = False
+
+
+@dataclass
+class Solutions:
+    problem: str
+    lang: str
+    paths: list[SolutionPath]
+    stub: bool = False
+
+    def problems(self) -> list[str]:
+        out = []
+        if len(self.paths) < N_PATHS:
+            out.append(f"طلع {len(self.paths)} مسار بس من {N_PATHS}")
+        n_unc = sum(1 for p in self.paths if p.kind == "unconventional")
+        if n_unc != 1:
+            out.append("لازم يكون في مسار واحد غير مألوف بالضبط" + (f" (طلع {n_unc})" if n_unc else ""))
+        out += [f"المسار {i} ناقصه «شو بيكسره» أو «متى نتركه»" for i, p in enumerate(self.paths, 1)
+                if not (p.breaks and p.drop_when)]
+        return out
+
+
+def normalize_paths(obj: dict, problem: str, lang: str, allowed: set[str], labels: dict[str, str]) -> Solutions:
+    paths: list[SolutionPath] = []
+    for raw in (obj.get("paths") or [])[:N_PATHS]:
+        if not isinstance(raw, dict) or not str(raw.get("title") or "").strip():
+            continue
+        removed = False
+        fields = {}
+        for k, n in (("title", 120), ("how", 400), ("breaks", 240), ("drop_when", 240)):
+            v, r = _drop_unsourced_numbers(_clip(str(raw.get(k) or ""), n))
+            fields[k], removed = v, removed or r
+        kind = "unconventional" if str(raw.get("kind") or "").strip().lower() == "unconventional" else "conventional"
+        examples = []
+        for ex in raw.get("examples") or []:
+            if not isinstance(ex, dict):
+                continue
+            sid = str(ex.get("source_id") or "").strip()
+            if sid not in allowed:                 # no documented source: no example (never an invented story)
+                continue
+            loc = str(ex.get("locator") or "").strip()
+            label = labels.get(sid, sid)
+            examples.append({"text": _clip(str(ex.get("text") or ""), 240),
+                             "source": f"{label} — {loc}" if loc else label})
+        if fields["title"]:
+            paths.append(SolutionPath(fields["title"], fields["how"], kind, fields["breaks"], fields["drop_when"],
+                                      examples[:2], removed))
+    return Solutions(problem, lang, paths)
+
+
+def solution_paths(model, problem: str, *, library: Library | None = None, notes=None,
+                   lang: str | None = None) -> Solutions:
+    problem = (problem or "").strip()[:MAX_TOPIC_CHARS]
+    lang = lang or detect_lang(problem)
+    if len(problem) < 3:
+        raise ValueError("problem too short")
+    hits, _, labels = gather_context(problem, library=library, notes=notes, fetcher_factory=None, model=model)
+    if getattr(model, "complete_json", None) is None and getattr(model, "is_stub", False):
+        return Solutions(problem, lang, [], stub=True)
+    model = roles.for_mode(model, "inspiration", topic=problem, kind="inspire")
+    user = f"PROBLEM:\n{problem}\n\nExcerpts (the only allowed sources):\n{_blocks(hits, labels) or '(none)'}\n\n{LANG_RULE[lang]}"
+    try:
+        obj = _complete(model, LANG_RULE[lang] + PATHS_PROMPT, user, max_tokens=1400, temperature=0.6)
+    except Exception:
+        return Solutions(problem, lang, [])
+    return normalize_paths(obj, problem, lang, {h.book_id for h in hits}, labels)
+
+
+def format_solutions(res: Solutions) -> str:
+    if res.stub and not res.paths:
+        return "ما عندي نموذج لغوي شغّال، فما بقدر أطلع مسارات هلأ."
+    if not res.paths:
+        return "ما قدرت أطلّع مسارات هلأ. جرّب كمان شوي."
+    lines = [f"🧩 مسارات حل: {_clip(res.problem, 160)}", "أفكار مش حقائق، وكل مثال إله مصدر من مكتبتك.", ""]
+    for i, p in enumerate(res.paths, 1):
+        tag = "غير مألوف" if p.kind == "unconventional" else "مألوف"
+        lines.append(f"{i}) {p.title} [{tag}]")
+        if p.how:
+            lines.append(f"   كيف: {p.how}")
+        lines.append(f"   شو بيكسره: {p.breaks or '⚠️ مش محدد'}")
+        lines.append(f"   متى نتركه: {p.drop_when or '⚠️ مش محدد'}")
+        if p.examples:
+            lines += [f"   مثال حقيقي: {e['text']} (المصدر: {e['source']})" for e in p.examples]
+        else:
+            lines.append("   مثال حقيقي: ما لقيت مثال موثّق بمكتبتك، فما حطيت مثال.")
+        if p.removed_numbers:
+            lines.append("   (شلت جملة فيها رقم بلا مصدر.)")
+        lines.append("")
+    for prob in res.problems():
+        lines.append(f"⚠️ {prob}")
+    return "\n".join(lines).strip()

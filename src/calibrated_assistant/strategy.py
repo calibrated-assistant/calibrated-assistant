@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import logging
 import sqlite3
 import threading
@@ -35,10 +36,20 @@ DISCLAIMER_AR = ("تنبيه معايرة: الخطة مجموعة رهانات 
 _DRAFT = (
     "You are Othman, a calibrated strategy partner for Allan. Turn the GOAL into a realistic phased plan. Use the "
     "numbered SOURCES (Allan's own library and notes) where they help and cite them by number in 'basis'; never invent "
-    "sources. Be concrete and brief. Arabic fields in short, simple Palestinian Arabic. Every assumption gets a "
+    "sources. FIRST break the problem down from zero (first principles, Allan's rule 27 Dec 2026): ignore ready-made "
+    "templates, list its basic parts, and mark each one as a 'fact' (only with a source number in its basis), an "
+    "'assumption' or 'unknown'; state the assumptions; then give EXACTLY 3 genuinely different strategies, each with "
+    "its cost, its risk, a NUMERIC decision criterion (a measurable threshold, e.g. 'coverage >= 40% over the next 20 "
+    "resolved questions') and a decision date (YYYY-MM-DD); then recommend ONE of them with a clear reason. Build the "
+    "phases from the recommended strategy, as executable, measurable steps (no slogans). "
+    "Be concrete and brief. Arabic fields in short, simple Palestinian Arabic. Every assumption gets a "
     "confidence 0.5-0.95 (how sure it holds). overall confidence = probability that following this plan reaches the "
     "goal within the horizon (0.5-0.7; plans are bets). Answer ONLY with JSON: {\"title_ar\": \"...\", \"goal_ar\": "
-    "\"...\", \"horizon\": \"...\", \"vision_ar\": \"1-2 lines\", \"assumptions\": [{\"text_ar\": \"...\", "
+    "\"...\", \"horizon\": \"...\", \"vision_ar\": \"1-2 lines\", \"decomposition\": [{\"part_ar\": \"...\", "
+    "\"status\": \"fact|assumption|unknown\", \"basis\": [1]}], \"strategies\": [{\"name_ar\": \"...\", "
+    "\"approach_ar\": \"...\", \"cost_ar\": \"...\", \"risk\": \"low|medium|high\", \"risk_ar\": \"...\", "
+    "\"criterion_ar\": \"a number to judge by\", \"decide_by\": \"YYYY-MM-DD\"}], \"recommendation\": {\"pick\": 1, "
+    "\"reason_ar\": \"...\"}, \"assumptions\": [{\"text_ar\": \"...\", "
     "\"confidence\": 0.7}], \"phases\": [{\"name_ar\": \"...\", \"goal_ar\": \"...\", \"weeks\": 2, \"milestones\": "
     "[\"...\"]}], \"risks\": [{\"risk_ar\": \"...\", \"likelihood\": \"low|medium|high\", \"impact\": \"low|medium|high\", "
     "\"mitigation_ar\": \"...\"}], \"next_actions\": [{\"action_ar\": \"...\", \"owner\": \"Allan|Othman\", \"when\": "
@@ -51,10 +62,20 @@ _PREMORTEM = (
     "\"mitigation_ar\": \"...\"}], \"weakest_assumption_ar\": \"...\", \"confidence\": 0.6}")
 _REFINE = (
     "You are Othman revising the PLAN below with Allan's FEEDBACK. Keep what still holds, change what the feedback "
-    "asks, keep the same JSON shape as the plan (title_ar, goal_ar, horizon, vision_ar, assumptions, phases, risks, "
+    "asks, keep the same JSON shape as the plan (title_ar, goal_ar, horizon, vision_ar, decomposition, strategies, "
+    "recommendation, assumptions, phases, risks, "
     "next_actions, kpis, open_questions, basis, confidence 0.5-0.7) and add \"changes_ar\": [\"what changed\"]. "
     "Answer ONLY with JSON.")
 
+N_STRATEGIES = 3
+PART_STATUSES = ("fact", "assumption", "unknown")
+MAX_PARTS = 8
+_AR_PART = {"fact": "حقيقة", "assumption": "افتراض", "unknown": "مش معروف"}
+_REPAIR = (
+    "You are Othman fixing the strategies of the PLAN below. The list MISSING says what is wrong. Return EXACTLY 3 "
+    "genuinely different strategies, each with cost_ar, risk (low|medium|high), risk_ar, a NUMERIC criterion_ar (a "
+    "measurable threshold) and decide_by (YYYY-MM-DD), and one recommendation {pick: 1-3, reason_ar}. Arabic fields in "
+    "short Palestinian Arabic. Answer ONLY with JSON: {\"strategies\": [...], \"recommendation\": {...}}")
 _LEVELS = ("low", "medium", "high")
 _AR_LEVEL = {"low": "منخفض", "medium": "متوسط", "high": "عالي"}
 
@@ -94,6 +115,31 @@ def _risks(xs) -> list[dict]:
     return out
 
 
+def _date_or_empty(x) -> str:
+    """A YYYY-MM-DD decision date, or '' when the model gave none or an invalid one."""
+    m = re.search(r"20\d{2}-\d{2}-\d{2}", str(x or ""))
+    if not m:
+        return ""
+    try:
+        datetime.strptime(m.group(0), "%Y-%m-%d")
+    except ValueError:
+        return ""
+    return m.group(0)
+
+
+def strategy_gaps(plan: dict) -> list[str]:
+    """What the plan still lacks against Allan's rule: 3 strategies, a numeric criterion and a date each, one pick."""
+    st = plan.get("strategies") or []
+    gaps = []
+    if len(st) < N_STRATEGIES:
+        gaps.append(f"only {len(st)} of {N_STRATEGIES} strategies")
+    gaps += [f"strategy {i}: no numeric criterion" for i, x in enumerate(st, 1) if not x["criterion_numeric"]]
+    gaps += [f"strategy {i}: no decision date" for i, x in enumerate(st, 1) if not x["decide_by"]]
+    if not plan.get("recommendation"):
+        gaps.append("no recommendation with a reason")
+    return gaps
+
+
 def normalize(raw: dict, goal: str, sources: list[dict]) -> dict:
     """Model JSON -> a clean plan (every field bounded; confidences clamped; unknown source numbers dropped)."""
     raw = raw if isinstance(raw, dict) else {}
@@ -104,11 +150,38 @@ def normalize(raw: dict, goal: str, sources: list[dict]) -> dict:
             phases.append({"name_ar": _clip(p["name_ar"], 120), "goal_ar": _clip(p.get("goal_ar"), 240),
                            "weeks": int(_f(p.get("weeks"), 1, 52, 2)),
                            "milestones": [_clip(m, 200) for m in (p.get("milestones") or []) if str(m).strip()][:5]})
+    decomposition = []
+    for d in (raw.get("decomposition") or [])[:MAX_PARTS]:
+        if not (isinstance(d, dict) and str(d.get("part_ar") or "").strip()):
+            continue
+        status = str(d.get("status") or "").strip().lower()
+        status = status if status in PART_STATUSES else "unknown"
+        basis = sorted({int(_f(b, 0, 99, 0)) for b in (d.get("basis") or [])} & nums)
+        if status == "fact" and not basis:        # a «fact» with no real source is only an assumption
+            status = "assumption"
+        decomposition.append({"part_ar": _clip(d["part_ar"], 200), "status": status, "basis": basis})
+    strategies = []
+    for x in (raw.get("strategies") or [])[:N_STRATEGIES]:
+        if not (isinstance(x, dict) and str(x.get("name_ar") or "").strip()):
+            continue
+        crit = _clip(x.get("criterion_ar"), 200)
+        decide = _date_or_empty(x.get("decide_by"))
+        strategies.append({"name_ar": _clip(x["name_ar"], 120), "approach_ar": _clip(x.get("approach_ar"), 240),
+                           "cost_ar": _clip(x.get("cost_ar"), 160), "risk": _level(x.get("risk")),
+                           "risk_ar": _clip(x.get("risk_ar"), 200), "criterion_ar": crit,
+                           "criterion_numeric": bool(re.search(r"\d", crit)), "decide_by": decide})
+    rec = raw.get("recommendation") if isinstance(raw.get("recommendation"), dict) else {}
+    pick = int(_f(rec.get("pick"), 0, 99, 0))
+    recommendation = ({"pick": pick, "reason_ar": _clip(rec.get("reason_ar"), 300)}
+                      if 1 <= pick <= len(strategies) and str(rec.get("reason_ar") or "").strip() else None)
     plan = {
         "title_ar": _clip(raw.get("title_ar") or goal, 120),
         "goal_ar": _clip(raw.get("goal_ar") or goal, 400),
         "horizon": _clip(raw.get("horizon") or "90 days", 40),
         "vision_ar": _clip(raw.get("vision_ar"), 300),
+        "decomposition": decomposition,
+        "strategies": strategies,
+        "recommendation": recommendation,
         "assumptions": [{"text_ar": _clip(a.get("text_ar"), 240), "confidence": _f(a.get("confidence"), 0.5, 0.95, 0.6)}
                         for a in (raw.get("assumptions") or [])[:8]
                         if isinstance(a, dict) and str(a.get("text_ar") or "").strip()],
@@ -270,6 +343,18 @@ class Strategist:
         if not raw:
             raise StrategyError("the model did not return a plan; try again shortly")
         plan = normalize(raw, goal, sources)
+        if strategy_gaps(plan):                 # one repair call: 3 strategies, numeric criteria, dates, one pick
+            try:
+                fix = self._call(_REPAIR, {"plan": plan, "missing": strategy_gaps(plan)}, 1200)
+            except Exception as e:
+                log.info("strategy: repair skipped (%s)", type(e).__name__)
+                fix = {}
+            if fix:
+                fixed = normalize({**raw, "strategies": fix.get("strategies") or raw.get("strategies"),
+                                   "recommendation": fix.get("recommendation") or raw.get("recommendation")},
+                                  goal, sources)
+                if len(strategy_gaps(fixed)) < len(strategy_gaps(plan)):
+                    plan = fixed
         if deep:
             try:
                 pm = self._call(_PREMORTEM, {"plan": plan}, 900)
@@ -314,9 +399,30 @@ def format_plan(rec: dict) -> str:
     lines.append(f"المدة: {p['horizon']}")
     if p.get("vision_ar"):
         lines.append(f"الرؤية: {p['vision_ar']}")
+    if p.get("decomposition"):
+        lines.append("التفكيك من الصفر:")
+        lines += [f"• {d['part_ar']} ({_AR_PART[d['status']]}"
+                  + (f"، مصدر {', '.join(str(b) for b in d['basis'])}" if d["basis"] else "") + ")"
+                  for d in p["decomposition"]]
     if p["assumptions"]:
         lines.append("الافتراضات:")
         lines += [f"• {a['text_ar']} ({round(100 * a['confidence'])}%)" for a in p["assumptions"]]
+    strategies = p.get("strategies") or []
+    if strategies or "strategies" in p:
+        lines.append(f"الاستراتيجيات ({len(strategies)} من {N_STRATEGIES}):")
+        for i, st in enumerate(strategies, 1):
+            lines.append(f"{i}) {st['name_ar']}" + (f": {st['approach_ar']}" if st["approach_ar"] else ""))
+            lines.append(f"   الكلفة: {st['cost_ar'] or 'مش محددة'} · المخاطرة: {_AR_LEVEL[st['risk']]}"
+                         + (f" ({st['risk_ar']})" if st["risk_ar"] else ""))
+            crit = st["criterion_ar"] if st["criterion_numeric"] else "⚠️ ناقص معيار رقمي"
+            lines.append(f"   معيار الحكم: {crit} · موعد الحكم: {st['decide_by'] or '⚠️ ناقص موعد'}")
+        if len(strategies) < N_STRATEGIES:
+            lines.append(f"⚠️ طلع {len(strategies)} بس من {N_STRATEGIES} استراتيجيات، فالخطة ناقصة.")
+        rec = p.get("recommendation")
+        if rec:
+            lines.append(f"ترشيحي: {rec['pick']}) {strategies[rec['pick'] - 1]['name_ar']}، لأنه {rec['reason_ar']}")
+        else:
+            lines.append("⚠️ ما في ترشيح بسبب واضح.")
     for i, ph in enumerate(p["phases"], 1):
         lines.append(f"المرحلة {i}: {ph['name_ar']} ({ph['weeks']} أسابيع)")
         if ph["goal_ar"]:
