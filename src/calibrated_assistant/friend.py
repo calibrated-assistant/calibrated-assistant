@@ -178,9 +178,52 @@ def source_line(titles: list[str], limit: int = 2) -> str:
 
 # ---------------------------------------------------------------- answers
 
+# Deterministic conflict disclosure (persistent_memory.conflict_comparison_line / ensure_conflict_mentioned).
+# These lines must reach the owner verbatim: the shortening rewrite would collapse
+# «الذاكرة (<path>، بتاريخ <date>): ... مقابل المكتبة (<source>): ...» into «الذاكرة 55/40، المكتبة 50/39».
+_CONFLICT_LINE_STARTS = (
+    "تعارض غير محسوم من مصدر حي",
+    "Conflict not resolved by a live source",
+    "ملاحظة تعارض:",
+    "Conflict note:",
+)
+_NO_LIVE_NOTE_STARTS = (
+    "لم يُفحص مصدر حي في هذا الرد",
+    "لم يفحص مصدر حي في هذا الرد",
+)
+
+
+def _is_conflict_line(line: str) -> bool:
+    from .persistent_memory import _EXACT_COMPARISON_RE
+    s = line.strip()
+    return bool(s) and (s.startswith(_CONFLICT_LINE_STARTS) or bool(_EXACT_COMPARISON_RE.search(s)))
+
+
+def split_conflict_lines(text: str) -> tuple[str, list[str]]:
+    """Separate the deterministic conflict line(s) (and their «لم يُفحص مصدر حي» note) from the rest."""
+    rest: list[str] = []
+    kept: list[str] = []
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if _is_conflict_line(line) or (kept and s.startswith(_NO_LIVE_NOTE_STARTS)):
+            kept.append(s)
+        else:
+            rest.append(line)
+    return "\n".join(rest).strip(), kept
+
+
 def shorten(model, text: str, max_chars: int = 330) -> str:
-    """A long answer becomes 2-4 short friendly lines (one extra model call only when it is too long)."""
+    """A long answer becomes 2-4 short friendly lines (one extra model call only when it is too long).
+    Deterministic conflict comparison lines are split off first and re-attached verbatim afterwards."""
     text = (text or "").strip()
+    rest, kept = split_conflict_lines(text)
+    if kept:
+        body = _shorten_plain(model, rest, max_chars) if rest else ""
+        return "\n".join(x for x in [body, *kept] if x)
+    return _shorten_plain(model, text, max_chars)
+
+
+def _shorten_plain(model, text: str, max_chars: int = 330) -> str:
     if len(text) <= max_chars and text.count("\n") < 4:
         return text
     fn = getattr(model, "converse", None)
@@ -206,6 +249,15 @@ def friendly_book_answer(result, titles: dict[str, str], lang: str = "ar", model
     if result.idk:
         return None
     body = result.answer.strip() if kind in ("list", "steps", "analysis") else shorten(model, result.answer)
+    _, conflict_lines = split_conflict_lines(result.answer or "")
+    if conflict_lines:
+        from .persistent_memory import sanitize_false_live_source_claims
+        # A rewrite (here or upstream) may have relabelled memory figures «المصدر الحي»: undo it,
+        # and restore any conflict line the rewrite dropped or altered, verbatim.
+        body = sanitize_false_live_source_claims(body)
+        missing = [ln for ln in conflict_lines if ln not in body]
+        if missing:
+            body = "\n".join(x for x in [body.strip(), *missing] if x)
     phrase = conf_phrase(result.confidence, "yes")
     if lang == "ar":
         tail = f"({phrase})"
