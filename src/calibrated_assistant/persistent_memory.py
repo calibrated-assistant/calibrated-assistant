@@ -923,6 +923,70 @@ def detect_memory_conflicts(memory_context: str, hits: list) -> list[str]:
     return conflicts
 
 
+NO_LIVE_SOURCE_NOTE_AR = "لم يُفحص مصدر حي في هذا الرد، فتُرجّح الذاكرة الأحدث على درس المكتبة"
+
+# Exact comparison form the answer must carry: الذاكرة (<path>، بتاريخ <date>): ... مقابل المكتبة (<source>): ...
+_EXACT_COMPARISON_RE = re.compile(
+    r"الذاكرة\s*\([^()]*،\s*بتاريخ[^()]*\)\s*:[^\n]*?مقابل\s+المكتبة\s*\("
+)
+_COMPARISON_CLAUSE_RE = re.compile(r"(الذاكرة\s*\(.*مقابل\s+المكتبة\s*\(.*)$", re.S)
+
+# A negation right before «المصدر الحي» / «الأرقام الحية» makes the phrase honest (e.g. «لم يُفحص مصدر حي»).
+_NEGATION_BEFORE_RE = re.compile(
+    r"(?:لم|لن|لا|ليس|ليست|بدون|دون|بلا|ما|غير|ولا|not|no)\s+(?:\S+\s+){0,2}$",
+    re.I,
+)
+_FALSE_LIVE_PATTERNS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"المصدر\s+الحي(?:ّ|ة)?"), "ملف الذاكرة"),
+    (re.compile(r"(?:ال)?[أا]رقام\s+(?:ال)?حي(?:ّة|ة)"), "أرقام ملف الذاكرة"),
+    (re.compile(r"\blive\s+(?:source|figures|numbers|data)\b", re.I), "memory file"),
+]
+
+
+def sanitize_false_live_source_claims(answer: str) -> str:
+    """Rewrite claims that call memory-file figures «المصدر الحي» / «الأرقام الحية» when no live source was checked.
+
+    Phrases preceded by a negation (e.g. «لم يُفحص مصدر حي») are left untouched.
+    """
+    if not answer:
+        return answer
+    out = answer
+    for pat, repl in _FALSE_LIVE_PATTERNS:
+        pieces: list[str] = []
+        pos = 0
+        for m in pat.finditer(out):
+            before = out[max(0, m.start() - 40):m.start()]
+            pieces.append(out[pos:m.start()])
+            pieces.append(m.group(0) if _NEGATION_BEFORE_RE.search(before) else repl)
+            pos = m.end()
+        pieces.append(out[pos:])
+        out = "".join(pieces)
+    return out
+
+
+def has_false_live_source_claim(answer: str) -> bool:
+    """True if the answer still labels something «المصدر الحي» / «الأرقام الحية» without a negation."""
+    return sanitize_false_live_source_claims(answer) != answer
+
+
+def conflict_comparison_line(conflicts: list[str], lang: str = "ar") -> str:
+    """Deterministic structured comparison line built from the detected conflict descriptions."""
+    clauses: list[str] = []
+    for c in conflicts:
+        m = _COMPARISON_CLAUSE_RE.search(c)
+        clauses.append((m.group(1) if m else c).strip().rstrip("."))
+    body = "؛ ".join(dict.fromkeys(clauses))
+    if lang == "ar":
+        return (
+            f"تعارض غير محسوم من مصدر حي: {body}. "
+            "لم يُفحص مصدر حي، فتم ترجيح ملف الذاكرة الأحدث على درس المكتبة."
+        )
+    return (
+        f"Conflict not resolved by a live source: {body}. "
+        "No live source was checked, so the newer memory file takes precedence over the library lesson."
+    )
+
+
 def format_conflict_prompt(conflicts: list[str]) -> str:
     """Build a mandatory prompt block requiring explicit matched-metric conflict disclosure."""
     if not conflicts:
@@ -934,29 +998,49 @@ def format_conflict_prompt(conflicts: list[str]) -> str:
     for c in conflicts:
         lines.append(f"- {c}")
     lines.append(
-        "قاعدة إلزامية: الأولوية للمصدر الحي أولاً > ملف الذاكرة الأحدث تاريخاً > درس المكتبة آخراً. "
-        "اذكر التعارض صراحةً بمقارنة نفس المؤشرات فقط بصيغة: "
-        "«الذاكرة بتاريخها: <القيم> مقابل المكتبة بتاريخها: <القيم>»، "
+        "تنبيه مهم: لم يُجلب ولم يُفحص أي مصدر حي في هذا الرد. أرقام ملف الذاكرة هي أرقام ملف الذاكرة فقط، "
+        "وممنوع تسميتها «المصدر الحي» أو «الأرقام الحية» أو القول إن مصدراً حياً أكدها."
+    )
+    lines.append(
+        "قاعدة إلزامية: اذكر التعارض صراحةً بمقارنة نفس المؤشرات فقط بهذه الصيغة حرفياً: "
+        "«الذاكرة (<path>، بتاريخ <date>): <matched metrics> مقابل المكتبة (<source>): <matched metrics>»، "
+        f"ثم اكتب: «{NO_LIVE_SOURCE_NOTE_AR}». "
+        "أولوية المصادر تبقى: المصدر الحي أولاً (فقط إن فُحص فعلاً في هذا الرد) > ملف الذاكرة الأحدث تاريخاً > درس المكتبة آخراً. "
         "ولا تخلط بين مؤشرات غير متقابلة أو أرقام ساعات، ولا تختر نسخة واحدة بصمت."
     )
     return "\n".join(lines)
 
 
-def ensure_conflict_mentioned(answer: str, conflicts: list[str], lang: str = "ar") -> str:
-    """Guarantee that detected conflicts are stated explicitly in the final answer."""
+def ensure_conflict_mentioned(answer: str, conflicts: list[str], lang: str = "ar",
+                             live_source_checked: bool = False) -> str:
+    """Guarantee explicit, honest conflict disclosure in the final answer.
+
+    When conflicts exist and no live source was checked this turn:
+    - rewrite any false claim calling memory figures «المصدر الحي» / «الأرقام الحية»;
+    - append the exact structured comparison line unless the answer already carries the exact
+      «الذاكرة (...، بتاريخ ...): ... مقابل المكتبة (...)» form.
+    """
     if not conflicts or not answer:
         return answer
-    if _CONFLICT_ACK_RE.search(answer):
-        return answer
-    summary = conflicts[0]
-    if lang == "ar":
-        note = (
-            f"ملاحظة تعارض: {summary}. "
-            "حسب أولوية المصادر (المصدر الحي > ملف الذاكرة الأحدث > درس المكتبة)، تم ترجيح ملف الذاكرة الأحدث."
-        )
-    else:
-        note = (
-            f"Conflict note: {summary}. "
-            "Per precedence (live source > newest memory file > library lesson), the newer memory file takes precedence."
-        )
-    return f"{answer.rstrip()}\n{note}"
+    if live_source_checked:
+        if _CONFLICT_ACK_RE.search(answer):
+            return answer
+        summary = conflicts[0]
+        if lang == "ar":
+            note = (
+                f"ملاحظة تعارض: {summary}. "
+                "حسب أولوية المصادر (المصدر الحي > ملف الذاكرة الأحدث > درس المكتبة)، تم ترجيح المصدر الحي."
+            )
+        else:
+            note = (
+                f"Conflict note: {summary}. "
+                "Per precedence (live source > newest memory file > library lesson), the live source takes precedence."
+            )
+        return f"{answer.rstrip()}\n{note}"
+
+    out = sanitize_false_live_source_claims(answer)
+    if _EXACT_COMPARISON_RE.search(out):
+        if lang == "ar" and "لم يُفحص مصدر حي" not in out and "لم يفحص مصدر حي" not in out:
+            out = f"{out.rstrip()}\n{NO_LIVE_SOURCE_NOTE_AR}."
+        return out
+    return f"{out.rstrip()}\n{conflict_comparison_line(conflicts, lang)}"

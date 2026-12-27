@@ -407,16 +407,27 @@ def test_grounded_answer_injects_conflict_prompt_and_enforces_explicit_disclosur
     assert not res.idk
     assert "تنبيه تعارض بين الذاكرة الدائمة والمكتبة" in captured[0][1]
     # Even though SilentLlm didn't mention the conflict, ensure_conflict_mentioned enforces disclosure
-    assert "ملاحظة تعارض" in res.answer
-    assert "memory/projects/qants-mizan.md" in res.answer
-    assert "المصدر الحي > ملف الذاكرة الأحدث > درس المكتبة" in res.answer
+    assert "تعارض غير محسوم من مصدر حي: الذاكرة (memory/projects/qants-mizan.md، بتاريخ" in res.answer
+    assert "مقابل المكتبة (" in res.answer
+    assert "لم يُفحص مصدر حي، فتم ترجيح ملف الذاكرة الأحدث على درس المكتبة." in res.answer
+    assert "المصدر الحي" not in res.answer
 
-    # If the model ALREADY acknowledged the conflict, do not duplicate it
+    # A vague acknowledgment without the exact «الذاكرة (...، بتاريخ ...): ... مقابل المكتبة (...)» form
+    # still gets the structured comparison line appended (once).
+    conflicts = ["اختلاف أرقام — الذاكرة (memory/projects/qants-mizan.md، بتاريخ 26/12/2026): انبعت 55 "
+                 "مقابل المكتبة («درس»): انبعت 50"]
+    vague = pm.ensure_conflict_mentioned("حسب ملف الذاكرة 55، خلافاً لدرس المكتبة الذي ذكر 50.", conflicts)
+    assert vague.count("تعارض غير محسوم من مصدر حي:") == 1
+    assert "الذاكرة (memory/projects/qants-mizan.md، بتاريخ 26/12/2026): انبعت 55 مقابل المكتبة («درس»): انبعت 50" in vague
+
+    # If the model ALREADY emitted the exact comparison form, do not duplicate the comparison
     already = pm.ensure_conflict_mentioned(
-        "حسب ملف الذاكرة 55، خلافاً لدرس المكتبة الذي ذكر 50.",
-        ["تعارض بين ملف الذاكرة memory/projects/qants-mizan.md ومصدر المكتبة"],
+        "تعارض: الذاكرة (memory/projects/qants-mizan.md، بتاريخ 26/12/2026): انبعت 55 "
+        "مقابل المكتبة («درس»): انبعت 50. لم يُفحص مصدر حي في هذا الرد، فتُرجّح الذاكرة الأحدث على درس المكتبة.",
+        conflicts,
     )
-    assert "ملاحظة تعارض" not in already
+    assert "تعارض غير محسوم من مصدر حي:" not in already
+    assert already.count("مقابل المكتبة") == 1
 
 
 def test_secret_guard_blocks_bearer_generic_token_password_private_key_and_card(tmp_path):
@@ -631,3 +642,101 @@ def test_mizan_calibrator_alpha_0672_and_unresolved_conflict_cap(tmp_path):
     assert res_conflict.confidence <= 0.70
     assert res_conflict.confidence == 0.70
     assert "انبعت 55" in res_conflict.answer and "انبعت 50" in res_conflict.answer
+
+
+# ------------------------------------------------------------------ t569u: no fake «المصدر الحي» label
+
+LIVE_TEST2_OUTPUT = (
+    "آخر أرقام المصدر الحي (26/12/2026 17:20) انبعت 55، انحسم 40، دقة 55.6%، ثقة 68.1%، تغطية 45%، "
+    "Brier 0.2221، خطأ المعايرة 0.1782، ولا أخطاء بثقة عالية. درس تعديل من Allan (25/12) كان انبعت 50، "
+    "انحسم 39، تغطية 46.2%، فبنفضّل الأرقام الحية لأنها أحدث. الذاكرة (memory/projects/qants-mizan.md) "
+    "بتأكد الأرقام الحية (55/40) وتتفوق على درس المكتبة. حسب أولوية المصادر نختار المصدر الحي > الذاكرة > المكتبة."
+)
+
+
+def _mizan_conflict_fixture(tmp_path):
+    mem = tmp_path / "memory"
+    (mem / "projects").mkdir(parents=True)
+    (mem / "owner.md").write_text("# المالك\nآخر تحديث: 26/12/2026.\n", encoding="utf-8")
+    (mem / "projects" / "qants-mizan.md").write_text(
+        "# مشروع QANTS وميزان\n\nآخر تحديث: 26/12/2026 17:20.\n\n"
+        "## أرقام ميزان\n"
+        "- انبعت: 55\n- انحسم: 40\n- التغطية: 45%\n- الدقة: 55.6% (10 من 18)\n"
+        "- متوسط الثقة: 68.1%\n- Brier: 0.2221\n- ECE: 0.1782\n",
+        encoding="utf-8",
+    )
+    ctx = build_memory_context("شو آخر أرقامي على ميزان اليوم؟", memory_dir=mem)
+    hit = books.Hit(
+        "lesson_mizan",
+        "Lesson: تعديل من Allan: معايرة الثقة والتحقق من المصادر (25/12/2026)",
+        "p.1",
+        "أرقام ميزان السابقة (25/12/2026): انبعت 50، انحسم 39، التغطية 46.2%، الدقة 56%، متوسط الثقة 68%، "
+        "Brier 0.2221، ECE 0.1782.",
+        6.0,
+        0,
+    )
+    return ctx, hit
+
+
+def test_conflict_prompt_forbids_calling_memory_a_live_source(tmp_path):
+    ctx, hit = _mizan_conflict_fixture(tmp_path)
+    conflicts = pm.detect_memory_conflicts(ctx.prompt, [hit])
+    assert conflicts
+    prompt = pm.format_conflict_prompt(conflicts)
+    assert "لم يُجلب ولم يُفحص أي مصدر حي في هذا الرد" in prompt
+    assert "ممنوع تسميتها «المصدر الحي» أو «الأرقام الحية»" in prompt
+    assert "الذاكرة (<path>، بتاريخ <date>): <matched metrics> مقابل المكتبة (<source>): <matched metrics>" in prompt
+    assert "لم يُفحص مصدر حي في هذا الرد، فتُرجّح الذاكرة الأحدث على درس المكتبة" in prompt
+
+
+def test_live_test2_fake_live_source_label_is_rewritten_and_exact_comparison_added(tmp_path):
+    from calibrated_assistant import calibration
+    ctx, hit = _mizan_conflict_fixture(tmp_path)
+    captured: list[str] = []
+
+    class LiveTest2Llm:
+        def complete_json(self, system, user, max_tokens=700):
+            captured.append(user)
+            return json.dumps({
+                "answer": LIVE_TEST2_OUTPUT,
+                "confidence": 0.95,
+                "enough": True,
+                "citations": [{"book_id": "lesson_mizan", "locator": "p.1"}],
+            }, ensure_ascii=False)
+
+    res = books.grounded_answer(LiveTest2Llm(), "شو آخر أرقامي على ميزان اليوم؟", [hit], memory_context=ctx.prompt)
+    assert not res.idk
+    assert "ممنوع تسميتها «المصدر الحي»" in captured[0]
+    ans = res.answer
+    # Never claims the memory figures are «المصدر الحي» or «الأرقام الحية»
+    assert "المصدر الحي" not in ans
+    assert "الأرقام الحية" not in ans
+    assert "أرقام حية" not in ans
+    assert not pm.has_false_live_source_claim(ans)
+    assert ans.startswith("آخر أرقام ملف الذاكرة (26/12/2026 17:20)")
+    # Exact structured comparison with matched metrics only, memory dated vs library dated
+    expected = (
+        "تعارض غير محسوم من مصدر حي: الذاكرة (memory/projects/qants-mizan.md، بتاريخ 26/12/2026 17:20): "
+        "انبعت 55، انحسم 40، التغطية 45%، "
+    )
+    assert expected in ans
+    mem_side, lib_side = ans.split(expected, 1)[1].split("مقابل المكتبة (", 1)
+    assert "انبعت 50، انحسم 39، التغطية 46.2%" in lib_side
+    # Only metrics named on both sides are compared (matched metrics), never unrelated raw numbers
+    assert "الدقة 55.6%" in mem_side and "الدقة 56%" in lib_side
+    assert "لم يُفحص مصدر حي، فتم ترجيح ملف الذاكرة الأحدث على درس المكتبة." in ans
+    # Confidence: α = 0.672 applied, capped at 0.70 for an unresolved conflict
+    assert res.confidence <= 0.70
+    assert res.confidence == calibration.calibrate_confidence(0.95, cap=calibration.UNRESOLVED_CONFLICT_CAP)
+
+
+def test_sanitize_keeps_negated_live_source_statements():
+    for honest in (
+        "لم يُفحص مصدر حي في هذا الرد.",
+        "لم يُفحص المصدر الحي.",
+        "تعارض غير محسوم من مصدر حي: ...",
+        "لا يوجد مصدر حي مفحوص.",
+    ):
+        assert pm.sanitize_false_live_source_claims(honest) == honest
+    assert pm.sanitize_false_live_source_claims("آخر أرقام المصدر الحي") == "آخر أرقام ملف الذاكرة"
+    assert pm.sanitize_false_live_source_claims("بنفضّل الأرقام الحية") == "بنفضّل أرقام ملف الذاكرة"
