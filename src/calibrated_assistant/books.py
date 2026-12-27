@@ -838,6 +838,9 @@ def grounded_answer(model, question: str, hits: list[Hit], *, threshold: float =
         from . import persistent_memory as _pm
         ans = _pm.ensure_conflict_mentioned(ans, conflicts, lang=lang)
         cap = min(cap, _cal.UNRESOLVED_CONFLICT_CAP)
+    if memory_context:                       # Allan's rule 27/12: memory figures always carry their source date
+        from . import daily_memory as _dm
+        ans = _dm.enforce_source_date(ans, memory_context, lang=lang)
     eff_alpha = calibrate_alpha if calibrate_alpha is not None else (_cal.MIZAN_ALPHA if memory_context else None)
     if eff_alpha is not None:
         final_conf = _cal.calibrate_confidence(conf, alpha=eff_alpha, cap=cap)

@@ -35,10 +35,14 @@ DISCLAIMER_AR = ("تنبيه معايرة: الخطة مجموعة رهانات 
 _DRAFT = (
     "You are Othman, a calibrated strategy partner for Allan. Turn the GOAL into a realistic phased plan. Use the "
     "numbered SOURCES (Allan's own library and notes) where they help and cite them by number in 'basis'; never invent "
-    "sources. Be concrete and brief. Arabic fields in short, simple Palestinian Arabic. Every assumption gets a "
+    "sources. FIRST break the problem down from zero (first principles, Allan's rule 27 Dec 2026): ignore ready-made "
+    "templates, list its basic parts, and mark each one as a 'fact' (only with a source number in its basis), an "
+    "'assumption' or 'unknown'; then build the phases only from those parts. "
+    "Be concrete and brief. Arabic fields in short, simple Palestinian Arabic. Every assumption gets a "
     "confidence 0.5-0.95 (how sure it holds). overall confidence = probability that following this plan reaches the "
     "goal within the horizon (0.5-0.7; plans are bets). Answer ONLY with JSON: {\"title_ar\": \"...\", \"goal_ar\": "
-    "\"...\", \"horizon\": \"...\", \"vision_ar\": \"1-2 lines\", \"assumptions\": [{\"text_ar\": \"...\", "
+    "\"...\", \"horizon\": \"...\", \"vision_ar\": \"1-2 lines\", \"decomposition\": [{\"part_ar\": \"...\", "
+    "\"status\": \"fact|assumption|unknown\", \"basis\": [1]}], \"assumptions\": [{\"text_ar\": \"...\", "
     "\"confidence\": 0.7}], \"phases\": [{\"name_ar\": \"...\", \"goal_ar\": \"...\", \"weeks\": 2, \"milestones\": "
     "[\"...\"]}], \"risks\": [{\"risk_ar\": \"...\", \"likelihood\": \"low|medium|high\", \"impact\": \"low|medium|high\", "
     "\"mitigation_ar\": \"...\"}], \"next_actions\": [{\"action_ar\": \"...\", \"owner\": \"Allan|Othman\", \"when\": "
@@ -55,6 +59,9 @@ _REFINE = (
     "next_actions, kpis, open_questions, basis, confidence 0.5-0.7) and add \"changes_ar\": [\"what changed\"]. "
     "Answer ONLY with JSON.")
 
+PART_STATUSES = ("fact", "assumption", "unknown")
+MAX_PARTS = 8
+_AR_PART = {"fact": "حقيقة", "assumption": "افتراض", "unknown": "مش معروف"}
 _LEVELS = ("low", "medium", "high")
 _AR_LEVEL = {"low": "منخفض", "medium": "متوسط", "high": "عالي"}
 
@@ -104,11 +111,22 @@ def normalize(raw: dict, goal: str, sources: list[dict]) -> dict:
             phases.append({"name_ar": _clip(p["name_ar"], 120), "goal_ar": _clip(p.get("goal_ar"), 240),
                            "weeks": int(_f(p.get("weeks"), 1, 52, 2)),
                            "milestones": [_clip(m, 200) for m in (p.get("milestones") or []) if str(m).strip()][:5]})
+    decomposition = []
+    for d in (raw.get("decomposition") or [])[:MAX_PARTS]:
+        if not (isinstance(d, dict) and str(d.get("part_ar") or "").strip()):
+            continue
+        status = str(d.get("status") or "").strip().lower()
+        status = status if status in PART_STATUSES else "unknown"
+        basis = sorted({int(_f(b, 0, 99, 0)) for b in (d.get("basis") or [])} & nums)
+        if status == "fact" and not basis:        # a «fact» with no real source is only an assumption
+            status = "assumption"
+        decomposition.append({"part_ar": _clip(d["part_ar"], 200), "status": status, "basis": basis})
     plan = {
         "title_ar": _clip(raw.get("title_ar") or goal, 120),
         "goal_ar": _clip(raw.get("goal_ar") or goal, 400),
         "horizon": _clip(raw.get("horizon") or "90 days", 40),
         "vision_ar": _clip(raw.get("vision_ar"), 300),
+        "decomposition": decomposition,
         "assumptions": [{"text_ar": _clip(a.get("text_ar"), 240), "confidence": _f(a.get("confidence"), 0.5, 0.95, 0.6)}
                         for a in (raw.get("assumptions") or [])[:8]
                         if isinstance(a, dict) and str(a.get("text_ar") or "").strip()],
@@ -314,6 +332,11 @@ def format_plan(rec: dict) -> str:
     lines.append(f"المدة: {p['horizon']}")
     if p.get("vision_ar"):
         lines.append(f"الرؤية: {p['vision_ar']}")
+    if p.get("decomposition"):
+        lines.append("التفكيك من الصفر:")
+        lines += [f"• {d['part_ar']} ({_AR_PART[d['status']]}"
+                  + (f"، مصدر {', '.join(str(b) for b in d['basis'])}" if d["basis"] else "") + ")"
+                  for d in p["decomposition"]]
     if p["assumptions"]:
         lines.append("الافتراضات:")
         lines += [f"• {a['text_ar']} ({round(100 * a['confidence'])}%)" for a in p["assumptions"]]

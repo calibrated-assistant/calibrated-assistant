@@ -14,6 +14,7 @@ semantic = ["fastembed>=0.4", "sqlite-vec>=0.1.6"]
 [project.scripts]
 calibrated-assistant = "calibrated_assistant.cli:main"
 calibrated-assistant-mcp = "calibrated_assistant.mcp_server:main"
+othman-learn = "calibrated_assistant.learn_cli:main"
 
 [build-system]
 requires = ["setuptools>=68"]

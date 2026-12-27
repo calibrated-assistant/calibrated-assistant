@@ -1214,7 +1214,11 @@ class TelegramBot(tg_extras.ExtrasMixin):
         if book is not None:
             return book
         extra = caps + (f"\n\n{mem_block}" if mem_block else "") + "\n\n" + template_for(text)[1]      # the answer's shape follows the kind of request
-        return self.assistant.chat(context_for(hist, text), lang, extra=extra)    # clean context unless a follow-up
+        reply = self.assistant.chat(context_for(hist, text), lang, extra=extra)    # clean context unless a follow-up
+        if mem_block:                          # Allan's rule 27/12: memory figures always carry their source date
+            from . import daily_memory
+            reply = daily_memory.enforce_source_date(reply, mem_block, lang=lang)
+        return reply
 
     def _command(self, cid: int, cmd: str, args: list[str], lang: str) -> None:
         t = TEXT[lang]
