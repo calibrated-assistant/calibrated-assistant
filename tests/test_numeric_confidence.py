@@ -27,8 +27,11 @@ def _assistant(reply):
 def test_chat_answer_ends_with_the_number_from_the_marker():
     a, m = _assistant("الـ ReAct بيدمج التفكير مع الأدوات.\n[[ثقة: 72]]")
     out = a.chat([{"role": "user", "content": "شو هو ReAct؟"}], "ar")
-    assert out.endswith("⚖️ ثقة 72٪") and "[[" not in out and a.last_confidence == 0.72
+    # Mizan calibrator α = 0.672: 0.5 + 0.672 * (0.72 - 0.5) = 0.6478 -> 65%
+    assert out.endswith("⚖️ ثقة 65٪") and "[[" not in out and a.last_confidence == 0.65
     assert "[[ثقة:" in m.systems[0]                                   # the model is asked for the number
+    raw_out = a.chat([{"role": "user", "content": "شو هو ReAct؟"}], "ar", calibrate_alpha=None)
+    assert raw_out.endswith("⚖️ ثقة 72٪") and a.last_confidence == 0.72
 
 
 def test_chat_answer_without_marker_still_shows_a_number():

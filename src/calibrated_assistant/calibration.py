@@ -11,6 +11,8 @@ import re
 
 HARD_CAP = 0.95
 FLOOR = 0.05
+MIZAN_ALPHA = 0.672               # Bayesian shrinkage calibrator (Othman Week 1: p' = 0.5 + 0.672 * (p - 0.5))
+UNRESOLVED_CONFLICT_CAP = 0.70    # Max declared confidence when memory conflicts with library without live check
 
 
 def clamp_conf(x, lo: float = FLOOR, hi: float = HARD_CAP) -> float:
@@ -22,6 +24,13 @@ def clamp_conf(x, lo: float = FLOOR, hi: float = HARD_CAP) -> float:
     if v != v:                       # NaN
         return 0.5
     return max(max(lo, FLOOR), min(min(hi, HARD_CAP), v))
+
+
+def calibrate_confidence(x, *, alpha: float = MIZAN_ALPHA, cap: float = HARD_CAP) -> float:
+    """Apply Mizan calibrator shrinkage p' = 0.5 + alpha * (p - 0.5), then clamp to [FLOOR, min(cap, HARD_CAP)]."""
+    v = clamp_conf(x)
+    shrunk = 0.5 + float(alpha) * (v - 0.5)
+    return round(clamp_conf(shrunk, hi=cap), 4)
 
 
 # ---------------------------------------------------------------- confidence numbers inside model-written text

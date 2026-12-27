@@ -28,7 +28,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import policy
+from . import calibration, policy
 
 log = logging.getLogger(__name__)
 
@@ -135,10 +135,21 @@ class MemoryFile:
 
 
 @dataclass
+class PendingGroup:
+    rel_path: str
+    title: str
+    last_updated: str | None
+    items: list[str] = field(default_factory=list)
+    section_found: bool = False
+    blocked_secret: bool = False
+
+
+@dataclass
 class MemoryContext:
     prompt: str = ""
     loaded_files: list[str] = field(default_factory=list)
     pending_files: list[str] = field(default_factory=list)
+    pending_groups: list[PendingGroup] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     is_pending_query: bool = False
     is_pure_pending_query: bool = False
@@ -235,6 +246,23 @@ def extract_pending_section(text: str) -> tuple[bool, str]:
     body_raw = m.group(1) or ""
     lines = [ln.rstrip() for ln in body_raw.splitlines() if ln.strip() and ln.strip() not in ("-", "*")]
     return True, "\n".join(lines).strip()
+
+
+def extract_pending_items(pending_body: str) -> list[str]:
+    """Parse every individual pending item from a '## ينتظر قرار Allan' body without dropping any."""
+    items: list[str] = []
+    for raw_line in (pending_body or "").splitlines():
+        line = raw_line.strip()
+        if not line or line in ("-", "*", "•", "---", "***"):
+            continue
+        m = re.match(r"^(?:[-*•]\s+|\d+[.)]\s+)(.+)$", line)
+        if m:
+            items.append(m.group(1).strip())
+        elif items and raw_line.startswith(("  ", "\t")):
+            items[-1] = f"{items[-1]} {line}"
+        else:
+            items.append(line)
+    return items
 
 
 def is_pending_approval_query(question: str) -> bool:
@@ -455,6 +483,83 @@ def _format_pending_digest(projects: list[MemoryFile]) -> str:
     return "\n".join(lines)
 
 
+def format_pending_answer(
+    ctx: MemoryContext,
+    *,
+    lang: str = "ar",
+    alpha: float = calibration.MIZAN_ALPHA,
+) -> tuple[str, float]:
+    """Deterministically render ALL items from '## ينتظر قرار Allan' across every project file.
+
+    Guarantees 1-to-1 item completeness (no LLM summarization or dropping) and applies Mizan
+    calibrator shrinkage (alpha = 0.672) to the declared confidence.
+    """
+    from . import friend
+
+    groups = ctx.pending_groups
+    total_items = sum(len(g.items) for g in groups if not g.blocked_secret)
+    has_missing_date = any(not g.last_updated and not g.blocked_secret for g in groups)
+    has_blocked = any(g.blocked_secret for g in groups)
+
+    if total_items > 0:
+        raw_conf = 0.70 if (has_missing_date or has_blocked) else 0.85
+    else:
+        raw_conf = 0.65 if (has_missing_date or has_blocked) else 0.75
+    conf = friend.pct_text(calibration.calibrate_confidence(raw_conf, alpha=alpha)) / 100.0
+
+    lines: list[str] = []
+    if lang == "ar":
+        if total_items == 0:
+            checked = [
+                f"{g.title} (آخر تحديث: {g.last_updated or 'غير محدد'})"
+                for g in groups
+                if not g.blocked_secret
+            ]
+            if checked:
+                lines.append(
+                    f"قسم «{PENDING_HEADING}» فارغ حالياً في ملفات المشاريع المفحوصة: "
+                    + "، ".join(checked)
+                    + "."
+                )
+            else:
+                lines.append(f"لا توجد ملفات مشاريع مقروءة لقسم «{PENDING_HEADING}» حالياً.")
+        else:
+            count_label = "بند واحد" if total_items == 1 else ("بندان" if total_items == 2 else f"{total_items} بنود")
+            lines.append(f"البنود المعلّقة في قسم «{PENDING_HEADING}» ({count_label}):")
+            for g in groups:
+                if g.blocked_secret or not g.items:
+                    continue
+                date_label = g.last_updated or "غير محدد"
+                lines.append("")
+                lines.append(f"{g.title} (آخر تحديث: {date_label}):")
+                for item in g.items:
+                    lines.append(f"- {item}")
+        for g in groups:
+            if g.blocked_secret:
+                lines.append("")
+                lines.append(f"⚠️ تم حجب {g.rel_path} أمنياً لاحتوائه على نمط يشبه سرّاً أو مفتاحاً.")
+    else:
+        if total_items == 0:
+            lines.append(f"The «{PENDING_HEADING}» section is currently empty across all checked project files.")
+        else:
+            lines.append(f"Pending items in «{PENDING_HEADING}» ({total_items} total):")
+            for g in groups:
+                if g.blocked_secret or not g.items:
+                    continue
+                date_label = g.last_updated or "unspecified"
+                lines.append("")
+                lines.append(f"{g.title} (last updated: {date_label}):")
+                for item in g.items:
+                    lines.append(f"- {item}")
+        for g in groups:
+            if g.blocked_secret:
+                lines.append("")
+                lines.append(f"⚠️ Blocked {g.rel_path} due to a secret/token pattern.")
+
+    body = "\n".join(lines).strip()
+    return f"{body}\n\n{friend.conf_line(conf, lang)}", conf
+
+
 def build_memory_context(
     question: str,
     *,
@@ -520,6 +625,7 @@ def build_memory_context(
             if proj.truncated:
                 truncated_files.append(proj.rel_path)
 
+    pending_groups: list[PendingGroup] = []
     if pending_q:
         for p in projects:
             if p.rel_path not in seen_warn_paths:
@@ -528,6 +634,16 @@ def build_memory_context(
                     blocked_files.append(p.rel_path)
                 if p.truncated and p.rel_path not in truncated_files:
                     truncated_files.append(p.rel_path)
+            pending_groups.append(
+                PendingGroup(
+                    rel_path=p.rel_path,
+                    title=p.title,
+                    last_updated=p.last_updated,
+                    items=[] if p.blocked_secret else extract_pending_items(p.pending_body),
+                    section_found=p.pending_found,
+                    blocked_secret=p.blocked_secret,
+                )
+            )
         blocks.append(_format_pending_digest(projects))
         pending_files = [p.rel_path for p in projects if not p.blocked_secret]
 
@@ -579,6 +695,7 @@ def build_memory_context(
         prompt="\n\n".join(parts),
         loaded_files=loaded_files,
         pending_files=pending_files,
+        pending_groups=pending_groups,
         warnings=warnings,
         is_pending_query=pending_q,
         is_pure_pending_query=pure_pending_q,
@@ -591,22 +708,126 @@ def build_memory_context(
 
 # ------------------------------------------------------------------ Conflict detection & reporting
 
-def _extract_significant_numbers(text: str) -> set[str]:
-    """Extract comparable numeric metrics while ignoring dates and calendar years."""
-    cleaned = _DATE_TOKEN_RE.sub(" ", text or "")
-    out: set[str] = set()
-    for m in _NUMBER_RE.findall(cleaned):
-        raw = m.rstrip("%")
-        try:
-            val = float(raw)
-        except ValueError:
-            continue
-        if raw.isdigit() and 2020 <= int(raw) <= 2035:
-            continue
-        if raw.isdigit() and len(raw) == 1 and "%" not in m:
-            continue
-        out.add(m)
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩٪", "0123456789%")
+_TIME_TOKEN_RE = re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\b")
+
+_METRIC_SPECS: tuple[tuple[str, str, bool, tuple[re.Pattern[str], ...]], ...] = (
+    (
+        "sent",
+        "انبعت",
+        False,
+        (
+            re.compile(r"(?:انبعت|المرسل|المُرسل|المرسلة|أرسل|أُرسل|ارسل|\bsent\b|\bsubmitted\b)\s*[:：=]?\s*(\d+(?:\.\d+)?)", re.I),
+            re.compile(r"(\d+)\s*(?:سؤال|أسئلة|إجابة|إجابات|اجابة|اجابات)?\s*(?:انبعت|مرسل|مرسلة|مُرسلة|\bsent\b|\bsubmitted\b)", re.I),
+        ),
+    ),
+    (
+        "resolved",
+        "انحسم",
+        False,
+        (
+            re.compile(r"(?:انحسم|حُسم|حسم|انحلّ|انحل|انحلّت|انحلت|محسوم|محسومة|محلول|محلولة|\bresolved\b)\s*[:：=]?\s*(\d+(?:\.\d+)?)", re.I),
+            re.compile(r"(\d+)\s*(?:إجابة|إجابات|اجابة|اجابات|سؤال|أسئلة)?\s*(?:انحسم|حُسم|محسوم|محسومة|محلول|محلولة|\bresolved\b)", re.I),
+        ),
+    ),
+    (
+        "coverage",
+        "التغطية",
+        True,
+        (
+            re.compile(r"(?:التغطية|تغطية|التغطيه|تغطيه|\bcoverage\b)\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*%?", re.I),
+        ),
+    ),
+    (
+        "accuracy",
+        "الدقة",
+        True,
+        (
+            re.compile(r"(?:الدقة|دقة|الدقه|دقه|\baccuracy\b)\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*%?", re.I),
+        ),
+    ),
+    (
+        "confidence",
+        "متوسط الثقة",
+        True,
+        (
+            re.compile(r"(?:متوسط\s+الثقة|متوسط\s+ثقة|الثقة\s+المعلنة|\bmean\s+confidence\b|\bavg\.?\s+confidence\b|\baverage\s+confidence\b)\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*%?", re.I),
+            re.compile(r"(?:^|[\s،,;|])(?:الثقة|ثقة|\bconfidence\b)\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*%", re.I),
+        ),
+    ),
+    (
+        "brier",
+        "Brier",
+        False,
+        (
+            re.compile(r"\bbrier(?:\s+score)?\s*[:：=]?\s*(\d+(?:\.\d+)?)", re.I),
+        ),
+    ),
+    (
+        "ece",
+        "ECE",
+        False,
+        (
+            re.compile(r"(?:خطأ\s+المعايرة(?:\s*\(?ece\)?)?|\bece\b)\s*[:：=]?\s*(\d+(?:\.\d+)?)", re.I),
+        ),
+    ),
+    (
+        "answered",
+        "المُجاب",
+        False,
+        (
+            re.compile(r"(?:جاوبت|أجاب|مُجاب|مجاب|\banswered\b)\s*[:：=]?\s*(\d+(?:\.\d+)?)", re.I),
+        ),
+    ),
+    (
+        "idk",
+        "ما بعرف",
+        False,
+        (
+            re.compile(r"(?:«?ما\s+بعرف»?|\bidk\b|\babstain(?:ed)?\b)\s*(?:على)?\s*[:：=]?\s*(\d+(?:\.\d+)?)", re.I),
+        ),
+    ),
+    (
+        "high_conf_wrong",
+        "أخطاء بثقة عالية",
+        False,
+        (
+            re.compile(r"(?:أخطاء\s+بثقة\s+عالية|غلط(?:ات)?\s+بثقة\s+عالية|\bhigh[- ]conf(?:idence)?\s+(?:wrong|errors?)\b)\s*[:：=]?\s*(\d+(?:\.\d+)?)", re.I),
+        ),
+    ),
+)
+
+_METRIC_LABELS: dict[str, str] = {key: label for key, label, _, _ in _METRIC_SPECS}
+_METRIC_ORDER: tuple[str, ...] = tuple(key for key, _, _, _ in _METRIC_SPECS)
+
+
+def extract_named_metrics(text: str) -> dict[str, str]:
+    """Extract named quantitative metrics (sent, resolved, coverage, accuracy, confidence, Brier, ECE, ...).
+
+    Ignores dates, clock timestamps (e.g. 17:20), and unlabeled raw numbers so conflict comparisons
+    never pair unrelated values.
+    """
+    cleaned = (text or "").translate(_AR_DIGITS)
+    cleaned = _DATE_TOKEN_RE.sub(" ", cleaned)
+    cleaned = _TIME_TOKEN_RE.sub(" ", cleaned)
+    out: dict[str, str] = {}
+    for key, _label, is_pct, patterns in _METRIC_SPECS:
+        for pat in patterns:
+            m = pat.search(cleaned)
+            if not m:
+                continue
+            raw_num = m.group(1)
+            try:
+                float(raw_num)
+            except ValueError:
+                continue
+            out[key] = f"{raw_num}%" if is_pct else raw_num
+            break
     return out
+
+
+def _metric_float(val: str) -> float:
+    return float((val or "0").rstrip("%"))
 
 
 def _status_polarity(text: str) -> set[str]:
@@ -626,7 +847,8 @@ def _status_polarity(text: str) -> set[str]:
 def detect_memory_conflicts(memory_context: str, hits: list) -> list[str]:
     """Detect concrete conflicts between persistent project memory blocks and library hits.
 
-    Returns human-readable Arabic conflict descriptions naming both sources and dates.
+    Compares ONLY matched named metrics (e.g. sent vs sent, resolved vs resolved, coverage vs coverage)
+    and returns concise Arabic conflict descriptions naming both sources and dates.
     """
     if not memory_context or not hits:
         return []
@@ -643,7 +865,7 @@ def detect_memory_conflicts(memory_context: str, hits: list) -> list[str]:
             continue
         mem_date = mem_date.strip()
         mem_tokens = _tokens(rel_path + " " + mem_body)
-        mem_nums = _extract_significant_numbers(mem_body)
+        mem_metrics = extract_named_metrics(mem_body)
         mem_dates = set(_DATE_TOKEN_RE.findall(mem_date + " " + mem_body))
         mem_pol = _status_polarity(mem_body)
 
@@ -661,45 +883,61 @@ def detect_memory_conflicts(memory_context: str, hits: list) -> list[str]:
             if not has_topic_overlap:
                 continue
 
-            hit_nums = _extract_significant_numbers(hit_text)
-            hit_dates = set(_DATE_TOKEN_RE.findall(hit_title + " " + hit_text))
+            hit_metrics = extract_named_metrics(hit_text)
+            hit_dates = _DATE_TOKEN_RE.findall(hit_title + " " + hit_text)
+            hit_date = hit_dates[0] if hit_dates else None
             hit_pol = _status_polarity(hit_text)
 
+            matched_diff_keys = [
+                k for k in _METRIC_ORDER
+                if k in mem_metrics and k in hit_metrics
+                and abs(_metric_float(mem_metrics[k]) - _metric_float(hit_metrics[k])) > 1e-6
+            ]
+
+            src_label = f"«{hit_title}»" + (f" ({hit_loc})" if hit_loc else "")
+            hit_date_part = f"، بتاريخ {hit_date}" if (hit_date and hit_date not in hit_title) else ""
+
             reasons: list[str] = []
-            if mem_nums and hit_nums and (mem_nums - hit_nums) and (hit_nums - mem_nums):
-                m_sample = "، ".join(sorted(mem_nums - hit_nums)[:4])
-                h_sample = "، ".join(sorted(hit_nums - mem_nums)[:4])
-                reasons.append(f"اختلاف أرقام (في الذاكرة: {m_sample} مقابل المكتبة: {h_sample})")
+            if matched_diff_keys:
+                mem_summary = "، ".join(f"{_METRIC_LABELS[k]} {mem_metrics[k]}" for k in matched_diff_keys)
+                hit_summary = "، ".join(f"{_METRIC_LABELS[k]} {hit_metrics[k]}" for k in matched_diff_keys)
+                reasons.append(
+                    f"اختلاف أرقام — الذاكرة ({rel_path}، بتاريخ {mem_date}): {mem_summary} "
+                    f"مقابل المكتبة ({src_label}{hit_date_part}): {hit_summary}"
+                )
             if (("done" in mem_pol and "open" in hit_pol) or ("open" in mem_pol and "done" in hit_pol)
                     or ("on" in mem_pol and "off" in hit_pol) or ("off" in mem_pol and "on" in hit_pol)):
-                reasons.append("اختلاف في الحالة (مدموج/مفتوح أو شغّال/مطفي)")
-            if not reasons and mem_dates and hit_dates and not (mem_dates & hit_dates) and (mem_nums or hit_nums):
-                reasons.append(f"تواريخ مختلفة ({mem_date} مقابل {'، '.join(sorted(hit_dates)[:2])})")
+                reasons.append(
+                    f"اختلاف في الحالة بين الذاكرة ({rel_path}، بتاريخ {mem_date}) "
+                    f"والمكتبة ({src_label}{hit_date_part}) (مدموج/مفتوح أو شغّال/مطفي)"
+                )
+            if not reasons and mem_dates and hit_dates and not (mem_dates & set(hit_dates)) and (mem_metrics or hit_metrics):
+                reasons.append(
+                    f"تواريخ مختلفة بين الذاكرة ({rel_path}، بتاريخ {mem_date}) "
+                    f"والمكتبة ({src_label}{hit_date_part})"
+                )
 
             if reasons:
                 seen_pairs.add(pair)
-                src_label = f"«{hit_title}»" + (f" ({hit_loc})" if hit_loc else "")
-                conflicts.append(
-                    f"تعارض بين ملف الذاكرة {rel_path} (آخر تحديث: {mem_date}) ومصدر المكتبة {src_label}: "
-                    + "؛ ".join(reasons)
-                )
+                conflicts.append("؛ ".join(reasons))
     return conflicts
 
 
 def format_conflict_prompt(conflicts: list[str]) -> str:
-    """Build a mandatory prompt block requiring explicit conflict disclosure."""
+    """Build a mandatory prompt block requiring explicit matched-metric conflict disclosure."""
     if not conflicts:
         return ""
     lines = [
         "=== ⚠️ تنبيه تعارض بين الذاكرة الدائمة والمكتبة (إلزامي ذكره) ===",
-        "تم رصد تعارض محتمل بين ملف الذاكرة الدائمة ومصادر المكتبة:",
+        "تم رصد تعارض بين ملف الذاكرة الدائمة ومصادر المكتبة:",
     ]
     for c in conflicts:
         lines.append(f"- {c}")
     lines.append(
         "قاعدة إلزامية: الأولوية للمصدر الحي أولاً > ملف الذاكرة الأحدث تاريخاً > درس المكتبة آخراً. "
-        "يجب ذكر هذا التعارض صراحةً في نص الجواب (ماذا يقول ملف الذاكرة بتاريخه وماذا يقول درس المكتبة، ولماذا تم ترجيح الأحدث) — "
-        "يُمنع اختيار نسخة واحدة بصمت."
+        "اذكر التعارض صراحةً بمقارنة نفس المؤشرات فقط بصيغة: "
+        "«الذاكرة بتاريخها: <القيم> مقابل المكتبة بتاريخها: <القيم>»، "
+        "ولا تخلط بين مؤشرات غير متقابلة أو أرقام ساعات، ولا تختر نسخة واحدة بصمت."
     )
     return "\n".join(lines)
 

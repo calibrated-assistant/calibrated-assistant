@@ -119,7 +119,8 @@ def test_router_saying_english_does_not_flip_an_arabic_question(tmp_path):
     assert "Closest passages" not in text
     assert "ما بعرف. ما لقيت إجابة كافية بهاد الكتاب." not in text
     assert "ثقتي" not in text and "المصدر:" not in text          # no labels: one short phrase and one short source line
-    assert "(ثقة 86٪)" in text and "من: MemGPT" in text
+    # Mizan calibrator α = 0.672: 0.5 + 0.672 * (0.86 - 0.5) = 0.7419 -> 74%
+    assert "(ثقة 74٪)" in text and "من: MemGPT" in text
     assert "ميم جي بي تي" in text or "أنظمة التشغيل" in text or "الذاكرة" in text
 
 
