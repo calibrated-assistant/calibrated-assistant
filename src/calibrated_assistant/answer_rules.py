@@ -77,6 +77,10 @@ def require_sourced_options(text: str, lang: str = "ar") -> str:
         return text
     if _HAS_SOURCE.search(body) and _HAS_REASON.search(body):
         return text
+    # 28 Dec 2026: the web chat's button format puts both on each line («◉ ادمج | السبب: … | المصدر: …»); every
+    # button carrying its own reason and source is just as sourced as a reason and source written above them.
+    if all(_HAS_SOURCE.search(o) and _HAS_REASON.search(o) for o in opts):
+        return text
     note = ("(شلت أزرار القرار لأنه ما في مصدر وسبب مكتوبين قبلها.)" if lang == "ar"
             else "(Decision buttons removed: no written source and reason above them.)")
     return "\n".join(x for x in (body, note, "", conf) if x is not None).strip()
@@ -166,6 +170,7 @@ def cap_conflict_confidence(text: str, lang: str = "ar") -> tuple[str, float | N
 def apply_all(question: str, reply: str, memory_context: str, *, lang: str = "ar") -> tuple[str, float | None]:
     """All live rules on one reply. Returns (reply, new confidence or None when the confidence did not change)."""
     new_conf = None
+    reply = pm.sanitize_false_live_source_claims(reply)      # the chat path never checks a live source itself
     reply, c = fix_false_no_info(question, reply, memory_context, lang=lang)
     new_conf = c if c is not None else new_conf
     if memory_context:

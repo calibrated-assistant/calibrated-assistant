@@ -50,3 +50,18 @@ Not available yet: photos and scanned PDFs (they need OCR, not installed). They 
 
 Acceptance: `tests/fixtures/commerce` holds synthetic files with a known result (`EXPECTED.md`, 510 in 8 findings);
 the report matches it number by number, with no false alarm on the cancelled, restocked and fully paid orders.
+
+## Batch 3: code, GitHub, live sites, files
+
+| Tool | What it does | Guard |
+|---|---|---|
+| scan before code runs (web `/run`) | `skill_scan` on the code first | delete / send / spend / merge / publish / DNS / install / download-and-run / secrets are refused, never run |
+| `github_read` (web `/github owner/repo`) | repos, issues, PRs with their CI checks | GET only, api.github.com only; a test fails if the module ever names a write method; merging and deploying stay with Allan |
+| `site_guard` (web `/موقع https://…`) | status, time, size, required text per page | `guarded_change`: check, backup, change, check, automatic rollback when a page breaks; nothing runs without Allan's yes or without a backup |
+| `file_tools` (web `/رتب <مجلد>` shows a plan) | organise by type with clean names, undo manifest, backup zip, compress, CSV↔XLSX, text to UTF-8 | never deletes or overwrites; moves only inside the folder and only with Allan's yes |
+
+Known bugs fixed (acceptance: fix a known bug, test it, without breaking the live site):
+1. Live reply 28 Dec: «مع فحص حي لجواز ميزان» copied from the memory file into a reply that also says «لم يُفحص مصدر
+   حي». A check recorded in memory is now written «فحص مسجّل بالذاكرة»; negated phrases stay as they are.
+2. `require_sourced_options` removed decision buttons that carried their own reason and source on each line (the web
+   chat's format). They are kept now; bare buttons are still removed.

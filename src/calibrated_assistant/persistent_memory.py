@@ -1040,6 +1040,10 @@ _FALSE_LIVE_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"المصدر\s+الحي(?:ّ|ة)?"), "ملف الذاكرة"),
     (re.compile(r"(?:ال)?[أا]رقام\s+(?:ال)?حي(?:ّة|ة)"), "أرقام ملف الذاكرة"),
     (re.compile(r"\blive\s+(?:source|figures|numbers|data)\b", re.I), "memory file"),
+    # 28 Dec 2026 (live bug): «مع فحص حي لجواز ميزان الساعة 23:16» copied from the memory file into a reply that also
+    # says «لم يُفحص مصدر حي». A check recorded in memory is not a live check made in this reply.
+    (re.compile(r"فحص(?:ت)?\s+حي(?:ّ)?(?![\u0600-\u06ff])"), "فحص مسجّل بالذاكرة"),
+    (re.compile(r"\b(?:a\s+)?live\s+check\b", re.I), "a check recorded in memory"),
 ]
 
 
