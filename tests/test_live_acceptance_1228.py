@@ -135,6 +135,6 @@ def test_strategy_keeps_qualitative_and_sourced_costs():
 
 def test_invariants_unchanged():
     import calibrated_assistant
-    assert calibrated_assistant.__version__ == "1.2"
+    assert calibrated_assistant.__version__ == "1.3"
     assert calibration.MIZAN_ALPHA == 0.672
     assert calibration.UNRESOLVED_CONFLICT_CAP == 0.70

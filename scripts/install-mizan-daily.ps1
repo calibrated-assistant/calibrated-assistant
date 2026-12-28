@@ -37,7 +37,7 @@
 [CmdletBinding()]
 param(
   [string]$Time = '16:00',
-  [string]$ExpectedVersion = '1.2',
+  [string]$ExpectedVersion = '1.3',
   [string]$Source = 'https://github.com/calibrated-assistant/calibrated-assistant/archive/refs/heads/main.zip',
   [string]$ConfigPath,
   [string]$InstallDir = (Join-Path $(if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [IO.Path]::GetTempPath() }) 'Othman\mizan-daily'),
