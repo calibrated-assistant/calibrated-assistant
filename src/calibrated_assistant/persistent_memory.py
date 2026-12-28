@@ -542,7 +542,9 @@ def format_pending_answer(
                 for item in g.items:
                     n += 1
                     lines.append(f"- {item}")                  # bullet n (the options below count them)
-                    lines.append(f"   المصدر: {g.rel_path} (آخر تحديث: {date_label}) · السبب: {pending_reason(item)}")
+                    # «[بند n]» keeps every item's source line distinct, so dedupe_lines never drops a repeated
+                    # source/reason line (live test 28/12: items 3 and 7 lost theirs).
+                    lines.append(f"   [بند {n}] المصدر: {g.rel_path} (آخر تحديث: {date_label}) · السبب: {pending_reason(item)}")
         for g in groups:
             if g.blocked_secret:
                 lines.append("")
@@ -567,10 +569,9 @@ def format_pending_answer(
 
     if lang == "ar" and total_items > 0:          # one-tap decisions, each tied to a numbered item with its source
         lines.append("")
-        if total_items > 3:
-            lines.append(f"للبنود من 4 لـ{total_items} اكتبلي رقم البند وقرارك.")
-        lines += [f"◉ وافق على البند {i}" for i in range(1, min(total_items, 3) + 1)]
-        lines.append("◉ أجّل الكل هلّق")
+        lines += [f"◉ بدي أقرر بالبند {i} | السبب: بيستنى كلمتك | المصدر: {src}"
+                  for i, src in pending_item_sources(groups)]
+        lines.append("◉ أجّل الكل هلّق | السبب: ما بيتغيّر إشي لحد ما تقرر | المصدر: memory/projects (قسم «ينتظر قرار Allan»)")
     body = "\n".join(lines).strip()
     return f"{body}\n\n{friend.conf_line(conf, lang)}", conf
 
@@ -583,6 +584,19 @@ _REASON_RULES = (
     (re.compile(r"سعر|أسعار|شراك"), "الأسعار والشراكات بوابة بإيدك"),
     (re.compile(r"موافق|قرار|تفعيل|مطفي"), "مكتوب بالملف إنه مستني موافقتك أو قرارك"),
 )
+
+
+def pending_item_sources(groups) -> list[tuple[int, str]]:
+    """(item number, «file · آخر تحديث date») for every pending item, in the order the list numbers them."""
+    out: list[tuple[int, str]] = []
+    n = 0
+    for g in groups:
+        if g.blocked_secret or not g.items:
+            continue
+        for _item in g.items:
+            n += 1
+            out.append((n, f"{g.rel_path} · آخر تحديث {g.last_updated or 'غير محدد'}"))
+    return out
 
 
 def pending_reason(item: str) -> str:
@@ -867,6 +881,30 @@ def extract_named_metrics(text: str) -> dict[str, str]:
     return out
 
 
+_OLDER_HEADING_RE = re.compile(r"^#+\s*.*أرقام أقدم.*$", re.M)
+_LIVE_CHECK_HEADING_RE = re.compile(r"^#+\s*.*فحص حي.*$", re.M)
+_HEADING_RE = re.compile(r"^#+\s", re.M)
+
+
+def latest_figures_text(body: str) -> str:
+    """The part of one memory file that holds its LATEST figures.
+
+    A project file can carry an earlier daily report and a later live check of the same day (qants-mizan.md,
+    27/12/2026: report «انحسم 45، تغطية 40%», later live check «انحسم 50، تغطية 36%»), then an «أرقام أقدم»
+    section kept for comparison only. When a «فحص حي» section exists before «أرقام أقدم», that section (up to the
+    next heading) is the latest; otherwise the file up to «أرقام أقدم». Files without these headings are unchanged.
+    """
+    text = body or ""
+    older = _OLDER_HEADING_RE.search(text)
+    head = text[: older.start()] if older else text
+    live = list(_LIVE_CHECK_HEADING_RE.finditer(head))
+    if not live:
+        return head if older else text
+    start = live[-1].start()
+    nxt = _HEADING_RE.search(head, live[-1].end())
+    return head[start: nxt.start()] if nxt else head[start:]
+
+
 def _metric_float(val: str) -> float:
     return float((val or "0").rstrip("%"))
 
@@ -927,7 +965,7 @@ def detect_memory_conflicts(memory_context: str, hits: list) -> list[str]:
             continue
         mem_date = mem_date.strip()
         mem_tokens = _tokens(rel_path + " " + mem_body)
-        mem_metrics = extract_named_metrics(mem_body)
+        mem_metrics = extract_named_metrics(latest_figures_text(mem_body))
         mem_dates = set(_DATE_TOKEN_RE.findall(mem_date + " " + mem_body))
         mem_pol = _status_polarity(mem_body)
 
