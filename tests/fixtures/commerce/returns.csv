@@ -1,0 +1,4 @@
+order_id,date,refund,restocked,item_cost
+A10,2026-12-10,130,yes,60
+A11,2026-12-10,160,no,95
+A12,2026-12-11,75,yes,40

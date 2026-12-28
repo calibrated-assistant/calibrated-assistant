@@ -29,3 +29,24 @@ its own prompt, and skips both.
 
 Acceptance (Allan's criteria): an Arabic text to English and back without changing names or numbers; a numbers
 answer with source, date, a conflict line and confidence ≤ 70%. `language_tools.round_trip` runs the first.
+
+## Batch 2: money and commerce
+
+Merchant data stays on the machine: no network call, reports are written as NEW files next to the data, nothing is
+published. Money is `Decimal`, so a report adds up to the cent.
+
+| Tool | Files in one folder | What comes out |
+|---|---|---|
+| cash leak (`commerce.leak`) | orders, deliveries, remittances, payments, returns (CSV or Excel) | money lost per order and per kind, each with its data lines (`orders.csv:4`); a missing file is «ما انفحص», never «clean» |
+| margin guard (`commerce.margin`) | invoices, agreements, prices | overcharge vs the agreed price (diff x qty), SKUs below the minimum margin, SKUs with no agreed price |
+| reorder (`commerce.reorder`) | sales, stock (on_hand, on_order, lead_days, unit_cost, price, pack) | what to order now, rounded to the pack, ranked by the gross profit a stock-out would lose |
+| tables (`commerce.tables`) | any CSV / Excel | read, write (never overwrites), reconcile two tables by key and amount: matched, only-left, only-right, differences, duplicates |
+| invoice (`commerce.invoice`) | a text PDF | invoice number, date, item lines, subtotal / tax / total, with qty x unit, line sum and tax checks |
+
+CLI: `calibrated-assistant commerce leak <folder> --currency ₪` (also `margin`, `reorder`, `invoice <file.pdf>`).
+Web chat (aao-webapp): `/تسرب <مجلد>`, `/هامش <مجلد>`, `/اطلب <مجلد>`, `/فاتورة <ملف.pdf>` inside Othman's work folder.
+
+Not available yet: photos and scanned PDFs (they need OCR, not installed). They are refused with that reason.
+
+Acceptance: `tests/fixtures/commerce` holds synthetic files with a known result (`EXPECTED.md`, 510 in 8 findings);
+the report matches it number by number, with no false alarm on the cancelled, restocked and fully paid orders.

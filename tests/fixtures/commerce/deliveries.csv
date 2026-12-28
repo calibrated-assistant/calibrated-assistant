@@ -1,0 +1,13 @@
+order_id,date,status,shipping_fee
+A1,2026-12-02,delivered,20
+A2,2026-12-02,delivered,20
+A3,2026-12-03,delivered,20
+A4,2026-12-03,failed,25
+A5,2026-12-04,delivered,20
+A6,2026-12-04,delivered,20
+A7,2026-12-05,delivered,20
+A9,2026-12-06,delivered,20
+A9,2026-12-06,delivered,20
+A10,2026-12-06,delivered,20
+A11,2026-12-07,delivered,20
+A12,2026-12-07,delivered,20

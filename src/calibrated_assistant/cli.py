@@ -274,6 +274,25 @@ def cmd_rechunk(cfg, a) -> int:
     return 0
 
 
+def cmd_commerce(cfg, a) -> int:
+    """Toolkit batch 2 on local files (merchant data never leaves the machine)."""
+    from pathlib import Path
+    from .commerce import runner
+    target = Path(a.path).expanduser()
+    fn = {"leak": runner.leak_folder, "margin": runner.margin_folder, "reorder": runner.reorder_folder}.get(a.tool)
+    if a.tool == "invoice":
+        text, out = runner.invoice_file(target, lang=a.lang)
+    elif not target.is_dir():
+        print(f"error: not a folder: {target}", file=sys.stderr)
+        return 2
+    else:
+        text, out = fn(target, currency=a.currency, lang=a.lang)
+    print(text)
+    if out:
+        print(f"\nreport: {out}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="calibrated-assistant", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -310,6 +329,12 @@ def main(argv: list[str] | None = None) -> int:
     rc = sub.add_parser("rechunk", help="re-cut local library sources at headings and list items (local only)")
     rc.add_argument("book_id", nargs="?")
     rc.set_defaults(fn=cmd_rechunk)
+    cm = sub.add_parser("commerce", help="cash leak, margin guard, reorder list, invoice lines (local files only)")
+    cm.add_argument("tool", choices=("leak", "margin", "reorder", "invoice"))
+    cm.add_argument("path", help="a folder of CSV/Excel files (an invoice PDF for 'invoice')")
+    cm.add_argument("--currency", default="")
+    cm.add_argument("--lang", default="ar", choices=("ar", "en"))
+    cm.set_defaults(fn=cmd_commerce)
     sub.add_parser("telegram", help="Othman as a Telegram bot (long polling, read-only, one paired owner)").set_defaults(fn=cmd_telegram)
     a = p.parse_args(argv)
     _setup_logging(a.verbose)
