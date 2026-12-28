@@ -1,0 +1,31 @@
+# Othman toolkit (Allan's request, 28 Dec 2026)
+
+Four batches, one report and live tests per batch. A failed batch stops the next one until its cause is fixed or the
+failing tool is dropped. Nothing in any batch merges, deploys, deletes, spends, sends in Allan's name outside the
+approved templates, sets prices or partnerships, or opens accounts: those stay Allan's gates (`policy.ALLAN_GATES`).
+
+## Batch 1: language, memory, research
+
+| What Allan writes | Tool | Guard (deterministic, no model call) |
+|---|---|---|
+| «ترجم للإنجليزي: …», «ترجملي للعربي: …», "translate to arabic: …" | `language_tools.translate` | every number survives (Arabic-Indic digits, thousands separators, leading zeros normalised); Latin names stay as written; glossary names (علان عبيد = Allan Obaid) come out in their fixed form; one repair call, then a visible ⚠️ line if anything still differs |
+| «دققلي: …» | proofread | no number added or changed, names kept |
+| «بسّطلي: …» | simplify | same |
+| «لخّصلي: …» | summary | may drop numbers, may not invent one |
+| «اكتبلي رسالة / رد / منشور / تقرير …» | draft | marked «مسودة بس، ما انبعتت لحدا»; a number not in the request is flagged |
+| «شو يعني "implied volatility"؟», «اشرحلي مصطلح …» | explain | term kept in Latin; «ما بعرف هالمصطلح» instead of inventing |
+| «لخّصلي الاجتماع: …» | meeting minutes | decisions / tasks (owner, date) / open questions, each citing transcript lines; an item with no line, or whose number is not in its line, is dropped and counted |
+| «افحص أرقام التقرير: …» | `fact_check` | every number gets «مثبت» (file or fetched page), «ادعاء المصدر» (preprint, press, message, memory note), «تعارض» (a source says another number for the same thing) or «بلا مصدر»; any conflict or claim caps the confidence at 70% |
+| «شو أصل هالنص: …» | `provenance` | oldest match first in the library, notes, memory files and this chat; numbers that drifted from the origin are listed |
+| (before any skill or file is added) | `skill_scan` | refuses secrets (policy.py shapes + password assignments), receive addresses, delete / send / spend / merge / publish / DNS / install / download-and-run commands |
+| audio or video file | `media.transcribe_long` | ffmpeg extracts mono audio, long files are cut into 10-minute pieces, timestamps are shifted back; `to_srt` writes subtitles |
+
+Names: `glossary.json` in the data folder adds pairs, e.g. `{"ملاذ مدني": "Malaz Madani"}`. Built in: علان عبيد,
+علان, عثمان, ميزان, ديوان الميزان.
+
+Why translation failed before: the chat prompt says «always answer in Arabic script, 2 to 5 short lines, no numbers»,
+and `enforce_arabic` translates any Latin reply back to Arabic. A language task now runs before the chat path, with
+its own prompt, and skips both.
+
+Acceptance (Allan's criteria): an Arabic text to English and back without changing names or numbers; a numbers
+answer with source, date, a conflict line and confidence ≤ 70%. `language_tools.round_trip` runs the first.

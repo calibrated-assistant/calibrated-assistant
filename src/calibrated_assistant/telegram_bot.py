@@ -81,6 +81,7 @@ from . import wording  # noqa: E402  (how Othman writes to the owner)
 from . import capabilities, commands as cmdmod  # noqa: E402  (stage 2)
 from . import learning as learnmod  # noqa: E402  (self-learning rule)
 from .notes import NoteError  # noqa: E402
+from . import language_tools, fact_check, provenance  # noqa: E402  (toolkit batch 1, 28 Dec 2026)
 _SECRET_SHAPES = policy.TOKEN_RE    # kept for older imports; the patterns live in policy.py
 
 OWNER_FILE = Path.home() / ".config" / "calibrated-assistant" / "telegram_owner.json"
@@ -608,6 +609,27 @@ TEXT = {
         "book_fail": "Downloading or storing the file failed. Please try again shortly.",
     },
 }
+
+_TK_NUMBERS = re.compile(r"^\s*(?:افحص|افحصلي|دقق|تحقق من|راجع)\s+(?:ال)?(?:ارقام|أرقام)|^\s*(?:check|verify) (?:the )?(?:numbers|figures)",
+                         re.I)
+_TK_ORIGIN = re.compile(r"^\s*(?:شو|ما|وين)\s+(?:هو\s+)?(?:اصل|أصل)|^\s*(?:دورلي على|دوّرلي على|جيبلي)\s+(?:اصل|أصل)|"
+                        r"^\s*(?:find|where is) the (?:origin|source) of", re.I)
+
+
+def toolkit_kind(first_line: str) -> str | None:
+    """«افحص أرقام التقرير: …» -> numbers; «شو أصل هالنص: …» -> origin; else None."""
+    t = first_line or ""
+    if _TK_NUMBERS.search(t):
+        return "numbers"
+    if _TK_ORIGIN.search(t):
+        return "origin"
+    return None
+
+
+def _toolkit_body(text: str) -> str:
+    m = re.search(r"[:：\n]", text or "")
+    return (text[m.end():] if m else "").strip()
+
 
 _TASK_PHRASE = re.compile(
     r"^\s*(?:(?:ا?عمل(?:ي|لي|ّلي)|اعمللي|سجّ?ل(?:ي|لي)?|ضيف(?:لي)?)\s+مهم[ةه]|مهم[ةه]\s*[:：]|"
@@ -1140,6 +1162,8 @@ class TelegramBot(tg_extras.ExtrasMixin):
             self._create_task(cid, _TASK_PHRASE.sub("", text, count=1).strip(" :،,-") or text,
                               reply_lang(text, hint=lang_hint), raw=text)
             return
+        if self._toolkit_turn(cid, text, lang_hint):      # translate / write / proofread / check numbers / origin
+            return
         cut = len(text) > MAX_INPUT_CHARS
         text = text[:MAX_INPUT_CHARS]
         forced, body = force_mode(text)
@@ -1158,6 +1182,82 @@ class TelegramBot(tg_extras.ExtrasMixin):
         self._send_answer(cid, prefix + reply, lang, text)
         if self.voice_on.get(cid):
             self._speak_reply(cid, reply, lang)
+
+    # ------------------------------------------------------------ toolkit batch 1 (28 Dec 2026)
+
+    def _toolkit_turn(self, cid: int, text: str, lang_hint: str | None) -> bool:
+        """A language / research tool turn. True when it answered. Runs BEFORE the chat path, so a translation is never
+        forced into short Arabic, cut at MAX_INPUT_CHARS or translated back by enforce_arabic."""
+        model = getattr(self.assistant, "model", None)
+        first = (text or "").split("\n", 1)[0]
+        kind = toolkit_kind(first)
+        if kind is None:
+            task = language_tools.detect(text)
+            if task is None or model is None or not hasattr(model, "converse"):
+                return False
+            self.api.send_typing(cid)
+            reply_lang = task.reply_lang
+            reply = language_tools.run(model, task).render(reply_lang)
+        else:
+            body = _toolkit_body(text)
+            reply_lang = "ar" if language_tools.has_arabic(first) else "en"
+            if not body:
+                reply = ("ابعت النص بعد نقطتين، مثلاً: «افحص أرقام التقرير: …»" if reply_lang == "ar"
+                         else "Send the text after a colon.")
+            elif kind == "numbers":
+                reply = fact_check.render(fact_check.check_report(body, self._toolkit_sources(body)), reply_lang)
+            else:
+                reply = provenance.render(provenance.find_origin(body, self._toolkit_records(body)), reply_lang)
+        if hasattr(self.assistant, "last_confidence"):
+            self.assistant.last_confidence = None       # a tool reply carries its own check line, not a chat badge
+        hist = self.history.setdefault(cid, deque(maxlen=HISTORY_MESSAGES))
+        hist.append({"role": "user", "content": _clip(text, 800)})
+        hist.append({"role": "assistant", "content": _clip(reply, 800)})
+        self.lang_pref[cid] = reply_lang
+        self._send_answer(cid, reply, reply_lang, text)
+        return True
+
+    def _toolkit_sources(self, report: str) -> list:
+        """Library passages, notes and memory files that may hold the report's figures, each with its kind and date."""
+        out, seen = [], set()
+        lib = self.library
+        for line in report.splitlines():
+            if not language_tools.numbers(line) or lib is None:
+                continue
+            try:
+                hits = lib.search(line, k=4)
+            except Exception:
+                hits = []
+            for h in hits:
+                key = (h.book_id, h.ordinal)
+                if key in seen:
+                    continue
+                seen.add(key)
+                meta = lib.get(h.book_id) if hasattr(lib, "get") else None
+                kind = {"file": "file", "url": "url", "preprint": "preprint", "note": "note"}.get(h.basis, "claim")
+                out.append(fact_check.Source(f"{h.title} {h.locator}".strip(), kind, h.text,
+                                             (getattr(meta, "added_at", "") or "")[:10], getattr(h, "url", "")))
+        try:
+            for n in (self.notes.list(limit=200) if self.notes is not None else []):
+                out.append(fact_check.Source(f"ملاحظة {n.id}", "note", n.fact, (n.created_at or "")[:10]))
+        except Exception:
+            pass
+        try:
+            ctx = self._memory_context(report)
+            for m in persistent_memory._MEM_BLOCK_RE.finditer(getattr(ctx, "prompt", "") or ""):
+                out.append(fact_check.Source(m.group(1).strip(), "memory", m.group(3), m.group(2).strip()))
+        except Exception:
+            pass
+        return out
+
+    def _toolkit_records(self, snippet: str) -> list:
+        recs = []
+        for s in self._toolkit_sources(snippet + "\n0"):        # the "0" line makes the library search run
+            kind = {"memory": "memory", "note": "note"}.get(s.kind, "library")
+            recs.append(provenance.Record(kind, s.title, s.text, s.date))
+        for m in list(self.history.get(self._cur_cid, []) or [])[:-1]:
+            recs.append(provenance.Record("chat", m.get("role", "?"), m.get("content", ""), ""))
+        return recs
 
     def _allowed_names(self) -> set[str]:
         try:
