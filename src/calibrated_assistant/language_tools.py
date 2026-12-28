@@ -221,8 +221,8 @@ def latin_names(text: str, *, source_lang: str) -> list[str]:
     In an English text: acronyms, CamelCase, words with digits, and capitalised words not opening a sentence."""
     t = _URL.sub(" ", text or "")
     found: list[str] = []
-    if source_lang == "ar":
-        for m in _LATIN.finditer(t):
+    if source_lang == "ar":                     # consecutive Latin words are one name: «Interactive Brokers»
+        for m in re.finditer(_LATIN.pattern + r"(?:[ \t]+" + _LATIN.pattern + r")*", t):
             w = m.group(0).strip("'’-")
             if len(w) >= 2 and w.lower() not in _EN_COMMON:
                 found.append(w)
