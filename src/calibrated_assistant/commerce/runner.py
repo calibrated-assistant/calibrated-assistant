@@ -17,7 +17,7 @@ TABLE_EXT = (".csv", ".tsv", ".xlsx", ".xlsm")
 
 def _find(folder: Path, *prefixes: str) -> Path | None:
     for p in sorted(Path(folder).iterdir()):
-        if p.is_file() and p.suffix.lower() in TABLE_EXT and p.stem.lower().startswith(prefixes) \
+        if p.is_file() and not p.is_symlink() and p.suffix.lower() in TABLE_EXT and p.stem.lower().startswith(prefixes) \
                 and not p.stem.lower().startswith("report"):
             return p
     return None
