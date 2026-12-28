@@ -65,3 +65,15 @@ Known bugs fixed (acceptance: fix a known bug, test it, without breaking the liv
    حي». A check recorded in memory is now written «فحص مسجّل بالذاكرة»; negated phrases stay as they are.
 2. `require_sourced_options` removed decision buttons that carried their own reason and source on each line (the web
    chat's format). They are kept now; bare buttons are still removed.
+
+## Batch 4: content and communication
+
+| Tool | What it does | Guard |
+|---|---|---|
+| `reels` (web `/ريل <brief>`) | script (4-8 scenes) -> 1080x1920 video with burned-in Arabic subtitles (libass shapes Arabic), `.srt`, thumbnail, 540x960 fast-start preview for the phone | the script may not carry a number that is not in the brief or promise results («مضمون», guaranteed, risk-free); `verify_reel` checks size, duration, audio, fast start and that every subtitle is exactly the script; nothing is published |
+| `publishing` | a queue for approved channels only (`channels.json`, verified accounts) | a post is «ready» only after Allan approves that exact text, media and time; any edit resets it; no network code |
+| `comms` | mail triage (needs reply / FYI / newsletter / possible scam), approved templates (`templates.json`), a 5-line report for WhatsApp with a daily cap and quiet hours, a relationship log with one next step per person | drafts only; a template with an empty or unknown slot is refused; text outside a template is a draft for Allan; a suspected scam is never answered |
+
+Acceptance: one complete reel (`reel.mp4`, `reel.srt`, `thumbnail.jpg`, `preview.mp4`) rendered and verified, shown to
+Allan before anything is published. Voice-over needs the TTS service, which this build environment cannot reach; the
+server's existing voice feature (edge-tts) can supply it through `render(..., audio=...)`.
