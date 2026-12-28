@@ -1,0 +1,13 @@
+order_id,date,total,payment,status
+A1,2026-12-01,200,cod,ok
+A2,2026-12-01,150,cod,ok
+A3,2026-12-02,300,cod,ok
+A4,2026-12-02,120,cod,ok
+A5,2026-12-03,400,prepaid,ok
+A6,2026-12-03,90,prepaid,ok
+A7,2026-12-04,250,prepaid,ok
+A8,2026-12-04,180,cod,cancelled
+A9,2026-12-05,220,cod,ok
+A10,2026-12-05,100,prepaid,ok
+A11,2026-12-06,160,cod,ok
+A12,2026-12-06,75,prepaid,ok
