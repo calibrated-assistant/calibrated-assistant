@@ -58,6 +58,7 @@ the report matches it number by number, with no false alarm on the cancelled, re
 | scan before code runs (web `/run`) | `skill_scan` on the code first | delete / send / spend / merge / publish / DNS / install / download-and-run / secrets are refused, never run |
 | `github_read` (web `/github owner/repo`) | repos, issues, PRs with their CI checks | GET only, api.github.com only; a test fails if the module ever names a write method; merging and deploying stay with Allan |
 | `site_guard` (web `/موقع https://…`) | status, time, size, required text per page | `guarded_change`: check, backup, change, check, automatic rollback when a page breaks; nothing runs without Allan's yes or without a backup |
+| `site_review` (web `/تقييم https://…` or `/review https://…`) | read-only crawl of homepage + internal pages, extracts title/meta/headings/text/links/HTTP status, detects broken internal links, produces a 5-section Arabic evaluation + 3-line closing | GET/HEAD only, SSRF guard (including redirects), respects `robots.txt`, page/text/rate/timeout caps, flags prompt-injection text as untrusted data without executing, redacts PII, zero memory access |
 | `file_tools` (web `/رتب <مجلد>` shows a plan) | organise by type with clean names, undo manifest, backup zip, compress, CSV↔XLSX, text to UTF-8 | never deletes or overwrites; moves only inside the folder and only with Allan's yes |
 
 Known bugs fixed (acceptance: fix a known bug, test it, without breaking the live site):
