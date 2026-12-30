@@ -7,6 +7,9 @@ can swap Groq for Gemini, a local model, or the stub without touching the graph.
 Backends:
   * OpenAICompatModel - any OpenAI-compatible /chat/completions endpoint
     (default preset: Groq, model openai/gpt-oss-120b, key read from the GROQ_API_KEY env var).
+    Every yes / no / idk verdict is asked with a strict JSON schema (ANSWER_SCHEMA) on models that support it
+    (STRICT_SCHEMA_MODELS), so the reply cannot come back malformed; a server refusal falls back to plain JSON mode
+    once, and OTHMAN_STRICT_JSON=0 turns strict mode off.
   * StubModel - deterministic, NO intelligence. Says IDK to everything. It exists so the
     pipeline can be tested end to end without any API key. Stub results must always be
     labelled as stub results and never presented as a real model's.
@@ -111,6 +114,36 @@ def parse_answer(text: str) -> tuple[str, float, str]:
     return ans, (min(HARD_CAP, max(conf, 0.5)) if ans != "idk" else 0.5), rationale
 
 
+# Strict structured outputs (Groq docs, read 30 Dec 2026): these models take response_format json_schema with
+# strict=true, which constrains decoding so the reply always matches the schema. Others keep json_object.
+STRICT_SCHEMA_MODELS = frozenset({"openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"})
+
+# The yes / no / idk verdict every calibrated answer and critique returns. Ranges are checked in parse_answer.
+ANSWER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "answer": {"type": "string", "enum": ["yes", "no", "idk"]},
+        "confidence": {"type": "number"},
+        "rationale": {"type": "string"},
+    },
+    "required": ["answer", "confidence", "rationale"],
+    "additionalProperties": False,
+}
+
+
+def strict_json_enabled(env=None) -> bool:
+    """On by default; OTHMAN_STRICT_JSON=0 goes back to plain JSON mode."""
+    v = str((env if env is not None else os.environ).get("OTHMAN_STRICT_JSON", "1")).strip().lower()
+    return v not in ("0", "false", "no", "off")
+
+
+def response_format(model: str, schema: dict | None, name: str = "reply", *, strict_ok: bool = True) -> dict:
+    """The response_format for one call: strict json_schema where the model supports it, json_object otherwise."""
+    if schema and strict_ok and model in STRICT_SCHEMA_MODELS and strict_json_enabled():
+        return {"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": schema}}
+    return {"type": "json_object"}
+
+
 # Verified against this free key's /models on 2026-12-05. llama-3.3-70b-versatile and llama-3.1-8b-instant are NOT
 # available on it (404), so the chain uses what is: gpt-oss-20b, Qwen, and ALLaM (Arabic) as the last resort.
 GROQ_FALLBACKS = ("openai/gpt-oss-20b", "qwen/qwen3.8-27b", "allam-2-7b")
@@ -164,6 +197,7 @@ class OpenAICompatModel:
             transport=transport)
         self.error_retry_waits = tuple(ERROR_RETRY_WAITS if error_retry_waits is None else error_retry_waits)
         self.now = None   # optional clock override (tests); None = the real current time
+        self.strict_failures = 0   # strict-schema calls the server refused (400); each fell back to json_object
 
     # ------------------------------------------------------------------ fallback chain
     def budget_low(self) -> bool:
@@ -183,17 +217,29 @@ class OpenAICompatModel:
             pass
 
     def _call_one(self, model: str, system: str, user: str, raws: list, *, messages, json_mode: bool,
-                  temperature: float, max_tokens: int | None, reasoning_effort: str | None) -> str:
+                  temperature: float, max_tokens: int | None, reasoning_effort: str | None,
+                  schema: dict | None = None, schema_name: str = "reply") -> str:
         system = dateclock.with_date(system, self.now() if self.now else None)   # today's date on EVERY request
         body = {"model": model, "temperature": temperature, "max_tokens": max_tokens or self.max_tokens,
                 "messages": [{"role": "system", "content": system}] + (messages or [{"role": "user", "content": user}])}
         if reasoning_effort in ("low", "medium", "high") and "gpt-oss" in model:
             body["reasoning_effort"] = reasoning_effort   # Groq gpt-oss: how long the model thinks before answering
+        strict = False
         if json_mode:
-            body["response_format"] = {"type": "json_object"}
+            body["response_format"] = response_format(model, schema, schema_name, strict_ok="groq.com" in self.base_url)
+            strict = body["response_format"]["type"] == "json_schema"
         try:
             r = self._http.post(f"{self.base_url}/chat/completions", json=body,
                                 headers={"Authorization": f"Bearer {self._key}"})
+            if strict and r.status_code == 400:
+                # strict decoding refused (json_validate_failed, unsupported schema): one plain JSON-mode retry
+                raws.append({"http_status": 400, "model": model, "strict_schema": schema_name,
+                             "body": r.json() if r.content[:1] in (b"{", b"[") else r.text})
+                self.strict_failures += 1
+                log.warning("strict schema %s refused by %s; falling back to json_object", schema_name, model)
+                body = {**body, "response_format": {"type": "json_object"}}
+                r = self._http.post(f"{self.base_url}/chat/completions", json=body,
+                                    headers={"Authorization": f"Bearer {self._key}"})
         except (httpx.TimeoutException, httpx.TransportError) as e:
             raise RetryableError(f"{type(e).__name__}: {e}", 20.0) from e
         raws.append({"http_status": r.status_code, "model": model,
@@ -211,14 +257,16 @@ class OpenAICompatModel:
         return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip() if "<think>" in text else text
 
     def _call(self, system: str, user: str, raws: list, *, messages: list | None = None, json_mode: bool = True,
-              temperature: float = 0, max_tokens: int | None = None, reasoning_effort: str | None = None) -> str:
+              temperature: float = 0, max_tokens: int | None = None, reasoning_effort: str | None = None,
+              schema: dict | None = None, schema_name: str = "reply") -> str:
         now = self._clock()
         awake = [m for m in self.chain if self._rest.get(m, 0) <= now]
         last: RetryableError | None = None
         for m in awake:
             try:
                 out = self._call_one(m, system, user, raws, messages=messages, json_mode=json_mode,
-                                     temperature=temperature, max_tokens=max_tokens, reasoning_effort=reasoning_effort)
+                                     temperature=temperature, max_tokens=max_tokens, reasoning_effort=reasoning_effort,
+                                     schema=schema, schema_name=schema_name)
             except RetryableError as e:
                 wait = e.retry_after if e.retry_after is not None else (30.0 if "429" in str(e) else 20.0)
                 self._rest[m] = self._clock() + min(wait, 7200.0)
@@ -269,7 +317,7 @@ class OpenAICompatModel:
         raws: list[Any] = []
         for attempt in range(self.parse_retries + 1):
             try:
-                content = self._call_resilient(system, user, raws)
+                content = self._call_resilient(system, user, raws, schema=ANSWER_SCHEMA, schema_name="verdict")
                 ans, conf, why = parse_answer(content)
                 status = "honest_idk" if ans == "idk" else "answered"
                 return Answer(ans, conf, raw=raws, failures=failures, rationale=why, status=status)
@@ -289,10 +337,14 @@ class OpenAICompatModel:
 
     # --- plain text / JSON helpers for the chat front-ends (Telegram). They do not touch the cognition graph. ---
     def complete_json(self, system: str, user: str, *, max_tokens: int = 800, temperature: float = 0,
-                      reasoning_effort: str | None = None) -> str:
-        """One JSON-mode completion with network retries. Raises on failure (the caller decides the fallback)."""
+                      reasoning_effort: str | None = None, schema: dict | None = None,
+                      schema_name: str = "reply") -> str:
+        """One JSON-mode completion with network retries. Raises on failure (the caller decides the fallback).
+
+        With `schema` (a JSON Schema whose properties are all required and additionalProperties false) a model in
+        STRICT_SCHEMA_MODELS returns output that always matches it; a server refusal falls back to json_object."""
         return self._call_resilient(system, user, [], max_tokens=max_tokens, temperature=temperature,
-                                    reasoning_effort=reasoning_effort)
+                                    reasoning_effort=reasoning_effort, schema=schema, schema_name=schema_name)
 
     def converse(self, system: str, messages: list[dict], *, max_tokens: int = 1500, temperature: float = 0.4) -> str:
         """A normal chat completion (free text) over a short message history."""
