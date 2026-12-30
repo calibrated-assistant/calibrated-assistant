@@ -211,6 +211,7 @@ class Source:
     text: str
     date: str = ""
     url: str = ""
+    aliases: tuple[str, ...] = ()  # bilingual names of the same encyclopedia entity; not part of the quoted text
 
     @property
     def is_evidence(self) -> bool:
@@ -239,9 +240,56 @@ def _sentences(text: str) -> list[str]:
     return [s.strip() for s in _SENT.split(text or "") if s.strip()]
 
 
+_BRIDGES = (
+    (re.compile(r"تاسست|تاسس|تاسيس|انشئت|انشئ|founded|established|inception", re.I), "تأسست تأسيس founded established"),
+    (re.compile(r"(?<!\w)(?:ولد|ولدت|ولاده|ولادة|born|birth)(?!\w)", re.I), "ولد ولادة born birth"),
+    (re.compile(r"توفي|وفاه|وفاة|died|death", re.I), "توفي وفاة died death"),
+    (re.compile(r"سكان|نسمه|نسمة|population|residents|inhabitants|citizens", re.I), "سكان population residents"),
+    (re.compile(r"نشر|صدرت|published|released|launched", re.I), "نشر published released"),
+)
+
+
+def evidence_keywords(src: Source, sentence: str) -> set[str]:
+    """Keywords of one sentence; encyclopedia sentences about the same entity also get its bilingual name."""
+    k = keywords(sentence)
+    if not src.aliases:
+        return k
+    ns = _norm_ar(sentence)
+    bridged = [b for pat, b in _BRIDGES if pat.search(ns)]
+    names_here = any(
+        _norm_ar(a) and re.search(r"(?<!\w)" + re.escape(_norm_ar(a)) + r"(?!\w)", ns)
+        for a in src.aliases
+    )
+    # A sentence such as "Founded in 1976 ..." has the article's entity as its implied subject.
+    implied = bool(re.match(r"\s*(?:founded|established|born|died|published|released|launched|incorporated|"
+                            r"تأسست|تأسس|أنشئت|ولد|ولدت|توفي|توفيت|نشر|نُشر)(?!\w)", sentence, re.I))
+    if (names_here or implied) and bridged:
+        for a in src.aliases:
+            k |= keywords(a)
+        for b in bridged:
+            k |= keywords(b)
+    return k
+
+
+def _same_encyclopedia_fact(clause: str, src: Source, sentence: str) -> bool:
+    '''For encyclopedia evidence, a founding claim needs a founding sentence, a population claim a population one.'''
+    if not src.aliases:
+        return True
+    nc, ns = _norm_ar(clause), _norm_ar(sentence)
+    wanted = [bridge for bridge, _ in _BRIDGES[:4] if bridge.search(nc)]
+    if not wanted:
+        return True
+    if not any(bridge.search(ns) for bridge in wanted):
+        return False
+    # The entity itself must be named or implied; a generic word alone is not enough.
+    return bool(evidence_keywords(src, sentence) - keywords(sentence)) or any(
+        _norm_ar(a) in ns for a in src.aliases if a
+    )
+
+
 def check_report(report: str, sources: list[Source]) -> list[LineCheck]:
     sent_index = [
-        (src, s, keywords(s), extract_quantities(s))
+        (src, s, evidence_keywords(src, s), extract_quantities(s))
         for src in sources
         for s in _sentences(src.text)
     ]
@@ -255,22 +303,23 @@ def check_report(report: str, sources: list[Source]) -> list[LineCheck]:
             kw = keywords(clause)
             lc = LineCheck(i, clause.strip())
             seen_displays: set[str] = set()
+            clause_index = [row for row in sent_index if _same_encyclopedia_fact(clause, row[0], row[1])]
             for q in quants:
                 if q.display in seen_displays:
                     continue
                 seen_displays.add(q.display)
                 ev = [
                     src.ref()
-                    for src, s, k, qs in sent_index
+                    for src, s, k, qs in clause_index
                     if src.is_evidence and len(kw & k) >= 1 and any(quantities_match(q, sq) for sq in qs)
                 ]
                 cl = [
                     src.ref()
-                    for src, s, k, qs in sent_index
+                    for src, s, k, qs in clause_index
                     if not src.is_evidence and len(kw & k) >= 1 and any(quantities_match(q, sq) for sq in qs)
                 ]
                 related: list[tuple[Source, list[str]]] = []
-                for src, s, k, qs in sent_index:
+                for src, s, k, qs in clause_index:
                     if len(kw & k) < 2:
                         continue
                     if any(quantities_match(q, sq) for sq in qs):
