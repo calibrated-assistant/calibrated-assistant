@@ -166,7 +166,8 @@ def test_invoice_with_a_wrong_line_is_flagged(tmp_path):
     assert any("Olive oil" in p for p in inv.problems) and any("subtotal says 397" in p for p in inv.problems)
 
 
-def test_photos_are_refused_until_ocr_exists(tmp_path):
+def test_photos_are_refused_until_ocr_exists(tmp_path, monkeypatch):
+    monkeypatch.setenv("OTHMAN_OCR", "0")
     p = tmp_path / "invoice.jpg"
     p.write_bytes(b"\xff\xd8\xff")
     with pytest.raises(tables.TableError, match="ocr"):
