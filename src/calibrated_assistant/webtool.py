@@ -37,6 +37,9 @@ ALLOWED_HOSTS = frozenset({
     "wikimedia.org",           # Wikipedia pageviews REST API
     "api.npmjs.org",           # npm download counts
     "mempool.space",           # Bitcoin block data
+    "en.wikipedia.org",        # encyclopedia search + intros (web_eyes, 30 Dec 2026)
+    "ar.wikipedia.org",        # Arabic Wikipedia (web_eyes)
+    "www.wikidata.org",        # structured facts about entities (web_eyes)
 })
 
 from .sites import allowed_hosts, extra_hosts, rejected_extra_hosts, valid_extra_host  # noqa: E402,F401
