@@ -83,3 +83,16 @@ Known bugs fixed (acceptance: fix a known bug, test it, without breaking the liv
 Acceptance: one complete reel (`reel.mp4`, `reel.srt`, `thumbnail.jpg`, `preview.mp4`) rendered and verified, shown to
 Allan before anything is published. Voice-over needs the TTS service, which this build environment cannot reach; the
 server's existing voice feature (edge-tts) can supply it through `render(..., audio=...)`.
+
+## Web eyes for checking figures (`web_eyes`, 30 Dec 2026)
+
+`افحص أرقام التقرير: …` can also look outside, when `OTHMAN_WEB_EYES=1`:
+
+| Source | Cost | Counts as | Notes |
+|---|---|---|---|
+| Wikipedia (ar, en) | free, no key | page fetched this turn (`url`) | through the GET allowlist, no redirects, size cap, budget |
+| Wikidata | free, no key | `url` | entity label + description |
+| Tavily web search | 1,000 free searches a month, then paid | source's claim (`claim`) | only with `TAVILY_API_KEY` set; the one keyed POST, approved by Allan |
+
+Only up to 6 keywords and 2 numbers of each line leave the machine, for at most 3 lines, never a whole report or a
+file. A lookup that fails or is refused is skipped; the check still runs on the local sources.

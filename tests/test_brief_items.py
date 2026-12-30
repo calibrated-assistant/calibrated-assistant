@@ -223,7 +223,7 @@ def test_sandbox_gets_no_secrets_and_respects_limits(monkeypatch):
 def test_builtin_allowlist_is_unchanged_and_nothing_is_added_by_default(tmp_path):
     env = {"OTHMAN_DATA_DIR": str(tmp_path)}
     assert sites.extra_hosts(env) == []
-    assert sites.allowed_hosts(env) == webtool.ALLOWED_HOSTS and len(webtool.ALLOWED_HOSTS) == 8
+    assert sites.allowed_hosts(env) == webtool.ALLOWED_HOSTS and len(webtool.ALLOWED_HOSTS) == 11
 
 
 def test_owner_named_hosts_are_validated(tmp_path):

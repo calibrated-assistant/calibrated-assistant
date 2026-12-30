@@ -26,7 +26,8 @@ def ok(_req):
 
 def test_allowlist_is_public_data_hosts_only():
     assert {"api.coingecko.com", "api.open-meteo.com", "earthquake.usgs.gov", "api.github.com", "www.ecb.europa.eu",
-            "wikimedia.org", "api.npmjs.org", "mempool.space"} == set(ALLOWED_HOSTS)
+            "wikimedia.org", "api.npmjs.org", "mempool.space",
+            "en.wikipedia.org", "ar.wikipedia.org", "www.wikidata.org"} == set(ALLOWED_HOSTS)
     assert not any("qants" in h for h in ALLOWED_HOSTS), "stranger rule: the Mizan host is not on the fetch-tool allowlist"
 
 
