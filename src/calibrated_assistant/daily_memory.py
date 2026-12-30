@@ -43,8 +43,8 @@ _PCT_KEYS = {"accuracy", "confidence", "coverage"}
 
 _DATE_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})/(20\d{2})\b|\b(20\d{2})-(\d{1,2})-(\d{1,2})\b")
 _TODAY_NUMBERS_RE = re.compile(
-    r"(?:ال)?[أا]رقام\s+(?:ال)?يوم|(?:ال)?[أا]رقام\s+هلّ?ق|(?:ال)?[أا]رقام\s+(?:ال)?حالي(?:ّة|ة)|"
-    r"\btoday'?s\s+(?:numbers|figures|stats)\b|\bcurrent\s+(?:numbers|figures)\b",
+    r"(?:ال)?(?:[أا]رقام|[إا]حصائي?ات|نتائج|بيانات|تقرير)\s+(?:ال)?يوم|(?:ال)?[أا]رقام\s+هلّ?ق|(?:ال)?[أا]رقام\s+(?:ال)?حالي(?:ّة|ة)|"
+    r"\btoday'?s\s+(?:numbers|figures|stats|results|data|report)\b|\bcurrent\s+(?:numbers|figures|stats)\b",
     re.I,
 )
 # Whole word only: «اليومي» (daily) and «اليومية» are not «اليوم» (today). Live test 28/12: «تقرير عثمان اليومي
@@ -234,16 +234,34 @@ def enforce_source_date(answer: str, memory_context: str, *, lang: str = "ar", n
     label = ddmmyyyy(src)
     out = answer
     if src < today:
-        repl = f"أرقام {label}" if lang == "ar" else f"the {label} figures"
-        out = _TODAY_NUMBERS_RE.sub(repl, out)
+        def _today_phrase(m: re.Match) -> str:
+            g = m.group(0)
+            if lang == "ar":
+                if "حصائ" in g:
+                    return f"إحصائيات {label}"
+                if "نتائج" in g:
+                    return f"نتائج {label}"
+                if "بيانات" in g:
+                    return f"بيانات {label}"
+                if "تقرير" in g:
+                    return f"تقرير {label}"
+                return f"أرقام {label}"
+            return f"the {label} figures"
+        out = _TODAY_NUMBERS_RE.sub(_today_phrase, out)
         repl_today = f"حسب {label}: " if lang == "ar" else f"as of {label}: "
 
         def _today_word(m: re.Match) -> str:
-            # «اليوم (28/12/2026)» names today's date, not the figures: leave it (live test 28/12 turned
-            # «لم يُفحص مصدر حي اليوم (28/12/2026)» into «… حسب 27/12/2026: (28/12/2026)»).
+            # Leave «اليوم (DD/MM/YYYY)» only when the parenthesised date IS actually today; if it is an
+            # older date like «إحصائيات اليوم (27/12/2026)» on 30/12, rewrite «اليوم» so stale stats are
+            # never called today's.
             rest = out[m.end():].lstrip()
-            if rest.startswith("(") and _DATE_RE.match(rest[1:].lstrip()):
-                return m.group(0)
+            if rest.startswith("("):
+                dm_match = _DATE_RE.match(rest[1:].lstrip())
+                if dm_match:
+                    d_in_parens = parse_date(dm_match.group(0))
+                    if d_in_parens == today:
+                        return m.group(0)
+                    return ("بتاريخ " if lang == "ar" else "as of ")
             return repl_today
         out = _NUMBERS_TODAY_RE.sub(_today_word, out)
     stated = [d for d in (parse_date(m.group(0)) for m in _DATE_RE.finditer(out)) if d]

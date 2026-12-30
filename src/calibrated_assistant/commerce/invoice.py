@@ -24,16 +24,54 @@ ZERO = Decimal("0")
 CENT = Decimal("0.01")
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".heic", ".tif", ".tiff", ".bmp", ".gif"}
 
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫٬−", "01234567890123456789.,-")
+_BIDI_MARKS = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
 _NUM = r"-?\d[\d,]*(?:\.\d+)?"
+_CURR = r"(?:[\$€£₪]|شيكل|ش\.ج|ر\.س|د\.أ|ج\.م|ريال|دولار|دينار|USD|EUR|ILS|SAR|JOD)?"
+_DATE_VAL = r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}"
+
 _ITEM = re.compile(rf"^\s*(?P<desc>.*?[^\d\s].*?)\s+(?P<qty>{_NUM})\s+(?:x\s+)?\D{{0,3}}(?P<unit>{_NUM})\s+\D{{0,3}}"
                    rf"(?P<total>{_NUM})\s*$")
+_ITEM_RTL = re.compile(
+    rf"^\s*{_CURR}\s*(?P<n1>{_NUM})\s*{_CURR}\s+{_CURR}\s*(?P<n2>{_NUM})\s*{_CURR}\s+(?:x\s+)?(?P<n3>{_NUM})\s+"
+    rf"(?P<desc>.*[\u0600-\u06ff].*?)\s*$",
+    re.I,
+)
+
+_SUBTOTAL_KW = r"(?:sub-?\s*total|المجموع\s+الفرعي|المجموع\s+قبل\s+الضريبة|المجموع\s+الجزئي)"
+_TAX_KW = r"(?:tax|vat|ضريبة(?:\s+القيمة\s+المضافة)?|الضريبة)"
+_TOTAL_KW = r"(?:grand\s+total|total(?:\s+due)?|amount\s+due|الإجمالي|الاجمالي|المجموع\s+الكلي|المجموع\s+النهائي|المجموع)"
+
 _LABELS = {
-    "subtotal": re.compile(rf"(?i)^\s*(?:sub-?\s*total|المجموع الفرعي|المجموع قبل الضريبة)\s*[:：]?\s*\D{{0,3}}({_NUM})"),
-    "tax": re.compile(rf"(?i)^\s*(?:tax|vat|ضريبة(?: القيمة المضافة)?|الضريبة)\b[^\d\n]*?(?:\d+(?:\.\d+)?\s*%\s*)?[:：]?\s*\D{{0,3}}({_NUM})\s*$"),
-    "total": re.compile(rf"(?i)^\s*(?:grand\s+total|total(?:\s+due)?|amount\s+due|الإجمالي|المجموع الكلي|المجموع)\s*[:：]?\s*\D{{0,3}}({_NUM})"),
+    "subtotal": (
+        re.compile(rf"(?i)^\s*{_SUBTOTAL_KW}\s*[:：]?\s*(?:{_CURR}\s*)?\D{{0,3}}({_NUM})\s*{_CURR}\s*$"),
+        re.compile(rf"(?i)^\s*(?:{_CURR}\s*)?({_NUM})\s*{_CURR}\s*[:：]?\s*{_SUBTOTAL_KW}\s*$"),
+    ),
+    "tax": (
+        re.compile(
+            rf"(?i)^\s*{_TAX_KW}\b[^\d\n]*?(?:\d+(?:\.\d+)?\s*%\s*)?[:：]?\s*(?:{_CURR}\s*)?\D{{0,3}}({_NUM})\s*{_CURR}\s*$"
+        ),
+        re.compile(
+            rf"(?i)^\s*(?:\d+(?:\.\d+)?\s*%\s*)?(?:{_CURR}\s*)?({_NUM})\s*{_CURR}\s*(?:\d+(?:\.\d+)?\s*%\s*)?[:：]?\s*{_TAX_KW}(?:\s*\d+(?:\.\d+)?\s*%)?\s*$"
+        ),
+    ),
+    "total": (
+        re.compile(rf"(?i)^\s*{_TOTAL_KW}\s*[:：]?\s*(?:{_CURR}\s*)?\D{{0,3}}({_NUM})\s*{_CURR}\s*$"),
+        re.compile(rf"(?i)^\s*(?:{_CURR}\s*)?({_NUM})\s*{_CURR}\s*[:：]?\s*{_TOTAL_KW}\s*$"),
+    ),
 }
-_NUMBER = re.compile(r"(?i)(?:invoice\s*(?:no\.?|number|#)|رقم الفاتورة)\s*[:：#]?\s*([A-Za-z0-9\-/]+)")
-_DATE = re.compile(r"(?i)(?:date|التاريخ)\s*[:：]?\s*(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4})")
+
+_NUMBER_LTR = re.compile(r"(?i)(?:invoice[ \t]*(?:no\.?|number|#)|رقم[ \t]+الفاتورة|فاتورة[ \t]+رقم)[ \t]*[:：#]?[ \t]*([A-Za-z0-9\-/]+)")
+_NUMBER_RTL = re.compile(r"(?im)(?:^|[ \t])([A-Za-z0-9\-/]*\d[A-Za-z0-9\-/]*)[ \t]*[:：#]?[ \t]*(?:رقم[ \t]+الفاتورة|فاتورة[ \t]+رقم)")
+
+_DATE_LTR = re.compile(rf"(?i)(?:date|التاريخ|تاريخ(?:[ \t]+الفاتورة)?)[ \t]*[:：]?[ \t]*({_DATE_VAL})")
+_DATE_RTL = re.compile(rf"(?i)({_DATE_VAL})[ \t]*[:：]?[ \t]*(?:التاريخ|تاريخ(?:[ \t]+الفاتورة)?)")
+
+
+def normalize_ocr_text(text: str) -> str:
+    """Normalise Arabic-Indic digits, Arabic decimal/thousands marks and invisible bidi marks."""
+    return _BIDI_MARKS.sub("", (text or "").translate(_AR_DIGITS))
 
 
 @dataclass
@@ -97,25 +135,40 @@ def pdf_text(path: Path) -> str:
 
 
 def parse_text(text: str, source: str = "invoice") -> Invoice:
+    norm = normalize_ocr_text(text)
     inv = Invoice(source)
-    m = _NUMBER.search(text)
+    m = _NUMBER_LTR.search(norm) or _NUMBER_RTL.search(norm)
     inv.number = m.group(1) if m else ""
-    m = _DATE.search(text)
+    m = _DATE_LTR.search(norm) or _DATE_RTL.search(norm)
     inv.date = m.group(1) if m else ""
-    for i, line in enumerate(text.splitlines(), 1):
+    for i, line in enumerate(norm.splitlines(), 1):
         hit = False
-        for k, rx in _LABELS.items():
-            mm = rx.search(line)
-            if mm:
-                setattr(inv, k, money(mm.group(1)))
-                hit = True
+        for k, rxs in _LABELS.items():
+            for rx in rxs:
+                mm = rx.search(line)
+                if mm:
+                    setattr(inv, k, money(mm.group(1)))
+                    hit = True
+                    break
+            if hit:
                 break
         if hit:
             continue
         mm = _ITEM.match(line)
-        if mm and not re.search(r"(?i)\b(qty|quantity|unit|price)\b|الكمية", mm.group("desc")):
+        if mm and not re.search(r"(?i)\b(qty|quantity|unit|price)\b|الكمية|السعر", mm.group("desc")):
             inv.items.append(Item(i, mm.group("desc").strip(), money(mm.group("qty")), money(mm.group("unit")),
                                   money(mm.group("total"))))
+            continue
+        mm = _ITEM_RTL.match(line)
+        if mm and not re.search(r"(?i)\b(qty|quantity|unit|price)\b|الكمية|السعر", mm.group("desc")):
+            n1, n2, n3 = money(mm.group("n1")), money(mm.group("n2")), money(mm.group("n3"))
+            if abs(n3 * n2 - n1) <= CENT:
+                qty, unit, total = n3, n2, n1
+            elif abs(n1 * n2 - n3) <= CENT:
+                qty, unit, total = n1, n2, n3
+            else:
+                qty, unit, total = n3, n2, n1
+            inv.items.append(Item(i, mm.group("desc").strip(), qty, unit, total))
     for it in inv.items:
         if not it.ok:
             inv.problems.append(f"line {it.line_no} «{it.desc}»: {it.qty} x {it.unit} = {it.qty * it.unit}, "

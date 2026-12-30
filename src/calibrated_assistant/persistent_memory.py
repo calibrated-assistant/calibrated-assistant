@@ -1229,3 +1229,38 @@ def ensure_conflict_mentioned(answer: str, conflicts: list[str], lang: str = "ar
                 out = f"{out.rstrip()}\n{NO_LIVE_SOURCE_NOTE_AR}."
             return out
     return f"{out.rstrip()}\n{conflict_comparison_line(conflicts, lang)}"
+
+_USER_CONFLICT_NOTE_AR = "⚠️ تنبيه: في تعارض بملاحظاتي وممكن تكون المعلومة قديمة، ولم يُفحص مصدر حي في هذا الرد."
+_USER_CONFLICT_NOTE_EN = "⚠️ Note: some of my saved notes conflict or may be outdated, and no live source was checked in this reply."
+_VERBOSE_CONFLICT_LINE_RE = re.compile(
+    r"^(?:تعارض غير محسوم من مصدر حي|Conflict not resolved by a live source|ملاحظة تعارض:|Conflict note:)"
+)
+
+
+def clean_user_conflict_notes(text: str, lang: str = "ar") -> str:
+    """Replace verbose technical conflict paragraphs (file paths / internal lesson titles) with one short
+    plain Arabic/English line for the user, sending full details to the application log only."""
+    if not text:
+        return text
+    lines = text.splitlines()
+    out: list[str] = []
+    found_details: list[str] = []
+    for ln in lines:
+        s = ln.strip()
+        if _VERBOSE_CONFLICT_LINE_RE.match(s) or _EXACT_COMPARISON_RE.search(s):
+            found_details.append(s)
+            continue
+        if found_details and s.startswith(("لم يُفحص مصدر حي في هذا الرد", "لم يفحص مصدر حي في هذا الرد")):
+            found_details.append(s)
+            continue
+        out.append(ln)
+    if not found_details:
+        return text
+    log.info("unresolved_conflict_details: %s", " | ".join(found_details))
+    short = _USER_CONFLICT_NOTE_AR if lang == "ar" else _USER_CONFLICT_NOTE_EN
+    body = "\n".join(out).strip()
+    if not body:
+        return short
+    from .answer_rules import insert_before_conf
+    return insert_before_conf(body, short)
+

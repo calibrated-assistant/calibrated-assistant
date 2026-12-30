@@ -167,15 +167,19 @@ def cap_conflict_confidence(text: str, lang: str = "ar") -> tuple[str, float | N
     return out, c
 
 
-def apply_all(question: str, reply: str, memory_context: str, *, lang: str = "ar") -> tuple[str, float | None]:
+def apply_all(question: str, reply: str, memory_context: str, *, lang: str = "ar",
+              live_source_checked: bool = False) -> tuple[str, float | None]:
     """All live rules on one reply. Returns (reply, new confidence or None when the confidence did not change)."""
     new_conf = None
-    reply = pm.sanitize_false_live_source_claims(reply)      # the chat path never checks a live source itself
+    if not live_source_checked:
+        reply = pm.sanitize_false_live_source_claims(reply)  # the chat path never checks a live source itself
     reply, c = fix_false_no_info(question, reply, memory_context, lang=lang)
     new_conf = c if c is not None else new_conf
     if memory_context:
         reply = dm.enforce_source_date(reply, memory_context, lang=lang)
-    reply, c = cap_conflict_confidence(reply, lang=lang)
-    new_conf = c if c is not None else new_conf
+    reply = pm.clean_user_conflict_notes(reply, lang=lang)   # keep user-visible conflict notes short & path-free
+    if not live_source_checked:
+        reply, c = cap_conflict_confidence(reply, lang=lang)
+        new_conf = c if c is not None else new_conf
     reply = require_sourced_options(reply, lang=lang)
     return reply, new_conf

@@ -1179,6 +1179,8 @@ class TelegramBot(tg_extras.ExtrasMixin):
             return
         if self._toolkit_turn(cid, text, lang_hint):      # translate / write / proofread / check numbers / origin
             return
+        if self._web_turn(cid, text, lang_hint):          # open URL / free web search / multi-source verify
+            return
         cut = len(text) > MAX_INPUT_CHARS
         text = text[:MAX_INPUT_CHARS]
         forced, body = force_mode(text)
@@ -1232,6 +1234,53 @@ class TelegramBot(tg_extras.ExtrasMixin):
         hist.append({"role": "assistant", "content": _clip(reply, 800)})
         self.lang_pref[cid] = reply_lang
         self._send_answer(cid, reply, reply_lang, text)
+        return True
+
+    def _web_turn(self, cid: int, text: str, lang_hint: str | None) -> bool:
+        """Natural-language web tools: open a URL, search the web (free/keyless), or verify a claim across >=2 sources."""
+        intent = web_eyes.detect_web_intent(text)
+        if intent is None:
+            return False
+        kind, arg = intent
+        lang = reply_lang(text, hint=lang_hint)
+        self.api.send_typing(cid)
+        raw_flag = str(os.environ.get("OTHMAN_WEB_EYES", "")).strip().lower()
+        if raw_flag in ("0", "false", "no", "off"):
+            reply = (
+                "عيون الويب مطفية حالياً (OTHMAN_WEB_EYES=0)، فما بقدر أفتح روابط أو أبحث بالنت."
+                if lang == "ar"
+                else "Web eyes are currently disabled (OTHMAN_WEB_EYES=0), so I cannot open URLs or search the web."
+            )
+        else:
+            web_fetcher = getattr(self, "web_fetcher", None)
+            wiki_fetcher = None
+            try:
+                wiki_fetcher = getattr(self.assistant, "fetcher_factory", PublicFetcher)()
+            except Exception:
+                wiki_fetcher = None
+            try:
+                if kind == "open_url":
+                    page = web_eyes.open_url(arg, fetcher=web_fetcher)
+                    reply = web_eyes.render_open_url(page, lang=lang)
+                elif kind == "verify":
+                    vres = web_eyes.verify_claim(arg, lang=lang, fetcher=web_fetcher, wiki_fetcher=wiki_fetcher)
+                    reply = web_eyes.render_verification(vres, lang=lang)
+                else:
+                    hits = web_eyes.search_web(arg, lang=lang, fetcher=web_fetcher, wiki_fetcher=wiki_fetcher)
+                    reply = web_eyes.render_search_results(arg, hits, lang=lang)
+            finally:
+                if wiki_fetcher is not None and hasattr(wiki_fetcher, "close"):
+                    try:
+                        wiki_fetcher.close()
+                    except Exception:
+                        pass
+        if hasattr(self.assistant, "last_confidence"):
+            self.assistant.last_confidence = None
+        hist = self.history.setdefault(cid, deque(maxlen=HISTORY_MESSAGES))
+        hist.append({"role": "user", "content": _clip(text, 800)})
+        hist.append({"role": "assistant", "content": _clip(reply, 800)})
+        self.lang_pref[cid] = lang
+        self._send_answer(cid, reply, lang, text)
         return True
 
     def _graph(self):
@@ -1303,7 +1352,11 @@ class TelegramBot(tg_extras.ExtrasMixin):
                 fetcher = getattr(self.assistant, "fetcher_factory", PublicFetcher)()
                 try:
                     lang = "ar" if language_tools.has_arabic(report) else "en"
-                    out += web_eyes.sources_for(report.splitlines(), fetcher, lang=lang)
+                    wf = getattr(self, "web_fetcher", None)
+                    if wf is None:
+                        from . import site_review as _sr
+                        wf = _sr.default_fetch
+                    out += web_eyes.sources_for(report.splitlines(), fetcher, lang=lang, web_fetcher=wf)
                 finally:
                     fetcher.close()
             except Exception:
@@ -1374,15 +1427,28 @@ class TelegramBot(tg_extras.ExtrasMixin):
         routed = self._route_method(text, lang)      # strategy / solution paths / lesson from the last resolution
         if routed is not None:
             return routed
+        live_passport_line = ""
+        if web_eyes.wants_mizan_stats(text) and (web_eyes.enabled() or getattr(self, "web_fetcher", None) is not None):
+            passport_info = web_eyes.fetch_public_passport(fetcher=getattr(self, "web_fetcher", None))
+            if passport_info:
+                live_passport_line = web_eyes.format_public_passport_block(passport_info, lang=lang)
         book = self._try_book_answer(text, lang, memory_context=mem_block)
         if book is not None:
-            book, conf = answer_rules.apply_all(text, book, mem_block, lang=lang)
+            if live_passport_line:
+                book = f"{live_passport_line}\n\n{book}"
+            book, conf = answer_rules.apply_all(text, book, mem_block, lang=lang,
+                                                live_source_checked=bool(live_passport_line))
             if conf is not None:
                 self.assistant.last_confidence = conf
             return book
         extra = caps + (f"\n\n{mem_block}" if mem_block else "") + "\n\n" + template_for(text)[1]      # the answer's shape follows the kind of request
+        if live_passport_line:
+            extra = live_passport_line + "\n\n" + extra
         reply = self.assistant.chat(context_for(hist, text), lang, extra=extra)    # clean context unless a follow-up
-        reply, conf = answer_rules.apply_all(text, reply, mem_block, lang=lang)   # Allan's live rules 27/12
+        if live_passport_line and live_passport_line not in reply:
+            reply = f"{live_passport_line}\n\n{reply}"
+        reply, conf = answer_rules.apply_all(text, reply, mem_block, lang=lang,
+                                             live_source_checked=bool(live_passport_line))   # Allan's live rules 27/12
         if conf is not None:
             self.assistant.last_confidence = conf
         return reply
