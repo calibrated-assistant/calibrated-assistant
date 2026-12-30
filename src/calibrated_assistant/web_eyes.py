@@ -645,6 +645,19 @@ def wants_mizan_stats(text: str) -> bool:
     return bool(_MIZAN_STATS_RE.search(text or ""))
 
 
+def _num(x):
+    """A passport figure as a number or None. The public passport nests some figures (accuracy, coverage) in a
+    dict with a «value»; a version with no record has them as null (30/12/2026: float(dict) crashed the reply)."""
+    if isinstance(x, dict):
+        x = x.get("value")
+    if isinstance(x, bool) or x is None:
+        return None
+    try:
+        return float(x) if not isinstance(x, int) else x
+    except (TypeError, ValueError):
+        return None
+
+
 def fetch_public_passport(*, url: str = PUBLIC_PASSPORT_URL, fetcher=None, timeout: float = 10.0) -> dict | None:
     """Read-only GET of the public Mizan passport (never reads or sends MIZAN_API_KEY)."""
     active = sr.default_fetch if fetcher is None else fetcher
@@ -667,18 +680,33 @@ def fetch_public_passport(*, url: str = PUBLIC_PASSPORT_URL, fetcher=None, timeo
     if not isinstance(cur, dict):
         cur = {}
     ov = cur.get("overall") if isinstance(cur.get("overall"), dict) else cur
+    prev = None                                   # the newest earlier version, for when the current one has no record
+    for h in data.get("history") or []:
+        if isinstance(h, dict) and isinstance(h.get("overall"), dict):
+            prev = h
+            break
+    prev_info = None
+    if prev is not None:
+        pov = prev["overall"]
+        prev_info = {"version": str(prev.get("agent_version") or ""), "submitted": _num(pov.get("submitted")),
+                     "resolved": _num(pov.get("resolved")), "accuracy": _num(pov.get("accuracy")),
+                     "mean_confidence": _num(pov.get("mean_confidence")), "coverage": _num(pov.get("coverage")),
+                     "brier": _num(pov.get("brier")), "ece": _num(pov.get("expected_calibration_error")),
+                     "last_resolved": ((pov.get("accuracy") or {}).get("window") or {}).get("to")
+                     if isinstance(pov.get("accuracy"), dict) else None}
     return {
+        "previous": prev_info,
         "url": url,
         "version": ver or str(cur.get("agent_version") or "1.3"),
         "status": str(cur.get("status") or data.get("status") or ""),
-        "submitted": cur.get("total_submitted", cur.get("submitted", ov.get("total_submitted", ov.get("submitted")))),
-        "resolved": cur.get("total_resolved", cur.get("resolved", ov.get("total_resolved", ov.get("resolved")))),
-        "answered": ov.get("answered", cur.get("answered")),
-        "accuracy": ov.get("accuracy"),
-        "mean_confidence": ov.get("mean_confidence"),
-        "coverage": ov.get("coverage"),
-        "brier": ov.get("brier"),
-        "ece": ov.get("expected_calibration_error", ov.get("ece")),
+        "submitted": _num(cur.get("total_submitted", cur.get("submitted", ov.get("total_submitted", ov.get("submitted"))))),
+        "resolved": _num(cur.get("total_resolved", cur.get("resolved", ov.get("total_resolved", ov.get("resolved"))))),
+        "answered": _num(ov.get("answered", cur.get("answered"))),
+        "accuracy": _num(ov.get("accuracy")),
+        "mean_confidence": _num(ov.get("mean_confidence")),
+        "coverage": _num(ov.get("coverage")),
+        "brier": _num(ov.get("brier")),
+        "ece": _num(ov.get("expected_calibration_error", ov.get("ece"))),
         "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
     }
 
@@ -711,6 +739,18 @@ def format_public_passport_block(info: dict, *, lang: str = "ar") -> str:
     if ece is not None:
         parts.append(f"ECE: {ece}")
     body = " · ".join(parts)
+    prev = info.get("previous")
+    if prev and not res and lang == "ar":          # a new version with nothing resolved: show the last full record
+        pp = [f"النسخة {prev.get('version') or '?'}"]
+        for key, label, pct in (("submitted", "مسجّل", False), ("resolved", "محسوم", False), ("accuracy", "الدقة", True),
+                                ("mean_confidence", "متوسط الثقة", True), ("coverage", "التغطية", True),
+                                ("brier", "Brier", False), ("ece", "ECE", False)):
+            v = prev.get(key)
+            if v is not None:
+                pp.append(f"{label}: {round(v * 100, 1)}%" if pct and v <= 1 else f"{label}: {v}")
+        if prev.get("last_resolved"):
+            pp.append(f"آخر حسم: {prev['last_resolved']}")
+        body += ". وآخر سجل كامل: " + " · ".join(pp)
     if lang == "ar":
         return f"بيانات جواز ميزان الحي ({info.get('url', PUBLIC_PASSPORT_URL)}): {body}."
     return f"Live Mizan passport ({info.get('url', PUBLIC_PASSPORT_URL)}): {body}."
