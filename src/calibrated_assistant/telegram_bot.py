@@ -1461,7 +1461,8 @@ class TelegramBot(tg_extras.ExtrasMixin):
         if answer_rules.wants_strategy(text) and self.strategist is not None:
             from .strategy import StrategyError, format_plan
             try:
-                parts.append(format_plan(self.strategist.build(text)))
+                mem = self._memory_context(text).prompt
+                parts.append(format_plan(self.strategist.build(text, memory=mem)))
             except StrategyError as e:
                 parts.append(f"ما قدرت أبني الخطة هلّق: {e}")
         elif answer_rules.wants_paths(text):

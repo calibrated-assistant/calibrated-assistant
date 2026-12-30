@@ -68,12 +68,13 @@ _REFINE = (
     "Answer ONLY with JSON.")
 
 N_STRATEGIES = 3
+MAX_MEMORY_CHARS = 3000
 PART_STATUSES = ("fact", "assumption", "unknown")
 MAX_PARTS = 8
 _AR_PART = {"fact": "حقيقة", "assumption": "افتراض", "unknown": "مش معروف"}
 _REPAIR = (
     "You are Othman fixing the strategies of the PLAN below. The list MISSING says what is wrong. Return EXACTLY 3 "
-    "genuinely different strategies, each with cost_ar, risk (low|medium|high), risk_ar, a NUMERIC criterion_ar (a "
+    "genuinely different strategies, each with a CONCRETE cost_ar (hours, money or the exact work; never «غير محددة»), risk (low|medium|high), risk_ar, a NUMERIC criterion_ar (a "
     "measurable threshold) and decide_by (YYYY-MM-DD), and one recommendation {pick: 1-3, reason_ar}. Arabic fields in "
     "short Palestinian Arabic. Answer ONLY with JSON: {\"strategies\": [...], \"recommendation\": {...}}")
 _LEVELS = ("low", "medium", "high")
@@ -127,6 +128,15 @@ def _date_or_empty(x) -> str:
     return m.group(0)
 
 
+_VAGUE_COST = re.compile(r"غير\s*محدد|مش\s*محدد|غير\s*معروف|مش\s*معروف|\bunknown\b|\bTBD\b|\bn/?a\b", re.I)
+
+
+def cost_is_concrete(cost: str) -> bool:
+    """A cost says what it takes (hours, money, a code change, a review), not «غير محددة»."""
+    c = (cost or "").strip()
+    return bool(c) and not _VAGUE_COST.search(c)
+
+
 def strategy_gaps(plan: dict) -> list[str]:
     """What the plan still lacks against Allan's rule: 3 strategies, a numeric criterion and a date each, one pick."""
     st = plan.get("strategies") or []
@@ -135,6 +145,7 @@ def strategy_gaps(plan: dict) -> list[str]:
         gaps.append(f"only {len(st)} of {N_STRATEGIES} strategies")
     gaps += [f"strategy {i}: no numeric criterion" for i, x in enumerate(st, 1) if not x["criterion_numeric"]]
     gaps += [f"strategy {i}: no decision date" for i, x in enumerate(st, 1) if not x["decide_by"]]
+    gaps += [f"strategy {i}: no concrete cost" for i, x in enumerate(st, 1) if not cost_is_concrete(x["cost_ar"])]
     if not plan.get("recommendation"):
         gaps.append("no recommendation with a reason")
     return gaps
@@ -331,7 +342,7 @@ class Strategist:
             return {}
         return out if isinstance(out, dict) else {}
 
-    def build(self, goal: str, *, horizon: str = "", deep: bool = True) -> dict:
+    def build(self, goal: str, *, horizon: str = "", deep: bool = True, memory: str = "") -> dict:
         from .notes import refuse_secrets
         goal = _clip(refuse_secrets((goal or "").strip()), MAX_GOAL)
         if len(goal) < 4:
@@ -339,7 +350,13 @@ class Strategist:
         self._model()
         self._budget()
         sources = self._sources(goal)
-        raw = self._call(_DRAFT, {"goal": goal, "horizon": horizon or "90 days", "sources": sources}, 2200)
+        payload = {"goal": goal, "horizon": horizon or "90 days", "sources": sources}
+        if memory:                               # dated figures from Othman's permanent memory beat older lessons
+            payload["memory"] = _clip(memory, MAX_MEMORY_CHARS)
+            payload["memory_rule"] = ("MEMORY holds dated figures. Quote a figure as a fact only with its date, "
+                                      "prefer the newest dated figure over any older one in SOURCES, and never "
+                                      "invent people, teams or numbers that are in neither.")
+        raw = self._call(_DRAFT, payload, 2200)
         if not raw:
             raise StrategyError("the model did not return a plan; try again shortly")
         plan = normalize(raw, goal, sources)

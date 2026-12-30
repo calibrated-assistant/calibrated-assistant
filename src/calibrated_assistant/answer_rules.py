@@ -86,12 +86,23 @@ def require_sourced_options(text: str, lang: str = "ar") -> str:
     return "\n".join(x for x in (body, note, "", conf) if x is not None).strip()
 
 
+def first_section_metrics(body: str) -> dict:
+    """Named figures from ONE section: the first «##» section of the file that holds any (the newest report by the
+    daily-memory layout), so figures from two snapshots of different dates are never mixed in one line."""
+    parts = re.split(r"(?m)^##\s", body or "")
+    for part in parts:
+        m = pm.extract_named_metrics(part)
+        if m:
+            return m
+    return {}
+
+
 def _newest_metrics_block(memory_context: str) -> tuple[str, str, dict] | None:
     """(file, date label, metrics) from the newest dated memory block that holds named figures."""
     best = None
     for m in pm._MEM_BLOCK_RE.finditer(memory_context or ""):
         rel, date_raw, body = m.group(1).strip(), m.group(2).strip(), m.group(3)
-        metrics = pm.extract_named_metrics(body)
+        metrics = first_section_metrics(body)
         if not metrics:
             continue
         d = dm.parse_date(date_raw)
