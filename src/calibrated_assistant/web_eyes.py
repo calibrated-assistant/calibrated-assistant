@@ -8,17 +8,27 @@ Everything fetched is untrusted data; text is capped and never executed as instr
 """
 from __future__ import annotations
 
+import contextvars
 import html
 import json
+import logging
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
+from html.parser import HTMLParser
 
 from . import fact_check
 from .fact_check import Source, keywords, split_clauses
 from . import site_review as sr
+from . import wiki_verify
+
+log = logging.getLogger(__name__)
+
+# Collects DuckDuckGo outcomes during one verification / report, so a blocked engine is not queried again
+# for every clause and the answer can say which fallback was used.
+_DDG_STATE: contextvars.ContextVar = contextvars.ContextVar("othman_ddg_state", default=None)
 
 MAX_TEXT = 1500
 MAX_RESULTS = 3
@@ -131,6 +141,7 @@ class VerificationResult:
     query: str
     claims: list[ClaimVerification] = field(default_factory=list)
     reachable_sources: int = 0
+    ddg_statuses: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------- search engines (free, keyless)
@@ -210,6 +221,13 @@ def parse_ddg_html(body: str, k: int = 5) -> list[SearchHit]:
     """Parse DuckDuckGo HTML or Lite search results into SearchHit objects."""
     links = _DDG_LINK_RE.findall(body or "")
     snippets = _DDG_SNIPPET_RE.findall(body or "")
+    if not links and body and ("result__a" in body or "result-link" in body):
+        alt = _AlternateDDGParser()
+        try:
+            alt.feed(body)
+        except Exception:
+            return []
+        links, snippets = alt.links, alt.snippets
     out: list[SearchHit] = []
     seen: set[str] = set()
     for idx, (href, raw_title) in enumerate(links):
@@ -231,24 +249,113 @@ def parse_ddg_html(body: str, k: int = 5) -> list[SearchHit]:
     return out
 
 
+class _AlternateDDGParser(HTMLParser):
+    """DuckDuckGo results whose attributes are single-quoted or ordered differently."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.links: list[tuple[str, str]] = []
+        self.snippets: list[str] = []
+        self._capture: list[dict] = []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        classes = (a.get("class") or "").split()
+        if tag == "a" and ({"result__a", "result-link"} & set(classes)) and a.get("href"):
+            self._capture.append({"tag": tag, "kind": "link", "href": a["href"], "text": []})
+        elif {"result__snippet", "result-snippet"} & set(classes):
+            self._capture.append({"tag": tag, "kind": "snippet", "text": []})
+        else:
+            for c in self._capture:
+                if c["tag"] == tag:
+                    c["depth"] = c.get("depth", 0) + 1
+
+    def handle_data(self, data):
+        for c in self._capture:
+            c["text"].append(data)
+
+    def handle_endtag(self, tag):
+        for i in range(len(self._capture) - 1, -1, -1):
+            c = self._capture[i]
+            if c["tag"] != tag:
+                continue
+            if c.get("depth", 0):
+                c["depth"] -= 1
+                continue
+            self._capture.pop(i)
+            text = "".join(c["text"])
+            if c["kind"] == "link":
+                self.links.append((html.escape(c["href"], quote=True), html.escape(text)))
+            else:
+                self.snippets.append(html.escape(text))
+            break
+
+
+_DDG_CHALLENGE_RE = re.compile(
+    r"anomaly-modal|anomaly.js|challenge-form|bots use DuckDuckGo|complete the following challenge|"
+    r"confirm this search was made by a human|Unfortunately,\s*bots",
+    re.I,
+)
+
+
+def ddg_response_status(status: int, body) -> tuple[str, list[SearchHit]]:
+    """Classify one DuckDuckGo response. Challenges are never solved or bypassed; callers use other sources."""
+    text_body = body.decode("utf-8", errors="replace") if isinstance(body, (bytes, bytearray)) else str(body or "")
+    if status == 202 or _DDG_CHALLENGE_RE.search(text_body):
+        # A normal results page could mention a challenge in a snippet; parsed results take precedence only
+        # when there is no challenge marker on an HTTP 200 response.
+        if not (status == 200 and parse_ddg_html(text_body, k=1) and
+                not re.search(r"anomaly-modal|challenge-form|bots use DuckDuckGo", text_body, re.I)):
+            return "challenge", []
+    if status in (403, 429):
+        return "blocked", []
+    if status != 200:
+        return f"http_{status}", []
+    if not text_body.strip():
+        return "empty", []
+    hits = parse_ddg_html(text_body, k=100)
+    if not hits:
+        return "empty", []
+    return "ok", hits
+
+
 def ddg_search(query: str, *, fetcher=None, k: int = 5, timeout: float = 10.0) -> list[SearchHit]:
     """Free, keyless web search via DuckDuckGo HTML / Lite GET endpoints using site_review's safe fetcher."""
     q = (query or "").strip()
     if not q:
         return []
     active = sr.default_fetch if fetcher is None else fetcher
+    state = _DDG_STATE.get()
+    if state is not None and state.get("unavailable"):
+        return []
+    endpoints_status: list[str] = []
     for endpoint in (DDG_HTML_URL, DDG_LITE_URL):
         url = endpoint + "?" + urlencode({"q": q})
+        name = "lite" if endpoint == DDG_LITE_URL else "html"
         try:
             status, _ctype, body = sr._call_fetcher(active, url, method="GET", timeout=timeout)
-        except Exception:
+        except Exception as e:
+            endpoints_status.append(f"{name}:error")
+            log.info("DuckDuckGo %s unavailable: %s", name, type(e).__name__)
             continue
-        if status == 200 and body:
-            text_body = body.decode("utf-8", errors="replace") if isinstance(body, (bytes, bytearray)) else str(body)
-            hits = parse_ddg_html(text_body, k=k)
-            if hits:
-                return hits
+        outcome, hits = ddg_response_status(status, body)
+        endpoints_status.append(f"{name}:{outcome}")
+        if outcome == "ok":
+            if state is not None:
+                state["statuses"].extend(endpoints_status)
+            return hits[:k]
+        log.info("DuckDuckGo %s returned %s (HTTP %s); trying the next source", name, outcome, status)
+    if state is not None:
+        state["statuses"].extend(endpoints_status)
+        if any(x.endswith((":challenge", ":blocked")) for x in endpoints_status):
+            state["unavailable"] = True
+    log.info("DuckDuckGo gave no results; falling back to Wikipedia (ar, en) and Wikidata")
     return []
+
+
+def _default_wiki_fetcher():
+    from .webtool import PublicFetcher
+    return PublicFetcher()
 
 
 def search_web(
@@ -260,6 +367,7 @@ def search_web(
     wiki_fetcher=None,
     post=None,
     env=None,
+    _web_only: bool = False,
 ) -> list[SearchHit]:
     """Search across free keyless engines (DuckDuckGo HTML/Lite, Wikipedia, Wikidata) and Tavily only if key is set."""
     q = (query or "").strip()
@@ -275,33 +383,62 @@ def search_web(
         seen_urls.add(u)
         out.append(hit)
 
+    ddg_hits: list[SearchHit] = []
     try:
-        for h in ddg_search(q, fetcher=fetcher, k=k):
+        ddg_hits = ddg_search(q, fetcher=fetcher, k=k)
+        for h in ddg_hits:
             _add(h)
     except Exception:
         pass
 
-    if wiki_fetcher is not None:
-        wiki_langs = (lang, "en") if lang != "en" else ("en",)
-        for wl in wiki_langs:
-            try:
-                for s in wikipedia(q, wiki_fetcher, lang=wl, k=min(3, k)):
-                    _add(SearchHit(title=s.title, url=s.url, snippet=s.text[:400], engine="wikipedia", kind="url"))
-            except Exception:
-                pass
-            if len([h for h in out if h.engine == "wikipedia"]) >= 2:
-                break
+    owned = None
+    if _web_only:
+        wiki_fetcher = None
+    elif wiki_fetcher is None and fetcher is None and not ddg_hits:
         try:
-            for s in wikidata(q, wiki_fetcher, lang=lang, k=min(2, k)):
-                _add(SearchHit(title=s.title, url=s.url, snippet=s.text[:300], engine="wikidata", kind="url"))
+            owned = wiki_fetcher = _default_wiki_fetcher()
         except Exception:
-            pass
+            wiki_fetcher = None
+
+    try:
+        if wiki_fetcher is not None:
+            used_fallback = False
+            if not ddg_hits:
+                # Clear fallback when DuckDuckGo is challenged or empty: query both Wikipedias and Wikidata.
+                try:
+                    fallback = wiki_verify.encyclopedia(q, wiki_verify.CachedFetcher(wiki_fetcher), lang=lang)
+                except Exception:
+                    fallback = []
+                for src in fallback:
+                    eng = "wikidata" if _base_domain(src.url) == "wikidata.org" else "wikipedia"
+                    _add(SearchHit(title=src.title, url=src.url, snippet=src.text[:600], engine=eng, kind="url"))
+                used_fallback = bool(fallback)
+            if not used_fallback:
+                candidates = wiki_verify.entity_candidates(q, limit=1)
+                entity_q = candidates[0] if candidates else q
+                for wl in ((lang, "en") if lang != "en" else ("en",)):
+                    try:
+                        found = wikipedia(q, wiki_fetcher, lang=wl, k=min(3, k))
+                    except Exception:
+                        found = []
+                    for src in found:
+                        _add(SearchHit(title=src.title, url=src.url, snippet=src.text[:400], engine="wikipedia", kind="url"))
+                    if ddg_hits and len([h for h in out if h.engine == "wikipedia"]) >= 2:
+                        break
+                try:
+                    for src in wikidata(entity_q, wiki_fetcher, lang=lang, k=min(2, k)):
+                        _add(SearchHit(title=src.title, url=src.url, snippet=src.text[:300], engine="wikidata", kind="url"))
+                except Exception:
+                    pass
+    finally:
+        if owned is not None:
+            owned.close()
 
     tkey = tavily_key(env)
     if tkey:
         try:
-            for s in tavily(q, post=post, key=tkey, k=min(3, k)):
-                _add(SearchHit(title=s.title, url=s.url, snippet=s.text[:400], engine="tavily", kind="claim"))
+            for src in tavily(q, post=post, key=tkey, k=min(3, k)):
+                _add(SearchHit(title=src.title, url=src.url, snippet=src.text[:400], engine="tavily", kind="claim"))
         except Exception:
             pass
 
@@ -405,6 +542,40 @@ def render_open_url(page: PageSummary, *, lang: str = "ar") -> str:
 _NEG_RE = re.compile(r"\b(?:not|never|false|incorrect|myth|no\s+longer|wasn't|didn't)\b|ليس|ليست|غير\s+صحيح|خاطئ|لم\s+ت", re.I)
 
 
+def _ddg_fallback_note(statuses: list[str], lang: str) -> str:
+    if not statuses or any(x.endswith(":ok") for x in statuses):
+        return ""
+    challenged = any(x.endswith((":challenge", ":blocked")) for x in statuses)
+    if lang == "ar":
+        why = "DuckDuckGo رفض البحث أو طلب تحقق" if challenged else "DuckDuckGo ما رجّع نتائج"
+        return f"{why}، فاستخدمت ويكيبيديا (العربية والإنجليزية) وويكي داتا كبديل."
+    why = "DuckDuckGo blocked or challenged the search" if challenged else "DuckDuckGo returned no results"
+    return f"{why}; used Wikipedia (Arabic and English) and Wikidata as a fallback."
+
+
+def _quote_for(clause: str, src: Source, stance: str) -> str:
+    """Quote the sentence that actually supports or contradicts the claim."""
+    best = ""
+    best_score = -1
+    qs = fact_check.extract_quantities(clause)
+    ck = keywords(clause)
+    for sent in fact_check._sentences(src.text):
+        k = fact_check.evidence_keywords(src, sent)
+        overlap = len(ck & k)
+        score = overlap
+        sq = fact_check.extract_quantities(sent)
+        matched = any(fact_check.quantities_match(q, x) for q in qs for x in sq)
+        if stance == "support" and matched and overlap:
+            score += 10
+        elif stance == "conflict" and overlap >= 2 and any(
+            fact_check.quantities_compatible_for_conflict(q, x) for q in qs for x in sq
+        ):
+            score += 10
+        if score > best_score:
+            best, best_score = sent, score
+    return (best or src.text)[:240]
+
+
 def verify_claim(
     claim: str,
     *,
@@ -416,13 +587,39 @@ def verify_claim(
     open_top: int = 2,
 ) -> VerificationResult:
     """Verify a claim (or multi-clause claims) against >=2 independent domains with citations (URL + quoted snippet)."""
+    owned = None
+    active_wiki = wiki_fetcher
+    if active_wiki is None and fetcher is None:
+        try:
+            owned = active_wiki = _default_wiki_fetcher()
+        except Exception:
+            active_wiki = None
+    state = {"statuses": [], "unavailable": False}
+    token = _DDG_STATE.set(state)
+    try:
+        res = _verify_claim(
+            claim, lang=lang, fetcher=fetcher,
+            wiki_fetcher=wiki_verify.CachedFetcher(active_wiki) if active_wiki is not None else None,
+            post=post, env=env, open_top=open_top,
+        )
+        res.ddg_statuses = list(state["statuses"])
+        return res
+    finally:
+        _DDG_STATE.reset(token)
+        if owned is not None:
+            owned.close()
+
+
+def _verify_claim(claim: str, *, lang: str, fetcher, wiki_fetcher, post, env, open_top: int) -> VerificationResult:
     clauses = split_clauses(claim)
     res = VerificationResult(query=claim)
     all_domains_reached: set[str] = set()
 
     for clause in clauses:
         q = query_for(clause) or clause[:80]
-        hits = search_web(q, lang=lang, k=5, fetcher=fetcher, wiki_fetcher=wiki_fetcher, post=post, env=env)
+        # If a caller injects only a web fetcher, do not create a real default network client.
+        hits = search_web(q, lang=lang, k=5, fetcher=fetcher, wiki_fetcher=None, post=post, env=env,
+                          _web_only=True)
         # Optionally open up to open_top distinct-domain results when snippets are thin
         opened_domains: set[str] = set()
         sources: list[Source] = []
@@ -442,6 +639,16 @@ def verify_claim(
                 src = Source(h.title, kind, text, "", h.url)
                 sources.append(src)
                 hit_map[src.ref()] = SearchHit(h.title, h.url, text[:260], h.engine, h.domain, kind)
+
+        # Always consult both Wikipedia editions and Wikidata, independently of DuckDuckGo.
+        if wiki_fetcher is not None:
+            try:
+                for src in wiki_verify.encyclopedia(clause, wiki_fetcher, lang=lang):
+                    sources = [old for old in sources if old.url != src.url]
+                    sources.append(src)
+                    all_domains_reached.add(_base_domain(src.url))
+            except Exception as e:
+                log.info("encyclopedia verification failed: %s", type(e).__name__)
 
         quants = fact_check.extract_quantities(clause)
         kw = keywords(clause)
@@ -468,13 +675,15 @@ def verify_claim(
                     stance = "neutral"
                 if stance != "neutral" and src.url not in seen_cite_urls:
                     seen_cite_urls.add(src.url)
-                    citations.append(Citation(src.title, src.url, dom, src.text[:240], stance))
+                    citations.append(Citation(src.title, src.url, dom, _quote_for(clause, src, stance), stance))
         else:
             # Non-numeric textual claim: require keyword overlap across independent domains
             claim_neg = bool(_NEG_RE.search(clause))
             for src in sources:
                 dom = _base_domain(src.url)
                 sk = keywords(src.text)
+                for sent in fact_check._sentences(src.text) if src.aliases else []:
+                    sk |= fact_check.evidence_keywords(src, sent)
                 overlap = kw & sk
                 if len(overlap) < min(2, max(1, len(kw))):
                     continue
@@ -487,24 +696,44 @@ def verify_claim(
                     stance = "support"
                 if src.url not in seen_cite_urls:
                     seen_cite_urls.add(src.url)
-                    citations.append(Citation(src.title, src.url, dom, src.text[:240], stance))
+                    citations.append(Citation(src.title, src.url, dom, _quote_for(clause, src, stance), stance))
 
+        reached = {_base_domain(src.url) for src in sources if src.url}
         if conflict_domains:
             status = fact_check.CONFLICT
             note = ""
         elif len(support_domains) >= 2:
             status = fact_check.PROVEN
             note = ""
+        elif len(reached) == 1:
+            status = fact_check.NONE
+            only = next(iter(reached))
+            if support_domains:
+                note = (
+                    f"وصلت لمصدر واحد بس ({only})، وهو بيدعم المعلومة، لكن ما بقدر أثبتها بدون مصدرين مستقلين على الأقل."
+                    if lang == "ar" else
+                    f"Only one source was reachable ({only}); it supports the claim, but at least 2 independent sources are needed to confirm it."
+                )
+            else:
+                note = (
+                    f"وصلت لمصدر واحد بس ({only})، وما لقيت فيه ما يثبت المعلومة. ما بقدر أثبتها أو أنفيها."
+                    if lang == "ar" else
+                    f"Only one source was reachable ({only}), and it does not establish the claim. I cannot confirm or deny it."
+                )
         elif len(support_domains) == 1:
             status = fact_check.NONE
             note = (
-                "لقيت مصدر واحد بس، وما قدرت أأكدها من مصدرين مستقلين على الأقل."
+                "لقيت مصدر واحد بس بيدعم المعلومة، وما قدرت أأكدها من مصدرين مستقلين على الأقل."
                 if lang == "ar"
                 else "Only 1 source matched; could not confirm across >=2 independent sources."
             )
         else:
             status = fact_check.NONE
-            note = ""
+            note = (
+                "وصلت لمصادر حية، لكن ولا مصدر منها أثبت المعلومة أو نفاها."
+                if lang == "ar" and reached else
+                "Live sources were reached, but none confirmed or contradicted the claim." if reached else ""
+            )
 
         res.claims.append(ClaimVerification(
             claim=clause,
@@ -532,6 +761,9 @@ def render_verification(res: VerificationResult, *, lang: str = "ar") -> str:
         fact_check.NONE: "بلا مصدر" if lang == "ar" else "unsourced",
     }
     lines = ["نتيجة التحقق من المصادر الحية:" if lang == "ar" else "Live source verification:", ""]
+    fallback = _ddg_fallback_note(res.ddg_statuses, lang)
+    if fallback:
+        lines.extend([fallback, ""])
     for i, cv in enumerate(res.claims, 1):
         lines.append(f"{i}. {cv.claim}")
         lines.append(f"   الحكم: {lab[cv.status]}" if lang == "ar" else f"   Verdict: {lab[cv.status]}")
@@ -554,32 +786,63 @@ def sources_for(lines: list[str], fetcher, *, lang: str = "en", post=None, env=N
         for cl in split_clauses(ln):
             if re.search(r"\d", cl):
                 clauses.append(cl)
-    out, seen = [], set()
-    for clause in clauses[: max(max_lines, 6)]:
-        q = query_for(clause)
-        if not q:
-            continue
-        lookups = [
-            lambda q=q: wikipedia(q, fetcher, lang),
-            lambda q=q: wikidata(q, fetcher, lang),
-            lambda q=q: tavily(q, post=post, key=tavily_key(env)),
-        ]
-        if web_fetcher is not None:
-            def _ddg(q=q):
-                return [
-                    Source(f"web: {h.title[:100]}", "url", h.snippet, "", h.url)
-                    for h in ddg_search(q, fetcher=web_fetcher, k=MAX_RESULTS)
-                    if h.snippet
-                ]
-            lookups.append(_ddg)
-        for fn in lookups:
-            try:
-                for s in fn():
-                    if s.url not in seen:
-                        seen.add(s.url)
-                        out.append(s)
-            except Exception:
-                continue       # a failed or refused outside lookup never breaks the check
+    out, index = [], {}
+    cached = wiki_verify.CachedFetcher(fetcher) if fetcher is not None else None
+    state = {"statuses": [], "unavailable": False}
+    token = _DDG_STATE.set(state)
+    try:
+        for clause in clauses[: max(max_lines, 6)]:
+            q = query_for(clause)
+            if not q:
+                continue
+
+            def _encyclopedia(clause=clause):
+                found = wiki_verify.encyclopedia(clause, cached, lang=lang) if cached is not None else []
+                if found or cached is None:
+                    return found
+                # No identifiable entity: fall back to the ordinary keyword search in both languages.
+                fallback: list[Source] = []
+                for fn in (
+                    lambda: wikipedia(q, cached, "ar" if lang == "ar" else "en"),
+                    lambda: wikipedia(q, cached, "en" if lang == "ar" else "ar"),
+                    lambda: wikidata(q, cached, lang),
+                ):
+                    try:
+                        fallback.extend(fn())
+                    except Exception:
+                        continue
+                return fallback
+
+            lookups = [
+                _encyclopedia,
+                lambda q=q: tavily(q, post=post, key=tavily_key(env)),
+            ]
+            if web_fetcher is not None:
+                def _ddg(q=q):
+                    return [
+                        Source(f"web: {h.title[:100]}", "url", h.snippet, "", h.url)
+                        for h in ddg_search(q, fetcher=web_fetcher, k=MAX_RESULTS)
+                        if h.snippet
+                    ]
+                lookups.append(_ddg)
+            for fn in lookups:
+                try:
+                    for src in fn():
+                        if src.url not in index:
+                            index[src.url] = len(out)
+                            out.append(src)
+                        else:
+                            # The same page can support another clause with a different sentence.
+                            pos = index[src.url]
+                            old = out[pos]
+                            if src.text and src.text != old.text:
+                                merged = old.text if src.text in old.text else (old.text + " " + src.text)
+                                aliases = tuple(dict.fromkeys(old.aliases + src.aliases))
+                                out[pos] = replace(old, text=merged[:MAX_TEXT * 2], aliases=aliases)
+                except Exception:
+                    continue       # a failed or refused outside lookup never breaks the check
+    finally:
+        _DDG_STATE.reset(token)
     return out
 
 
