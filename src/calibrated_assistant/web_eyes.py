@@ -165,11 +165,56 @@ def wikidata(query: str, fetcher, lang: str = "en", k: int = MAX_RESULTS) -> lis
         {"action": "wbsearchentities", "search": query, "language": lang, "uselang": lang, "limit": k,
          "format": "json"}))
     out = []
-    for e in (found.get("search") or [])[:k]:
-        text = _clean(f"{e.get('label', '')}: {e.get('description', '')}")
+    hits = (found.get("search") or [])[:k]
+    try:
+        facts = wikidata_facts([e.get("id", "") for e in hits], fetcher, lang=lang)
+    except Exception:                                   # facts are a bonus; the label/description still count
+        facts = {}
+    for e in hits:
+        extra = facts.get(e.get("id", ""), "")
+        text = _clean(f"{e.get('label', '')}: {e.get('description', '')}" + (f". {extra}" if extra else ""))
         if text.strip(": "):
             out.append(Source(f"Wikidata: {e.get('id', '')}", "url", text, "",
                               f"https://www.wikidata.org/wiki/{e.get('id', '')}"))
+    return out
+
+
+# Wikidata time / quantity properties that answer most "when was X founded / born / how many" claims.
+WD_TIME_PROPS = {"P571": ("تأسست سنة", "founded in"), "P576": ("انحلّت سنة", "dissolved in"),
+                 "P569": ("وُلد سنة", "born in"), "P570": ("توفي سنة", "died in"),
+                 "P577": ("نُشر سنة", "published in"), "P580": ("بدأ سنة", "started in"), "P582": ("انتهى سنة", "ended in")}
+WD_QTY_PROPS = {"P1082": ("عدد السكان", "population"), "P1128": ("عدد الموظفين", "employees")}
+
+
+def wikidata_facts(ids: list[str], fetcher, lang: str = "en") -> dict[str, str]:
+    """Structured facts (years, counts) of Wikidata entities as short sentences, keyed by entity id.
+    A Wikidata description rarely carries a date, so without this Wikidata could never confirm "founded in 1976"."""
+    ids = [i for i in ids if re.fullmatch(r"Q\d{1,12}", str(i or ""))][:3]
+    if not ids:
+        return {}
+    data = fetcher.get_json("https://www.wikidata.org/w/api.php?" + urlencode(
+        {"action": "wbgetentities", "ids": "|".join(ids), "props": "claims|labels", "languages": f"{lang}|en",
+         "format": "json"}))
+    ar = lang == "ar"
+    out = {}
+    for qid, ent in (data.get("entities") or {}).items():
+        claims = ent.get("claims") or {}
+        bits = []
+        for pid, (lab_ar, lab_en) in WD_TIME_PROPS.items():
+            for c in (claims.get(pid) or [])[:1]:
+                t = (((c.get("mainsnak") or {}).get("datavalue") or {}).get("value") or {}).get("time", "")
+                m = re.match(r"[+-]?(\d{1,4})-(\d{2})-(\d{2})", str(t))
+                if m:
+                    y, mo, d = m.group(1), m.group(2), m.group(3)
+                    when = y if mo == "00" else (f"{y}-{mo}" if d == "00" else f"{y}-{mo}-{d}")
+                    bits.append(f"{lab_ar if ar else lab_en} {y} ({when})")
+        for pid, (lab_ar, lab_en) in WD_QTY_PROPS.items():
+            for c in (claims.get(pid) or [])[:1]:
+                amt = (((c.get("mainsnak") or {}).get("datavalue") or {}).get("value") or {}).get("amount", "")
+                if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", str(amt)):
+                    bits.append(f"{lab_ar if ar else lab_en} {int(float(amt)):,}")
+        if bits:
+            out[qid] = "؛ ".join(bits) if ar else "; ".join(bits)
     return out
 
 
@@ -231,8 +276,9 @@ def parse_ddg_html(body: str, k: int = 5) -> list[SearchHit]:
     return out
 
 
-def ddg_search(query: str, *, fetcher=None, k: int = 5, timeout: float = 10.0) -> list[SearchHit]:
-    """Free, keyless web search via DuckDuckGo HTML / Lite GET endpoints using site_review's safe fetcher."""
+def ddg_search(query: str, *, fetcher=None, k: int = 5, timeout: float = 10.0, diag: list | None = None) -> list[SearchHit]:
+    """Free, keyless web search via DuckDuckGo HTML / Lite GET endpoints using site_review's safe fetcher.
+    diag (optional list) gets one "endpoint:status" entry per try, so a caller can tell a block (202) from no results."""
     q = (query or "").strip()
     if not q:
         return []
@@ -242,7 +288,11 @@ def ddg_search(query: str, *, fetcher=None, k: int = 5, timeout: float = 10.0) -
         try:
             status, _ctype, body = sr._call_fetcher(active, url, method="GET", timeout=timeout)
         except Exception:
+            if diag is not None:
+                diag.append(f"{endpoint}:error")
             continue
+        if diag is not None:
+            diag.append(f"{endpoint}:{status}")
         if status == 200 and body:
             text_body = body.decode("utf-8", errors="replace") if isinstance(body, (bytes, bytearray)) else str(body)
             hits = parse_ddg_html(text_body, k=k)
@@ -260,6 +310,7 @@ def search_web(
     wiki_fetcher=None,
     post=None,
     env=None,
+    diag: list | None = None,
 ) -> list[SearchHit]:
     """Search across free keyless engines (DuckDuckGo HTML/Lite, Wikipedia, Wikidata) and Tavily only if key is set."""
     q = (query or "").strip()
@@ -276,7 +327,7 @@ def search_web(
         out.append(hit)
 
     try:
-        for h in ddg_search(q, fetcher=fetcher, k=k):
+        for h in ddg_search(q, fetcher=fetcher, k=k, diag=diag):
             _add(h)
     except Exception:
         pass
@@ -291,11 +342,18 @@ def search_web(
                 pass
             if len([h for h in out if h.engine == "wikipedia"]) >= 2:
                 break
-        try:
-            for s in wikidata(q, wiki_fetcher, lang=lang, k=min(2, k)):
+        # Wikidata matches labels, not sentences: try the Wikipedia titles first (e.g. «أبل»), then the query itself.
+        wd_terms = [re.sub(r"^Wikipedia \([a-z]+\): ", "", h.title).split(" (")[0] for h in out if h.engine == "wikipedia"]
+        wd_terms = list(dict.fromkeys([t for t in wd_terms if t] + [q]))[:3]
+        for term in wd_terms:
+            try:
+                found = wikidata(term, wiki_fetcher, lang=lang, k=min(2, k))
+            except Exception:
+                found = []
+            for s in found:
                 _add(SearchHit(title=s.title, url=s.url, snippet=s.text[:300], engine="wikidata", kind="url"))
-        except Exception:
-            pass
+            if found:
+                break
 
     tkey = tavily_key(env)
     if tkey:
@@ -422,7 +480,10 @@ def verify_claim(
 
     for clause in clauses:
         q = query_for(clause) or clause[:80]
-        hits = search_web(q, lang=lang, k=5, fetcher=fetcher, wiki_fetcher=wiki_fetcher, post=post, env=env)
+        diag: list = []
+        hits = search_web(q, lang=lang, k=5, fetcher=fetcher, wiki_fetcher=wiki_fetcher, post=post, env=env, diag=diag)
+        ddg_blocked = bool(diag) and not any(h.engine == "duckduckgo" for h in hits) and \
+            any(d.endswith((":202", ":403", ":429", ":error")) for d in diag)
         # Optionally open up to open_top distinct-domain results when snippets are thin
         opened_domains: set[str] = set()
         sources: list[Source] = []
@@ -505,6 +566,10 @@ def verify_claim(
         else:
             status = fact_check.NONE
             note = ""
+        if ddg_blocked and status != fact_check.PROVEN:
+            blocked_note = ("محرك البحث العام حاجب السيرفر هلأ، فتحققت من ويكيبيديا وويكي داتا بس." if lang == "ar"
+                            else "The web search engine is blocking the server right now, so only Wikipedia and Wikidata were checked.")
+            note = (note + " " + blocked_note).strip()
 
         res.claims.append(ClaimVerification(
             claim=clause,
