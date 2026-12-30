@@ -77,7 +77,10 @@ def invoice_file(path: Path, *, lang: str = "ar") -> tuple[str, Path | None]:
         inv = invoice.read_invoice(path)
     except tables.TableError as e:
         why = {"image_needs_ocr": "هاي صورة، وقراءة الصور بدها أداة OCR مش مركّبة لسا.",
-               "scanned_pdf_needs_ocr": "هاد PDF ممسوح ضوئياً بلا نص، وبدو أداة OCR مش مركّبة لسا."}.get(str(e), str(e))
+               "scanned_pdf_needs_ocr": "هاد PDF ممسوح ضوئياً بلا نص، وبدو أداة OCR مش مركّبة لسا.",
+               "image_format_not_supported": "صيغة الصورة هاي (مثل HEIC) ما بتنقرا، ابعتها JPG أو PNG.",
+               "ocr_failed": "حاولت أقرأ الصورة بالـOCR وما زبطت، ابعت نسخة أوضح.",
+               "ocr_no_text": "الـOCR ما لقى نص بالصورة، ابعت نسخة أوضح."}.get(str(e), str(e))
         return why, None
     out = tables.write_table(_out(Path(path).parent, f"invoice-{Path(path).stem}"), invoice.rows(inv)) \
         if inv.items else None

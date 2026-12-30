@@ -41,12 +41,17 @@ published. Money is `Decimal`, so a report adds up to the cent.
 | margin guard (`commerce.margin`) | invoices, agreements, prices | overcharge vs the agreed price (diff x qty), SKUs below the minimum margin, SKUs with no agreed price |
 | reorder (`commerce.reorder`) | sales, stock (on_hand, on_order, lead_days, unit_cost, price, pack) | what to order now, rounded to the pack, ranked by the gross profit a stock-out would lose |
 | tables (`commerce.tables`) | any CSV / Excel | read, write (never overwrites), reconcile two tables by key and amount: matched, only-left, only-right, differences, duplicates |
-| invoice (`commerce.invoice`) | a text PDF | invoice number, date, item lines, subtotal / tax / total, with qty x unit, line sum and tax checks |
+| invoice (`commerce.invoice`) | a text PDF, a photo (JPG/PNG/WEBP/TIFF/BMP/GIF) or a scanned PDF | invoice number, date, item lines, subtotal / tax / total, with qty x unit, line sum and tax checks |
 
 CLI: `calibrated-assistant commerce leak <folder> --currency ₪` (also `margin`, `reorder`, `invoice <file.pdf>`).
 Web chat (aao-webapp): `/تسرب <مجلد>`, `/هامش <مجلد>`, `/اطلب <مجلد>`, `/فاتورة <ملف.pdf>` inside Othman's work folder.
 
-Not available yet: photos and scanned PDFs (they need OCR, not installed). They are refused with that reason.
+Photos and scanned PDFs go through local OCR (`commerce.ocr`): Tesseract with Arabic + English, run on the machine,
+nothing sent out. Install `tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng poppler-utils` (the Dockerfile does), or
+turn it off with `OTHMAN_OCR=0`. An invoice read by OCR is marked and its report says to check the numbers against the
+paper; the line, subtotal and tax checks still run, so a misread digit shows up as a mismatch, not as a silent fix.
+Scanned PDFs: the first 10 pages. HEIC photos are refused (send JPG or PNG). Without OCR installed, photos and scans
+are refused with that reason, as before.
 
 Acceptance: `tests/fixtures/commerce` holds synthetic files with a known result (`EXPECTED.md`, 510 in 8 findings);
 the report matches it number by number, with no false alarm on the cancelled, restocked and fully paid orders.
@@ -78,6 +83,19 @@ Known bugs fixed (acceptance: fix a known bug, test it, without breaking the liv
 Acceptance: one complete reel (`reel.mp4`, `reel.srt`, `thumbnail.jpg`, `preview.mp4`) rendered and verified, shown to
 Allan before anything is published. Voice-over needs the TTS service, which this build environment cannot reach; the
 server's existing voice feature (edge-tts) can supply it through `render(..., audio=...)`.
+
+## Web eyes for checking figures (`web_eyes`, 30 Dec 2026)
+
+`افحص أرقام التقرير: …` can also look outside, when `OTHMAN_WEB_EYES=1`:
+
+| Source | Cost | Counts as | Notes |
+|---|---|---|---|
+| Wikipedia (ar, en) | free, no key | page fetched this turn (`url`) | through the GET allowlist, no redirects, size cap, budget |
+| Wikidata | free, no key | `url` | entity label + description |
+| Tavily web search | 1,000 free searches a month, then paid | source's claim (`claim`) | only with `TAVILY_API_KEY` set; the one keyed POST, approved by Allan |
+
+Only up to 6 keywords and 2 numbers of each line leave the machine, for at most 3 lines, never a whole report or a
+file. A lookup that fails or is refused is skipped; the check still runs on the local sources.
 
 ## Linking memory (`graph_memory`, 30 Dec 2026)
 

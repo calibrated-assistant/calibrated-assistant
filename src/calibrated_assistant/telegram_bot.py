@@ -59,6 +59,7 @@ from .textclean import dedupe_lines
 from .pool import answer_pool, redact as redact_mizan
 from .explore import analyze as run_analysis, format_analysis, format_inspiration, inspire as run_inspiration, parse_inspire_args
 from .webtool import PublicFetcher
+from . import web_eyes
 from . import graph_memory
 from .books import (
     DEFAULT_ROOT as BOOKS_ROOT, TELEGRAM_MAX_BYTES, BookError, Hit, Library,
@@ -1297,6 +1298,16 @@ class TelegramBot(tg_extras.ExtrasMixin):
                 out.append(fact_check.Source(m.group(1).strip(), "memory", m.group(3), m.group(2).strip()))
         except Exception:
             pass
+        if web_eyes.enabled():          # OTHMAN_WEB_EYES=1: Wikipedia / Wikidata (+ Tavily with a key), keywords only
+            try:
+                fetcher = getattr(self.assistant, "fetcher_factory", PublicFetcher)()
+                try:
+                    lang = "ar" if language_tools.has_arabic(report) else "en"
+                    out += web_eyes.sources_for(report.splitlines(), fetcher, lang=lang)
+                finally:
+                    fetcher.close()
+            except Exception:
+                pass
         return out
 
     def _toolkit_records(self, snippet: str) -> list:
