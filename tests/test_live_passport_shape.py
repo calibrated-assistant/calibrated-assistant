@@ -39,3 +39,18 @@ def test_metric_label_ma_baaref_is_not_a_no_info_reply():
     assert out == good and conf is None
     out2, _ = ar.fix_false_no_info("شو آخر أرقامي على ميزان؟", "ما بعرف أرقامك.", ctx)
     assert "انحسم 45" in out2
+
+
+def test_past_decision_date_and_vague_cost_are_flagged():
+    from calibrated_assistant import strategy as s
+    raw = {"strategies": [
+        {"name_ar": "أ", "cost_ar": "5 ساعات بالأسبوع", "risk": "low", "criterion_ar": "تغطية ≥ 65%", "decide_by": "2024-02-15"},
+        {"name_ar": "ب", "cost_ar": "غير محددة (تقدير نوعي بلا رقم موثّق)", "risk": "medium", "criterion_ar": "فجوة ≤ 5",
+         "decide_by": "2099-02-28"},
+        {"name_ar": "ج", "cost_ar": "أسبوعين شغل", "risk": "high", "criterion_ar": "فجوة ≤ 4", "decide_by": "2099-03-15"}],
+        "recommendation": {"pick": 2, "reason_ar": "أعلى أثر"}}
+    plan = s.normalize(raw, "x", [])
+    gaps = s.strategy_gaps(plan)
+    assert "strategy 1: decision date 2024-02-15 is in the past" in gaps and "strategy 2: no concrete cost" in gaps
+    txt = s.format_plan({"plan": plan, "version": 1, "id": "p"})
+    assert "⚠️ 2024-02-15 موعد فات" in txt and "⚠️ ناقص كلفة محددة" in txt
