@@ -4,7 +4,9 @@ Reads the PDF text (pypdf, then pdftotext), then finds item lines that end with 
 subtotal / tax / total lines. Checks: qty x unit = line total for every line; the lines add up to the subtotal;
 subtotal + tax = total. A failed check is reported with the line, never silently fixed.
 
-Scanned invoices and photos need OCR, which is not installed: they are refused with that reason, not guessed.
+Scanned invoices and photos go through local OCR (`commerce.ocr`, Tesseract ara+eng) when it is installed; the
+invoice is then marked `ocr=True` and the report asks for the numbers to be checked against the paper. Without OCR they
+are refused with that reason, not guessed.
 """
 from __future__ import annotations
 
@@ -15,6 +17,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 
+from . import ocr
 from .tables import TableError, money
 
 ZERO = Decimal("0")
@@ -56,16 +59,15 @@ class Invoice:
     tax: Decimal | None = None
     total: Decimal | None = None
     problems: list[str] = field(default_factory=list)
+    ocr: bool = False        # text came from OCR: a digit can be misread, so the report says to check the paper
+    ocr_cut: bool = False    # a scanned PDF longer than ocr.MAX_PAGES: only the first pages were read
 
     @property
     def ok(self) -> bool:
         return not self.problems
 
 
-def pdf_text(path: Path) -> str:
-    p = Path(path)
-    if p.suffix.lower() in IMAGE_EXT:
-        raise TableError("image_needs_ocr")
+def _text_layer(p: Path) -> str:
     text = ""
     try:
         from pypdf import PdfReader
@@ -75,9 +77,23 @@ def pdf_text(path: Path) -> str:
     if not text.strip() and shutil.which("pdftotext"):
         r = subprocess.run(["pdftotext", "-layout", str(p), "-"], capture_output=True, text=True, timeout=60, check=False)
         text = r.stdout if r.returncode == 0 else ""
-    if not text.strip():
-        raise TableError("scanned_pdf_needs_ocr")
     return text
+
+
+def read_text(path: Path) -> tuple[str, bool, bool]:
+    """(text, from_ocr, cut). A text PDF is read directly; a photo or a scanned PDF goes through local OCR if installed."""
+    p = Path(path)
+    if p.suffix.lower() in IMAGE_EXT:
+        return ocr.image_text(p), True, False
+    text = _text_layer(p)
+    if text.strip():
+        return text, False, False
+    text, cut = ocr.scanned_pdf_text(p)
+    return text, True, cut
+
+
+def pdf_text(path: Path) -> str:
+    return read_text(path)[0]
 
 
 def parse_text(text: str, source: str = "invoice") -> Invoice:
@@ -116,7 +132,10 @@ def parse_text(text: str, source: str = "invoice") -> Invoice:
 
 
 def read_invoice(path: Path) -> Invoice:
-    return parse_text(pdf_text(path), Path(path).name)
+    text, from_ocr, cut = read_text(path)
+    inv = parse_text(text, Path(path).name)
+    inv.ocr, inv.ocr_cut = from_ocr, cut
+    return inv
 
 
 def render(inv: Invoice, lang: str = "ar") -> str:
@@ -127,6 +146,12 @@ def render(inv: Invoice, lang: str = "ar") -> str:
     for it in inv.items:
         out.append(f"- س{it.line_no}: {it.desc} — {it.qty} × {it.unit} = {it.total}" + ("" if it.ok else " ⚠️"))
     out.append("")
+    if inv.ocr:
+        out.append("🔎 انقرت بالـOCR من صورة، فقارن الأرقام مع الورقة قبل ما تعتمدها." if lang == "ar"
+                   else "🔎 Read by OCR from an image: compare the numbers with the paper before use.")
+        if inv.ocr_cut:
+            out.append(f"✂️ قريت أول {ocr.MAX_PAGES} صفحات بس." if lang == "ar"
+                       else f"✂️ Only the first {ocr.MAX_PAGES} pages were read.")
     if inv.ok:
         out.append("✅ الحسابات مطابقة: كل سطر، والمجموع الفرعي، والضريبة، والإجمالي." if lang == "ar"
                    else "✅ Every line, the subtotal, the tax and the total add up.")
