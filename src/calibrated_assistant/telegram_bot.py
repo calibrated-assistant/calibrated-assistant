@@ -59,6 +59,7 @@ from .textclean import dedupe_lines
 from .pool import answer_pool, redact as redact_mizan
 from .explore import analyze as run_analysis, format_analysis, format_inspiration, inspire as run_inspiration, parse_inspire_args
 from .webtool import PublicFetcher
+from . import graph_memory
 from .books import (
     DEFAULT_ROOT as BOOKS_ROOT, TELEGRAM_MAX_BYTES, BookError, Hit, Library,
     format_book_answer, grounded_answer,
@@ -616,13 +617,26 @@ _TK_ORIGIN = re.compile(r"^\s*(?:شو|ما|وين)\s+(?:هو\s+)?(?:اصل|أص�
                         r"^\s*(?:find|where is) the (?:origin|source) of", re.I)
 
 
+# linking memory (graph_memory, 30 Dec 2026). These need a colon, so an ordinary «شو تغيّر بالسوق؟» stays a chat question.
+_TK_GRAPH = (
+    ("graph_link", re.compile(r"^\s*(?:اربط بين|شو بيربط|شو الربط بين|شو العلاقة بين|how (?:are|is) .* linked|link)\b", re.I)),
+    ("graph_timeline", re.compile(r"^\s*(?:ال)?خط(?:\s+ال)?\s*زمني|^\s*timeline\b", re.I)),
+    ("graph_changes", re.compile(r"^\s*(?:شو|ما|ايش)\s+(?:الي\s+|اللي\s+)?تغي[ّ]?ر|^\s*what changed\b", re.I)),
+    ("graph_save", re.compile(r"^\s*(?:احفظ|سجّ?ل)\s+(?:ب|في\s+)?ذاكرة الربط|^\s*remember (?:the )?links\b", re.I)),
+)
+
+
 def toolkit_kind(first_line: str) -> str | None:
-    """«افحص أرقام التقرير: …» -> numbers; «شو أصل هالنص: …» -> origin; else None."""
+    """«افحص أرقام التقرير: …» -> numbers; «شو أصل هالنص: …» -> origin; linking-memory commands with a colon; else None."""
     t = first_line or ""
     if _TK_NUMBERS.search(t):
         return "numbers"
     if _TK_ORIGIN.search(t):
         return "origin"
+    if re.search(r"[:：]", t):
+        for kind, rx in _TK_GRAPH:
+            if rx.search(t):
+                return kind
     return None
 
 
@@ -1206,6 +1220,8 @@ class TelegramBot(tg_extras.ExtrasMixin):
                          else "Send the text after a colon.")
             elif kind == "numbers":
                 reply = fact_check.render(fact_check.check_report(body, self._toolkit_sources(body)), reply_lang)
+            elif kind.startswith("graph_"):
+                reply = self._graph_turn(kind, body, model)
             else:
                 reply = provenance.render(provenance.find_origin(body, self._toolkit_records(body)), reply_lang)
         if hasattr(self.assistant, "last_confidence"):
@@ -1216,6 +1232,39 @@ class TelegramBot(tg_extras.ExtrasMixin):
         self.lang_pref[cid] = reply_lang
         self._send_answer(cid, reply, reply_lang, text)
         return True
+
+    def _graph(self):
+        if getattr(self, "_graph_mem", None) is None:
+            self._graph_mem = graph_memory.GraphMemory(graph_memory.default_path())
+        return self._graph_mem
+
+    def _graph_turn(self, kind: str, body: str, model) -> str:
+        """Linking memory commands: اربط بين: A | B — خط زمني: X — شو تغيّر: X من 15/12 — احفظ بذاكرة الربط: نص."""
+        g = self._graph()
+        try:
+            from zoneinfo import ZoneInfo
+            today = datetime.now(ZoneInfo("Asia/Hebron")).strftime("%Y-%m-%d")
+        except Exception:
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if kind == "graph_link":
+            pair = graph_memory.split_pair(body)
+            if not pair:
+                return "ابعت الاسمين مفصولين بـ | مثلاً: «اربط بين: Martin | QANTS»"
+            return graph_memory.render_path(pair[0], pair[1], g.connect(*pair))
+        if kind == "graph_timeline":
+            return graph_memory.render_timeline(body, g.timeline(body))
+        if kind == "graph_changes":
+            day = graph_memory.parse_day(body, today)
+            if not day:
+                return "حطّلي من أي تاريخ، مثلاً: «شو تغيّر: ميزان من 15/12»"
+            name = re.split(r"\s+(?:من|منذ|since)\s+", body)[0].strip()
+            name = None if not name or graph_memory.parse_day(name, today) else name
+            return graph_memory.render_changes(g.changes_since(day, name), day)
+        if model is None or not hasattr(model, "complete_json"):
+            return "الموديل مش متاح هلأ، فما بقدر أستخرج الروابط من النص."
+        out = g.extract(body, model, source=f"رسالة علان {today}", day=today)
+        return (f"حفظت بذاكرة الربط: {out['entities']} كيان، {out['facts']} معلومة، {out['events']} حدث، كلهم «ادعاء» "
+                f"بمصدر رسالتك اليوم." + (f" رفضت {len(out['rejected'])} لأنهم ناقصين." if out["rejected"] else ""))
 
     def _toolkit_sources(self, report: str) -> list:
         """Library passages, notes and memory files that may hold the report's figures, each with its kind and date."""

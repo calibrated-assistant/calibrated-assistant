@@ -78,3 +78,19 @@ Known bugs fixed (acceptance: fix a known bug, test it, without breaking the liv
 Acceptance: one complete reel (`reel.mp4`, `reel.srt`, `thumbnail.jpg`, `preview.mp4`) rendered and verified, shown to
 Allan before anything is published. Voice-over needs the TTS service, which this build environment cannot reach; the
 server's existing voice feature (edge-tts) can supply it through `render(..., audio=...)`.
+
+## Linking memory (`graph_memory`, 30 Dec 2026)
+
+A local SQLite file (`<data dir>/graph-memory.sqlite3`, or `OTHMAN_GRAPH_MEMORY`) of entities, dated facts and events.
+Every fact keeps its source, whether it is evidence or a claim, and a confidence (claims ≤ 70%). A single-valued fact
+(handle, status, price, role, version ...) that gets a newer value is closed with an end date, never erased.
+
+| Command (Telegram / web chat) | What it does |
+|---|---|
+| `احفظ بذاكرة الربط: <نص>` | the model extracts entities, facts and events (strict JSON schema) and stores them as claims from Allan's message today |
+| `اربط بين: A \| B` | the shortest chain linking A and B, through facts and shared events, each step with its date and source |
+| `خط زمني: X` | every dated thing about X: events, facts that started, facts that ended |
+| `شو تغيّر: X من 15/12` | facts about X (or everything, without X) that started or ended since that date |
+
+These need the colon, so an ordinary question like «شو تغيّر بالسوق؟» stays a chat question. No model call except
+for saving.
