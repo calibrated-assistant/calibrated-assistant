@@ -15,7 +15,8 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 from html.parser import HTMLParser
 
@@ -95,9 +96,11 @@ class SearchHit:
     title: str
     url: str
     snippet: str
-    engine: str          # duckduckgo | wikipedia | wikidata | tavily
+    engine: str          # duckduckgo | google_news | bing_news | hn_algolia | wikipedia | wikidata | tavily
     domain: str = ""
     kind: str = "claim"  # url | claim
+    published_at: str = ""
+    publisher: str = ""
 
     def __post_init__(self):
         if not self.domain:
@@ -353,6 +356,276 @@ def ddg_search(query: str, *, fetcher=None, k: int = 5, timeout: float = 10.0) -
     return []
 
 
+
+# ---------------------------------------------------------------- keyless news search (VPS-tested: Google News RSS, Bing News RSS, HN Algolia)
+
+GOOGLE_NEWS_RSS_URL = "https://news.google.com/rss/search"
+BING_NEWS_RSS_URL = "https://www.bing.com/news/search"
+HN_ALGOLIA_URL = "https://hn.algolia.com/api/v1/search_by_date"
+
+_NEWS_RE = re.compile(
+    r"\b(?:news|latest|recent|today|breaking|update|updates|headlines?|this\s+week|this\s+month|announce\w*|released?)\b|"
+    r"أخبار|اخبار|آخر\s+أخبار|اخر\s+اخبار|أحدث|احدث|مستجدات|تطورات|جديد\s+|اليوم|هالأسبوع|هالشهر",
+    re.I,
+)
+
+# Google News locale mapping (hl, gl, ceid)
+_GNEWS_LOCALE: dict[str, tuple[str, str, str]] = {
+    "en": ("en-US", "US", "US:en"),
+    "ar": ("ar", "EG", "EG:ar"),
+    "he": ("he", "IL", "IL:he"),
+    "tr": ("tr", "TR", "TR:tr"),
+    "fr": ("fr", "FR", "FR:fr"),
+    "de": ("de", "DE", "DE:de"),
+    "es": ("es", "ES", "ES:es"),
+    "it": ("it", "IT", "IT:it"),
+    "ru": ("ru", "RU", "RU:ru"),
+    "zh": ("zh-CN", "CN", "CN:zh-Hans"),
+    "ja": ("ja", "JP", "JP:ja"),
+    "ko": ("ko", "KR", "KR:ko"),
+    "hi": ("hi", "IN", "IN:hi"),
+    "pt": ("pt-BR", "BR", "BR:pt-419"),
+    "el": ("el", "GR", "GR:el"),
+    "fa": ("fa", "IR", "IR:fa"),
+    "ur": ("ur", "PK", "PK:ur"),
+}
+
+_TOPIC_LANG_CUES: tuple[tuple[str, re.Pattern], ...] = (
+    ("he", re.compile(r"[\u0590-\u05FF]|\b(?:hebrew|israel|israeli|tel\s+aviv)\b|عبري|العبرية|إسرائيل|اسرائيل", re.I)),
+    ("tr", re.compile(r"[ğşĞŞ]|\b(?:turkish|turkey|türkiye|istanbul|ankara)\b|تركي|التركية|تركيا", re.I)),
+    ("fr", re.compile(r"\b(?:french|france|paris|français)\b|فرنسي|الفرنسية|فرنسا", re.I)),
+    ("de", re.compile(r"ß|\b(?:german|germany|berlin|deutsch)\b|ألماني|الماني|الألمانية|ألمانيا", re.I)),
+    ("es", re.compile(r"\b(?:spanish|spain|madrid|español)\b|إسباني|اسباني|الإسبانية|إسبانيا", re.I)),
+    ("it", re.compile(r"\b(?:italian|italy|rome|italiano)\b|إيطالي|ايطالي|الإيطالية|إيطاليا", re.I)),
+    ("ru", re.compile(r"[\u0400-\u04FF]|\b(?:russian|russia|moscow)\b|روسي|الروسية|روسيا", re.I)),
+    ("ja", re.compile(r"[\u3040-\u30FF]|\b(?:japanese|japan|tokyo)\b|ياباني|اليابانية|اليابان", re.I)),
+    ("ko", re.compile(r"[\uAC00-\uD7AF]|\b(?:korean|korea|seoul)\b|كوري|الكورية|كوريا", re.I)),
+    ("zh", re.compile(r"[\u4E00-\u9FFF]|\b(?:chinese|china|beijing|shanghai)\b|صيني|الصينية|الصين", re.I)),
+    ("hi", re.compile(r"[\u0900-\u097F]|\b(?:hindi|india)\b|هندي|الهندية|الهند", re.I)),
+    ("el", re.compile(r"[\u0370-\u03FF]|\b(?:greek|greece|athens)\b|يوناني|اليونانية|اليونان", re.I)),
+    ("pt", re.compile(r"\b(?:portuguese|brazil|portugal)\b|برتغالي|البرتغالية|البرازيل", re.I)),
+)
+
+
+def is_news_query(query: str) -> bool:
+    return bool(_NEWS_RE.search(query or ""))
+
+
+def detect_topic_language(query: str) -> str:
+    """Detect the topic's own language code (ISO 639-1) if distinct from Arabic/English; else ''."""
+    q = query or ""
+    for code, pat in _TOPIC_LANG_CUES:
+        if pat.search(q):
+            return code
+    return ""
+
+
+def _parse_pubdate(raw: str) -> str:
+    """Normalize an RSS RFC-2822 or ISO-8601 date string to YYYY-MM-DD, or '' if unparseable."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    m = re.match(r"(\d{4}-\d{2}-\d{2})", s)
+    if m:
+        return m.group(1)
+    try:
+        dt = parsedate_to_datetime(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%d")
+    except (TypeError, ValueError, IndexError):
+        return ""
+
+
+def _unwrap_bing_news_url(href: str) -> str:
+    href = html.unescape((href or "").strip())
+    p = urlsplit(href)
+    if "bing.com" in (p.hostname or "") and "apiclick" in p.path:
+        qs = parse_qs(p.query)
+        target = (qs.get("url") or [""])[0]
+        if target.startswith(("http://", "https://")):
+            return target
+    return href
+
+
+def _rss_tag(item_xml: str, tag: str) -> str:
+    m = re.search(rf"<{tag}\b[^>]*>(.*?)</{tag}>", item_xml, re.S | re.I)
+    if not m:
+        return ""
+    val = m.group(1).strip()
+    if val.startswith("<![CDATA[") and val.endswith("]]>"):
+        val = val[9:-3]
+    return html.unescape(val).strip()
+
+
+def parse_google_news_rss(body: str, k: int = 8) -> list[SearchHit]:
+    out: list[SearchHit] = []
+    for item in re.findall(r"<item\b[^>]*>(.*?)</item>", body or "", re.S | re.I):
+        title = _clean(_rss_tag(item, "title"), 220)
+        link = _rss_tag(item, "link")
+        pub = _parse_pubdate(_rss_tag(item, "pubDate"))
+        source = _clean(_rss_tag(item, "source"), 100)
+        desc = _clean(_rss_tag(item, "description"), 350)
+        if not title or not link.startswith(("http://", "https://")):
+            continue
+        # Strip trailing " - Publisher" suffix when publisher is already known
+        if source and title.endswith(" - " + source):
+            title = title[: -(len(source) + 3)].strip()
+        snippet = desc or title
+        if pub or source:
+            prefix = " · ".join(x for x in (pub, source) if x)
+            snippet = f"{prefix} — {snippet}"[:400]
+        out.append(SearchHit(
+            title=title, url=link, snippet=snippet, engine="google_news",
+            kind="url", published_at=pub, publisher=source,
+        ))
+        if len(out) >= k:
+            break
+    return out
+
+
+def parse_bing_news_rss(body: str, k: int = 8) -> list[SearchHit]:
+    out: list[SearchHit] = []
+    for item in re.findall(r"<item\b[^>]*>(.*?)</item>", body or "", re.S | re.I):
+        title = _clean(_rss_tag(item, "title"), 220)
+        link = _unwrap_bing_news_url(_rss_tag(item, "link"))
+        pub = _parse_pubdate(_rss_tag(item, "pubDate"))
+        source = _clean(_rss_tag(item, "News:Source") or _rss_tag(item, "source"), 100)
+        desc = _clean(_rss_tag(item, "description"), 350)
+        if not title or not link.startswith(("http://", "https://")):
+            continue
+        snippet = desc or title
+        if pub or source:
+            prefix = " · ".join(x for x in (pub, source) if x)
+            snippet = f"{prefix} — {snippet}"[:400]
+        out.append(SearchHit(
+            title=title, url=link, snippet=snippet, engine="bing_news",
+            kind="url", published_at=pub, publisher=source,
+        ))
+        if len(out) >= k:
+            break
+    return out
+
+
+def parse_hn_algolia(body: str, k: int = 8) -> list[SearchHit]:
+    out: list[SearchHit] = []
+    try:
+        data = json.loads(body or "{}")
+    except ValueError:
+        return out
+    for hit in (data.get("hits") or []):
+        title = _clean(hit.get("title") or hit.get("story_title") or "", 220)
+        oid = str(hit.get("objectID") or "")
+        url = (hit.get("url") or "").strip() or (f"https://news.ycombinator.com/item?id={oid}" if oid else "")
+        pub = _parse_pubdate(str(hit.get("created_at") or ""))
+        if not title or not url.startswith(("http://", "https://")):
+            continue
+        pts = hit.get("points")
+        cmts = hit.get("num_comments")
+        meta = []
+        if pub:
+            meta.append(pub)
+        meta.append("Hacker News")
+        if isinstance(pts, int):
+            meta.append(f"{pts} pts")
+        if isinstance(cmts, int):
+            meta.append(f"{cmts} comments")
+        out.append(SearchHit(
+            title=title, url=url, snippet=" · ".join(meta), engine="hn_algolia",
+            kind="url", published_at=pub, publisher=_base_domain(url) or "Hacker News",
+        ))
+        if len(out) >= k:
+            break
+    return out
+
+
+def _fetch_text_for_news(url: str, fetcher, timeout: float = 10.0) -> str:
+    res = fetcher(url, timeout)
+    if isinstance(res, tuple):
+        status, body = res[0], res[1]
+        if int(status) != 200:
+            return ""
+        return body.decode("utf-8", errors="replace") if isinstance(body, (bytes, bytearray)) else str(body or "")
+    return str(res or "")
+
+
+def search_news(
+    query: str,
+    *,
+    lang: str = "ar",
+    k: int = 8,
+    fetcher=None,
+    days: int = 30,
+    today: datetime | None = None,
+    timeout: float = 10.0,
+) -> list[SearchHit]:
+    """Search free keyless news sources (Google News RSS, Bing News RSS, HN Algolia) in EN + AR + topic language."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    fetch_fn = fetcher or sr._default_fetcher
+    now = today or datetime.now(timezone.utc)
+    cutoff_str = (now - timedelta(days=max(1, days))).strftime("%Y-%m-%d")
+
+    topic_lang = detect_topic_language(q)
+    locales = ["en"]
+    if lang == "ar" or re.search(r"[\u0600-\u06FF]", q):
+        locales.append("ar")
+    if topic_lang and topic_lang not in locales and topic_lang in _GNEWS_LOCALE:
+        locales.append(topic_lang)
+
+    raw_hits: list[SearchHit] = []
+    # 1. Bing News RSS (returns direct publisher URLs after unwrapping)
+    try:
+        bing_url = f"{BING_NEWS_RSS_URL}?{urlencode({'q': q, 'format': 'rss'})}"
+        body = _fetch_text_for_news(bing_url, fetch_fn, timeout=timeout)
+        if body:
+            raw_hits.extend(parse_bing_news_rss(body, k=k))
+    except Exception:
+        pass
+
+    # 2. Google News RSS across selected locales (EN, AR, and topic language)
+    for loc in locales:
+        hl, gl, ceid = _GNEWS_LOCALE.get(loc, _GNEWS_LOCALE["en"])
+        try:
+            gurl = f"{GOOGLE_NEWS_RSS_URL}?{urlencode({'q': q, 'hl': hl, 'gl': gl, 'ceid': ceid})}"
+            body = _fetch_text_for_news(gurl, fetch_fn, timeout=timeout)
+            if body:
+                raw_hits.extend(parse_google_news_rss(body, k=max(4, k // 2 + 2)))
+        except Exception:
+            pass
+
+    # 3. Hacker News Algolia API (exact dates & direct URLs, great for tech/AI)
+    try:
+        hn_url = f"{HN_ALGOLIA_URL}?{urlencode({'query': q, 'tags': 'story', 'hitsPerPage': min(k, 8)})}"
+        body = _fetch_text_for_news(hn_url, fetch_fn, timeout=timeout)
+        if body:
+            raw_hits.extend(parse_hn_algolia(body, k=min(k, 8)))
+    except Exception:
+        pass
+
+    # Deduplicate by normalized URL and title
+    deduped: list[SearchHit] = []
+    seen_urls: set[str] = set()
+    seen_titles: set[str] = set()
+    for h in raw_hits:
+        u = (h.url or "").strip().rstrip("/")
+        t = re.sub(r"\s+", " ", (h.title or "").lower()).strip()
+        if not u or u in seen_urls or (t and t in seen_titles):
+            continue
+        seen_urls.add(u)
+        if t:
+            seen_titles.add(t)
+        deduped.append(h)
+
+    # Prefer items within last N days, sorted newest first; keep older only if not enough fresh items
+    fresh = [h for h in deduped if h.published_at and h.published_at >= cutoff_str]
+    older = [h for h in deduped if not (h.published_at and h.published_at >= cutoff_str)]
+    fresh.sort(key=lambda h: h.published_at, reverse=True)
+    older.sort(key=lambda h: h.published_at or "", reverse=True)
+    return (fresh + older)[:k]
+
+
 def _default_wiki_fetcher():
     from .webtool import PublicFetcher
     return PublicFetcher()
@@ -383,6 +656,15 @@ def search_web(
         seen_urls.add(u)
         out.append(hit)
 
+    news_hits: list[SearchHit] = []
+    if is_news_query(q):
+        try:
+            news_hits = search_news(q, lang=lang, k=k, fetcher=fetcher)
+            for h in news_hits:
+                _add(h)
+        except Exception:
+            pass
+
     ddg_hits: list[SearchHit] = []
     try:
         ddg_hits = ddg_search(q, fetcher=fetcher, k=k)
@@ -390,6 +672,14 @@ def search_web(
             _add(h)
     except Exception:
         pass
+
+    if not ddg_hits and not news_hits and not _web_only:
+        try:
+            news_hits = search_news(q, lang=lang, k=min(k, 5), fetcher=fetcher)
+            for h in news_hits:
+                _add(h)
+        except Exception:
+            pass
 
     owned = None
     if _web_only:
