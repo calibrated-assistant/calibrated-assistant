@@ -1,0 +1,62 @@
+# CI for Othman's engine (phase 0, 1 Jan 2027): every pull request and every push to main runs
+# the full test suite and a gitleaks scan of the new commits. Read-only: it builds, tests and scans, nothing else.
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install the engine with its test extra
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+          # openpyxl: the commerce toolkit reads .xlsx with it (tests/test_toolkit_batch2.py, batch3), but pyproject
+          # does not declare it yet, so the live image may lack it too. Declaring it is a separate decision.
+          python -m pip install openpyxl
+      - name: Tests
+        run: python -m pytest -q -p no:cacheprovider
+  gitleaks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks (pinned version and checksum)
+        run: |
+          f="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o "/tmp/$f" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$f"
+          echo "${GITLEAKS_SHA256}  /tmp/$f" | sha256sum -c -
+          tar -xzf "/tmp/$f" -C /tmp gitleaks
+      - name: Scan the new commits
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then
+            range="origin/${BASE_REF}..HEAD"
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            range="${BEFORE}..HEAD"
+          else
+            range="HEAD~1..HEAD"
+          fi
+          echo "scanning $range"
+          /tmp/gitleaks git --redact --verbose --log-opts="$range" .
