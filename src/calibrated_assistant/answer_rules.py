@@ -26,7 +26,7 @@ _CONF_LINE = re.compile(r"^\s*⚖️")
 _HAS_SOURCE = re.compile(r"المصدر|مصدر[:ه]|\(من:|من:\s|\bsource\b", re.I)
 _HAS_REASON = re.compile(r"السبب|سبب[:ه]|لأنه|لانه|لأن\s|\bbecause\b|\breason\b", re.I)
 _NO_INFO = re.compile(
-    r"ما\s*(?:في|فيه|عندي|لقيت)\s*(?:أي\s*)?(?:معلومات|معلومة|أرقام|ارقام|بيانات)|ما\s+بعرف|"
+    r"ما\s*(?:في|فيه|عندي|لقيت)\s*(?:أي\s*)?(?:معلومات|معلومة|أرقام|ارقام|بيانات)|(?<![«\w])ما\s+بعرف(?!»|\s*[:：]?\s*\d)|"
     r"لا\s+(?:توجد|يوجد)\s+(?:معلومات|بيانات|أرقام)|\bno\s+(?:information|data|figures)\b|\bI\s+don'?t\s+know\b",
     re.I,
 )

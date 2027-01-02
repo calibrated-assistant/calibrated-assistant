@@ -74,8 +74,8 @@ MAX_PARTS = 8
 _AR_PART = {"fact": "حقيقة", "assumption": "افتراض", "unknown": "مش معروف"}
 _REPAIR = (
     "You are Othman fixing the strategies of the PLAN below. The list MISSING says what is wrong. Return EXACTLY 3 "
-    "genuinely different strategies, each with a CONCRETE cost_ar (hours, money or the exact work; never «غير محددة»), risk (low|medium|high), risk_ar, a NUMERIC criterion_ar (a "
-    "measurable threshold) and decide_by (YYYY-MM-DD), and one recommendation {pick: 1-3, reason_ar}. Arabic fields in "
+    "genuinely different strategies, each with a CONCRETE cost_ar (hours or the exact work; money only with a source; never «غير محددة»), risk (low|medium|high), risk_ar, a NUMERIC criterion_ar (a "
+    "measurable threshold) and decide_by (YYYY-MM-DD, after today's date), and one recommendation {pick: 1-3, reason_ar}. Arabic fields in "
     "short Palestinian Arabic. Answer ONLY with JSON: {\"strategies\": [...], \"recommendation\": {...}}")
 _LEVELS = ("low", "medium", "high")
 _AR_LEVEL = {"low": "منخفض", "medium": "متوسط", "high": "عالي"}
@@ -116,6 +116,12 @@ def _risks(xs) -> list[dict]:
     return out
 
 
+def _today() -> str:
+    """Today in the owner's time zone, YYYY-MM-DD (a decision date before it is no decision date)."""
+    from . import clock
+    return clock.today().strftime("%Y-%m-%d")
+
+
 def _date_or_empty(x) -> str:
     """A YYYY-MM-DD decision date, or '' when the model gave none or an invalid one."""
     m = re.search(r"20\d{2}-\d{2}-\d{2}", str(x or ""))
@@ -145,6 +151,8 @@ def strategy_gaps(plan: dict) -> list[str]:
         gaps.append(f"only {len(st)} of {N_STRATEGIES} strategies")
     gaps += [f"strategy {i}: no numeric criterion" for i, x in enumerate(st, 1) if not x["criterion_numeric"]]
     gaps += [f"strategy {i}: no decision date" for i, x in enumerate(st, 1) if not x["decide_by"]]
+    gaps += [f"strategy {i}: decision date {x['decide_by']} is in the past" for i, x in enumerate(st, 1)
+             if x["decide_by"] and x["decide_by"] < _today()]
     gaps += [f"strategy {i}: no concrete cost" for i, x in enumerate(st, 1) if not cost_is_concrete(x["cost_ar"])]
     if not plan.get("recommendation"):
         gaps.append("no recommendation with a reason")
@@ -448,10 +456,14 @@ def format_plan(rec: dict) -> str:
         lines.append(f"الاستراتيجيات ({len(strategies)} من {N_STRATEGIES}):")
         for i, st in enumerate(strategies, 1):
             lines.append(f"{i}) {st['name_ar']}" + (f": {st['approach_ar']}" if st["approach_ar"] else ""))
-            lines.append(f"   الكلفة: {honest_cost(st['cost_ar'])} · المخاطرة: {_AR_LEVEL[st['risk']]}"
+            cost = honest_cost(st["cost_ar"]) if cost_is_concrete(st["cost_ar"]) else "⚠️ ناقص كلفة محددة"
+            lines.append(f"   الكلفة: {cost} · المخاطرة: {_AR_LEVEL[st['risk']]}"
                          + (f" ({st['risk_ar']})" if st["risk_ar"] else ""))
             crit = st["criterion_ar"] if st["criterion_numeric"] else "⚠️ ناقص معيار رقمي"
-            lines.append(f"   معيار الحكم: {crit} · موعد الحكم: {st['decide_by'] or '⚠️ ناقص موعد'}")
+            when = st["decide_by"] or "⚠️ ناقص موعد"
+            if st["decide_by"] and st["decide_by"] < _today():
+                when = f"⚠️ {st['decide_by']} موعد فات، لازم يتحدد من جديد"
+            lines.append(f"   معيار الحكم: {crit} · موعد الحكم: {when}")
         if len(strategies) < N_STRATEGIES:
             lines.append(f"⚠️ طلع {len(strategies)} بس من {N_STRATEGIES} استراتيجيات، فالخطة ناقصة.")
         rec = p.get("recommendation")
