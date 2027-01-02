@@ -595,29 +595,40 @@ class FetchRefused(TaskError):
 
 
 def _public_host(host: str) -> None:
-    if not host:
+    from . import site_review as _sr
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
         raise FetchRefused("no host")
-    if host.lower() in ("localhost",) or host.lower().endswith((".local", ".internal", ".lan")):
-        raise FetchRefused("private host")
     try:
-        infos = socket.getaddrinfo(host, None)
-    except socket.gaierror:
-        raise FetchRefused("cannot resolve host") from None
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if not ip.is_global or ip.is_multicast:
-            raise FetchRefused("private address")
+        _sr.resolve_public_ips(h, 443)
+    except _sr.SiteReviewError as e:
+        raise FetchRefused(str(e)) from None
 
 
 def safe_fetch(url: str, *, max_bytes: int = FETCH_MAX_BYTES, timeout: float = FETCH_TIMEOUT,
                transport: httpx.BaseTransport | None = None, resolve: Callable[[str], None] = _public_host
                ) -> tuple[bytes, str, str]:
-    """GET a public http(s) URL. Returns (body, content_type, final_url). Redirects re-checked; size capped."""
+    """GET a public http(s) URL. Returns (body, content_type, final_url). Redirects re-checked; size capped.
+
+    In production (transport is None), uses site_review's IP-pinned fetcher to eliminate DNS-rebinding TOCTOU.
+    """
+    from . import site_review as _sr
+    if transport is None and resolve is _public_host:
+        try:
+            status, ctype, body = _sr.default_fetch(url, method="GET", timeout=timeout, max_bytes=max_bytes, max_redirects=4)
+        except _sr.SiteReviewError as e:
+            raise FetchRefused(str(e)) from None
+        if status != 200:
+            raise FetchRefused(f"http {status}")
+        if len(body) > max_bytes:
+            raise FetchRefused("too large")
+        return body, ctype.split(";", 1)[0].strip().lower(), url
+
     for _ in range(4):
         parts = urlsplit(url)
         if parts.scheme not in ("http", "https"):
             raise FetchRefused("only http and https")
-        if parts.username or parts.password:
+        if parts.username or parts.password or "@" in (parts.netloc or ""):
             raise FetchRefused("credentials in url")
         if parts.port not in (None, 80, 443):
             raise FetchRefused("unusual port")

@@ -563,7 +563,7 @@ def search_news(
     q = (query or "").strip()
     if not q:
         return []
-    fetch_fn = fetcher or sr._default_fetcher
+    fetch_fn = fetcher or sr.default_fetch
     now = today or datetime.now(timezone.utc)
     cutoff_str = (now - timedelta(days=max(1, days))).strftime("%Y-%m-%d")
 

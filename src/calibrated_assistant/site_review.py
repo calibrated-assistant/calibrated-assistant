@@ -17,13 +17,13 @@ Standard library only.
 """
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import re
 import socket
+import ssl
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import urllib.robotparser
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -173,6 +173,32 @@ class SiteReviewResult:
 
 # ---------------------------------------------------------------- SSRF & URL validation
 
+DEFAULT_CONNECT_TIMEOUT = 5.0
+_ALLOWED_PORTS = frozenset({80, 443})
+_BLOCKED_HOSTNAMES = frozenset({
+    "localhost",
+    "localhost.localdomain",
+    "metadata",
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",
+    "instance-data.ec2.internal",
+    "metadata.aws.internal",
+    "metadata.azure.com",
+})
+_BLOCKED_SUFFIXES = (".local", ".localhost", ".internal", ".lan", ".home", ".corp", ".intranet", ".arpa")
+_METADATA_IPS = frozenset({"169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254"})
+_ACCEPTED_EXACT_CTYPES = frozenset({
+    "",
+    "application/xhtml+xml",
+    "application/xml",
+    "application/rss+xml",
+    "application/atom+xml",
+    "application/json",
+    "application/ld+json",
+    "application/problem+json",
+})
+
 _DISALLOWED_NETWORKS = tuple(
     ipaddress.ip_network(cidr)
     for cidr in (
@@ -182,7 +208,12 @@ _DISALLOWED_NETWORKS = tuple(
         "127.0.0.0/8",
         "169.254.0.0/16",
         "172.16.0.0/12",
+        "192.0.0.0/24",
+        "192.0.2.0/24",
         "192.168.0.0/16",
+        "198.18.0.0/15",
+        "198.51.100.0/24",
+        "203.0.113.0/24",
         "224.0.0.0/4",
         "240.0.0.0/4",
         "::/128",
@@ -190,50 +221,125 @@ _DISALLOWED_NETWORKS = tuple(
         "fc00::/7",
         "fe80::/10",
         "ff00::/8",
+        "2001:db8::/32",
     )
 )
 
 
-def _is_disallowed_ip(ip_str: str) -> bool:
+def _parse_ip_literal(ip_str: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse standard IPv4/IPv6 as well as alternate IPv4 encodings (decimal, octal, hex, shorthand)."""
+    clean = (ip_str or "").strip().split("%", 1)[0]
+    if not clean:
+        return None
     try:
-        ip = ipaddress.ip_address(ip_str)
+        return ipaddress.ip_address(clean)
     except ValueError:
+        pass
+    if clean.isascii() and not any(c.isspace() for c in clean):
+        try:
+            raw = socket.inet_aton(clean)
+            return ipaddress.IPv4Address(raw)
+        except OSError:
+            pass
+    return None
+
+
+def _is_disallowed_ip(ip_str: str) -> bool:
+    ip = _parse_ip_literal(ip_str)
+    if ip is None:
         return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip.sixtofour is not None and _is_disallowed_ip(str(ip.sixtofour)):
+            return True
+        elif ip.teredo is not None and (
+            _is_disallowed_ip(str(ip.teredo[0])) or _is_disallowed_ip(str(ip.teredo[1]))
+        ):
+            return True
+    if str(ip) in _METADATA_IPS:
+        return True
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+        or not ip.is_global
+    ):
+        return True
     return any(ip in net for net in _DISALLOWED_NETWORKS)
 
 
-def validate_url(url: str, *, resolve_dns: bool = True) -> str:
-    """Validate URL scheme and host against SSRF. Returns normalized URL without fragment."""
+def _is_accepted_content_type(content_type: str) -> bool:
+    mime = (content_type or "").split(";", 1)[0].strip().lower()
+    if mime in _ACCEPTED_EXACT_CTYPES:
+        return True
+    if mime.startswith("text/"):
+        return True
+    if mime.startswith("application/") and (mime.endswith("+xml") or mime.endswith("+json")):
+        return True
+    return False
+
+
+def resolve_public_ips(host: str, port: int, *, resolver=socket.getaddrinfo) -> list[str]:
+    """Resolve host once and require EVERY returned IP address to be public. Returns deduplicated IP list."""
+    h = (host or "").strip().lower().rstrip(".")
+    if not h or h in _BLOCKED_HOSTNAMES or h.endswith(_BLOCKED_SUFFIXES):
+        raise SiteReviewError(f"نطاق داخلي محجوب أمنياً: {h or 'empty'}")
+    if _is_disallowed_ip(h):
+        raise SiteReviewError(f"عنوان IP خاص أو محلي محجوب أمنياً: {h}")
+    try:
+        infos = resolver(h, port, 0, socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError, OSError) as e:
+        raise SiteReviewError(f"تعذر تحليل اسم النطاق {h}: {e}") from e
+    addrs: list[str] = []
+    for info in infos:
+        addr = str(info[4][0]).split("%", 1)[0]
+        if addr not in addrs:
+            addrs.append(addr)
+    if not addrs:
+        raise SiteReviewError(f"تعذر تحليل اسم النطاق {h}: لا توجد عناوين.")
+    for addr in addrs:
+        if _parse_ip_literal(addr) is None or _is_disallowed_ip(addr):
+            raise SiteReviewError(f"النطاق {h} يشير إلى عنوان داخلي محجوب أمنياً.")
+    return addrs
+
+
+def validate_url(url: str, *, resolve_dns: bool = True, resolver=socket.getaddrinfo) -> str:
+    """Validate URL scheme, port, credentials, and host against SSRF. Returns normalized URL without fragment."""
     raw = (url or "").strip()
     if not raw:
         raise SiteReviewError("رابط فارغ.")
-    parsed = urllib.parse.urlsplit(raw)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise SiteReviewError("الرابط يحتوي محارف غير صالحة.")
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError as e:
+        raise SiteReviewError(f"رابط غير صالح: {e}") from e
     scheme = parsed.scheme.lower()
     if scheme not in ("https", "http"):
         raise SiteReviewError(f"بروتوكول غير مسموح: {scheme or 'none'} (فقط https/http).")
-    if parsed.username or parsed.password:
+    if parsed.username or parsed.password or "@" in (parsed.netloc or ""):
         raise SiteReviewError("الروابط التي تحتوي بيانات دخول غير مسموحة (قراءة فقط).")
-    host = (parsed.hostname or "").strip().lower()
+    try:
+        port = parsed.port
+    except ValueError as e:
+        raise SiteReviewError(f"منفذ غير صالح: {e}") from e
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    if effective_port not in _ALLOWED_PORTS:
+        raise SiteReviewError(f"منفذ غير مسموح أمنياً: {effective_port} (فقط 80 و 443).")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
         raise SiteReviewError("الرابط لا يحتوي اسم نطاق صالح.")
-    if host in ("localhost", "localhost.localdomain", "metadata.google.internal") or host.endswith(
-        (".local", ".internal", ".localhost")
-    ):
+    if host in _BLOCKED_HOSTNAMES or host.endswith(_BLOCKED_SUFFIXES):
         raise SiteReviewError(f"نطاق داخلي محجوب أمنياً: {host}")
     if _is_disallowed_ip(host):
         raise SiteReviewError(f"عنوان IP خاص أو محلي محجوب أمنياً: {host}")
 
     if resolve_dns:
-        try:
-            infos = socket.getaddrinfo(host, parsed.port or (443 if scheme == "https" else 80), type=socket.SOCK_STREAM)
-        except socket.gaierror as e:
-            raise SiteReviewError(f"تعذر تحليل اسم النطاق {host}: {e}") from e
-        for info in infos:
-            addr = info[4][0]
-            if _is_disallowed_ip(addr):
-                raise SiteReviewError(f"النطاق {host} يشير إلى عنوان داخلي محجوب أمنياً.")
+        resolve_public_ips(host, effective_port, resolver=resolver)
 
     # Normalize: drop fragment, ensure path starts with /
     path = parsed.path or "/"
@@ -253,46 +359,153 @@ def _same_origin(a: str, b: str) -> bool:
     return pa.scheme.lower() == pb.scheme.lower() and pa.netloc.lower() == pb.netloc.lower()
 
 
-# ---------------------------------------------------------------- Read-only HTTP fetcher
+# ---------------------------------------------------------------- Read-only HTTP fetcher (IP-pinned, no DNS rebinding)
 
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def __init__(self, *, resolve_dns: bool = True):
-        super().__init__()
-        self._resolve_dns = resolve_dns
-        self._hops = 0
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection that dials a pre-validated IP directly without performing a second DNS lookup."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        self._hops += 1
-        if self._hops > MAX_REDIRECTS:
-            raise urllib.error.HTTPError(newurl, code, "Too many redirects", headers, fp)
-        safe_url = validate_url(newurl, resolve_dns=self._resolve_dns)
-        return super().redirect_request(req, fp, code, msg, headers, safe_url)
+    def __init__(self, host: str, ip: str, port: int, *, connect_timeout: float, read_timeout: float):
+        super().__init__(host, port, timeout=read_timeout)
+        self._ip = ip
+        self._connect_timeout = connect_timeout
+        self._read_timeout = read_timeout
+
+    def connect(self) -> None:
+        sock = socket.create_connection((self._ip, self.port), timeout=self._connect_timeout)
+        sock.settimeout(self._read_timeout)
+        self.sock = sock
 
 
-def default_fetch(url: str, *, method: str = "GET", timeout: float = 10.0) -> tuple[int, str, bytes]:
-    """Read-only GET/HEAD fetcher with SSRF validation on every hop. Returns (status, content_type, body_bytes)."""
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that dials a pre-validated IP directly while preserving TLS SNI and hostname verification."""
+
+    def __init__(
+        self,
+        host: str,
+        ip: str,
+        port: int,
+        *,
+        connect_timeout: float,
+        read_timeout: float,
+        context: ssl.SSLContext | None = None,
+    ):
+        ctx = context if context is not None else ssl.create_default_context()
+        super().__init__(host, port, timeout=read_timeout, context=ctx)
+        self._ip = ip
+        self._connect_timeout = connect_timeout
+        self._read_timeout = read_timeout
+
+    def connect(self) -> None:
+        sock = socket.create_connection((self._ip, self.port), timeout=self._connect_timeout)
+        sock.settimeout(self._read_timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def _default_connection_factory(
+    scheme: str,
+    host: str,
+    ip: str,
+    port: int,
+    *,
+    connect_timeout: float,
+    read_timeout: float,
+):
+    if scheme == "https":
+        return _PinnedHTTPSConnection(host, ip, port, connect_timeout=connect_timeout, read_timeout=read_timeout)
+    return _PinnedHTTPConnection(host, ip, port, connect_timeout=connect_timeout, read_timeout=read_timeout)
+
+
+def default_fetch(
+    url: str,
+    *,
+    method: str = "GET",
+    timeout: float = 10.0,
+    connect_timeout: float | None = None,
+    max_redirects: int = MAX_REDIRECTS,
+    max_bytes: int = MAX_BODY_BYTES,
+    resolver=socket.getaddrinfo,
+    connection_factory=None,
+) -> tuple[int, str, bytes]:
+    """Read-only GET/HEAD fetcher with pinned-IP SSRF protection on every hop.
+
+    Resolves DNS once per hop, validates every resolved IP, connects directly to the pinned IP
+    (preserving TLS SNI and certificate hostname verification), re-checks every redirect hop,
+    and caps redirects, connect/read time, response size, and accepted content types.
+    Returns (status, content_type, body_bytes).
+    """
     m = method.upper()
     if m not in ("GET", "HEAD"):
         raise SiteReviewError(f"طريقة HTTP غير مسموحة (قراءة فقط): {m}")
-    safe_url = validate_url(url, resolve_dns=True)
-    opener = urllib.request.build_opener(_SafeRedirectHandler(resolve_dns=True))
-    req = urllib.request.Request(
-        safe_url,
-        method=m,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
-            "Accept-Language": "ar,en;q=0.8",
-        },
-    )
-    try:
-        with opener.open(req, timeout=timeout) as resp:  # noqa: S310 (validated public http/https only)
-            ctype = resp.headers.get("Content-Type", "")
-            body = b"" if m == "HEAD" else resp.read(MAX_BODY_BYTES + 1)
-            return int(resp.status), ctype, body
-    except urllib.error.HTTPError as e:
-        ctype = e.headers.get("Content-Type", "") if e.headers else ""
-        return int(e.code), ctype, b""
+
+    factory = connection_factory or _default_connection_factory
+    deadline = time.monotonic() + float(timeout)
+    current_url = url
+
+    for hop in range(max_redirects + 1):
+        safe_url = validate_url(current_url, resolve_dns=False)
+        parsed = urllib.parse.urlsplit(safe_url)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+        path = (parsed.path or "/") + (("?" + parsed.query) if parsed.query else "")
+
+        ips = resolve_public_ips(host, port, resolver=resolver)
+        pinned_ip = ips[0]
+
+        left = deadline - time.monotonic()
+        if left <= 0.1:
+            raise SiteReviewError("انتهت مهلة الاتصال.")
+        c_timeout = min(left, float(connect_timeout if connect_timeout is not None else DEFAULT_CONNECT_TIMEOUT))
+
+        conn = factory(scheme, host, pinned_ip, port, connect_timeout=c_timeout, read_timeout=left)
+        try:
+            conn.request(
+                m,
+                path,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept": "text/html,application/xhtml+xml,text/plain,application/xml,application/json;q=0.9,*/*;q=0.1",
+                    "Accept-Encoding": "identity",
+                    "Accept-Language": "ar,en;q=0.8",
+                    "Connection": "close",
+                },
+            )
+            resp = conn.getresponse()
+            status = int(resp.status)
+            location = resp.getheader("location")
+            if status in (301, 302, 303, 307, 308) and location:
+                if hop >= max_redirects:
+                    raise SiteReviewError("تم تجاوز الحد الأقصى لإعادة التوجيه.")
+                current_url = urllib.parse.urljoin(safe_url, location)
+                continue
+
+            ctype = resp.getheader("content-type") or ""
+            if status < 400 and not _is_accepted_content_type(ctype):
+                raise SiteReviewError(f"نوع محتوى غير مسموح: {ctype.split(';', 1)[0].strip()}")
+
+            if m == "HEAD" or status >= 400:
+                return status, ctype, b""
+
+            chunks: list[bytes] = []
+            total = 0
+            cap = int(max_bytes) + 1
+            while total < cap:
+                if time.monotonic() > deadline:
+                    raise SiteReviewError("انتهت مهلة قراءة الصفحة.")
+                chunk = resp.read(min(65536, cap - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            return status, ctype, b"".join(chunks)
+        except SiteReviewError:
+            raise
+        except (OSError, http.client.HTTPException, ssl.SSLError) as e:
+            raise SiteReviewError(f"تعذر الاتصال بالخادم ({type(e).__name__}).") from e
+        finally:
+            conn.close()
+
+    raise SiteReviewError("تم تجاوز الحد الأقصى لإعادة التوجيه.")
 
 
 # ---------------------------------------------------------------- HTML parsing & sanitization
