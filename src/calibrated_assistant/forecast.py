@@ -538,6 +538,10 @@ ADAPTERS: dict[str, Callable[[Question, PublicFetcher, datetime], Estimate]] = {
     "api.coingecko.com": _coingecko,
     "archive-api.open-meteo.com": _open_meteo,
     "api.open-meteo.com": _open_meteo,
+    # Mizan's daily weather questions (since 2026-12-23) are resolved by the Historical Forecast API. The host only
+    # names the source: _open_meteo reads latitude/longitude/date/timezone from the URL and fetches the live
+    # forecast from api.open-meteo.com, so this host is never contacted and stays off the fetch allowlist.
+    "historical-forecast-api.open-meteo.com": _open_meteo,
     "earthquake.usgs.gov": _usgs,
     "api.github.com": _github,
     "api.npmjs.org": _npm,
