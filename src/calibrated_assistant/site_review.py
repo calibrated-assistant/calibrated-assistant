@@ -341,9 +341,20 @@ def validate_url(url: str, *, resolve_dns: bool = True, resolver=socket.getaddri
     if resolve_dns:
         resolve_public_ips(host, effective_port, resolver=resolver)
 
-    # Normalize: drop fragment, ensure path starts with /
-    path = parsed.path or "/"
-    return urllib.parse.urlunsplit((scheme, parsed.netloc, path, parsed.query, ""))
+    # Normalize: IDNA-encode host and percent-encode non-ASCII path/query (IRI -> ASCII URI)
+    try:
+        ascii_host = host.encode("idna").decode("ascii")
+    except UnicodeError as e:
+        raise SiteReviewError(f"اسم نطاق غير صالح: {e}") from e
+    if ":" in ascii_host and not ascii_host.startswith("["):
+        netloc = f"[{ascii_host}]"
+    else:
+        netloc = ascii_host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    path = urllib.parse.quote(parsed.path or "/", safe="/:@!$&'()*+,;=-._~%")
+    query = urllib.parse.quote(parsed.query, safe="=&/:@!$'()*+,;?-._~%") if parsed.query else ""
+    return urllib.parse.urlunsplit((scheme, netloc, path, query, ""))
 
 
 def _page_label(url: str) -> str:
